@@ -1,0 +1,139 @@
+name: Omarchy x86_64 pacman upgrade
+
+on:
+  workflow_dispatch:
+    inputs:
+      old_version:
+        description: Installed release version (without omarchy-v)
+        required: true
+        type: string
+        default: "0.43.0.13"
+      new_version:
+        description: Upgrade release version (without omarchy-v)
+        required: true
+        type: string
+        default: "0.43.0.14"
+
+permissions:
+  contents: read # Check out the workflow and download release assets.
+  attestations: read # Verify each x86_64 release archive before building.
+
+concurrency:
+  group: omarchy-x86-pkg-upgrade-${{ github.ref }}-${{ inputs.old_version }}-${{ inputs.new_version }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  pacman-upgrade:
+    name: pacman -U upgrade x86_64 (Arch container)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    env:
+      OLD_VERSION: ${{ inputs.old_version }}
+      NEW_VERSION: ${{ inputs.new_version }}
+      RELEASE_REPO: alexandru-savinov/agterm-omarchy
+      RECIPE_COMMIT: 3a37004c65f4b1fd6010b38492e87250ebd73f28 # omacom/omarchy-pkgs#3268
+      ARCH_IMAGE: archlinux:base-devel@sha256:fa2d4ce3310ddd90a4208e5168be8ad367da5129af1245f38fd2d803bcbe3239
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download and verify both releases
+        timeout-minutes: 10
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version_pattern='^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$'
+          if [[ ! "$OLD_VERSION" =~ $version_pattern || ! "$NEW_VERSION" =~ $version_pattern || "$OLD_VERSION" == "$NEW_VERSION" ]]; then
+            echo "::error::Expected two distinct four-component release versions"
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/packages" "$RUNNER_TEMP/evidence"
+          {
+            printf 'source=%s\nrecipe=%s\nold=%s\nnew=%s\narch_image=%s\n' \
+              "$GITHUB_SHA" "$RECIPE_COMMIT" "$OLD_VERSION" "$NEW_VERSION" "$ARCH_IMAGE"
+          } > "$RUNNER_TEMP/evidence/inputs.txt"
+          for version in "$OLD_VERSION" "$NEW_VERSION"; do
+            release="$RUNNER_TEMP/release-$version"
+            archive="agterm-omarchy-$version-x86_64.tar.gz"
+            mkdir "$release"
+            gh release download "omarchy-v$version" --repo "$RELEASE_REPO" --dir "$release" \
+              --pattern "$archive" --pattern SHA256SUMS
+            (cd "$release" && sha256sum --check --strict --ignore-missing SHA256SUMS) \
+              | tee "$RUNNER_TEMP/evidence/checksum-$version.txt"
+            grep -Fxq "$archive: OK" "$RUNNER_TEMP/evidence/checksum-$version.txt"
+            gh attestation verify "$release/$archive" --repo "$RELEASE_REPO" \
+              --signer-workflow "$RELEASE_REPO/.github/workflows/prerelease-omarchy.yml" \
+              --source-ref refs/heads/main --deny-self-hosted-runners 2>&1 \
+              | tee "$RUNNER_TEMP/evidence/attestation-$version.txt"
+          done
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: alexandru-savinov/omarchy-pkgs
+          ref: ${{ env.RECIPE_COMMIT }}
+          path: omarchy-pkgs
+          persist-credentials: false
+      - name: Build both packages using omarchy-pkgs bin/build
+        timeout-minutes: 32
+        working-directory: omarchy-pkgs
+        env:
+          CONTAINER_ENGINE: docker
+          OMARCHY_KEEP_BUILD_WORKSPACE: "1"
+          # Neither release needs an Omarchy-repo dependency. Force fresh builds even if published by then.
+          OMARCHY_PUBLISHED_REPO_URL: ""
+        run: |
+          [[ "$(git rev-parse HEAD)" == "$RECIPE_COMMIT" ]]
+          recipe=pkgbuilds/agterm-omarchy-bin/PKGBUILD
+          digest_pattern='^[0-9a-f]{64}$'
+          for version in "$OLD_VERSION" "$NEW_VERSION"; do
+            sums="$RUNNER_TEMP/release-$version/SHA256SUMS"
+            x86="$(awk -v file="agterm-omarchy-$version-x86_64.tar.gz" '$2 == file {print $1}' "$sums")"
+            arm="$(awk -v file="agterm-omarchy-$version-aarch64.tar.gz" '$2 == file {print $1}' "$sums")"
+            [[ "$x86" =~ $digest_pattern && "$arm" =~ $digest_pattern ]]
+            # makepkg rechecks this exact signed archive's digest before extracting the source.
+            sed -i -e "s/^pkgver=.*/pkgver=$version/" -e 's/^pkgrel=.*/pkgrel=1/' \
+              -e "s/^sha256sums_x86_64=.*/sha256sums_x86_64=('$x86')/" \
+              -e "s/^sha256sums_aarch64=.*/sha256sums_aarch64=('$arm')/" "$recipe"
+            bin/build --mirror edge --arch x86_64 --package agterm-omarchy-bin 2>&1 \
+              | tee "$RUNNER_TEMP/evidence/build-$version.log"
+            package="agterm-omarchy-bin-$version-1-x86_64.pkg.tar.zst"
+            install -m 644 "build-output/edge/x86_64/$package" "$RUNNER_TEMP/packages/$package"
+            export OMARCHY_SKIP_BUILDER_IMAGE=1
+          done
+          (cd "$RUNNER_TEMP/packages" && sha256sum ./*.pkg.tar.zst) \
+            | tee "$RUNNER_TEMP/evidence/package-SHA256SUMS"
+          printf 'UPG\tbuild\tPASS\tbin/build built both verified releases (see package-SHA256SUMS)\n' \
+            | tee "$RUNNER_TEMP/evidence/upgrade.tsv"
+      - name: Run the pacman transaction
+        timeout-minutes: 18
+        run: |
+          docker run --rm --platform linux/amd64 \
+            -v "$GITHUB_WORKSPACE:/repo:ro" -v "$RUNNER_TEMP/packages:/pkg:ro" \
+            -e OLD_VERSION -e NEW_VERSION -e OMARCHY_CHANNEL=stable \
+            "$ARCH_IMAGE" bash /repo/.github/omarchy-x86-native/pkg-upgrade.sh 2>&1 \
+            | tee "$RUNNER_TEMP/evidence/pacman.log" \
+            | awk -F '\t' '$1 == "UPG" { print; print >> rows; fflush() }' rows="$RUNNER_TEMP/evidence/upgrade.tsv"
+      - name: Add the UPG rows to the run summary
+        if: ${{ !cancelled() }}
+        run: |
+          evidence="$RUNNER_TEMP/evidence"
+          mkdir -p "$evidence"
+          if [[ ! -s "$evidence/upgrade.tsv" ]]; then
+            printf 'UPG\tbuild\tINFRA\tSee input, verification or builder step logs\n' | tee "$evidence/upgrade.tsv"
+          fi
+          {
+            printf '### x86_64 pacman upgrade (Arch, stable mirror)\n\n```text\n'
+            cat "$evidence/upgrade.tsv"
+            printf '```\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload upgrade evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: omarchy-x86-pkg-upgrade-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/evidence
+          if-no-files-found: error
+          retention-days: 30
