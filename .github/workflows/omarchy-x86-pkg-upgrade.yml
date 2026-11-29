@@ -1,6 +1,9 @@
 name: Omarchy x86_64 pacman upgrade
 
 on:
+  push:
+    branches: [claude/x86-pkg-upgrade]
+    paths: [.github/workflows/omarchy-x86-pkg-upgrade.yml]
   workflow_dispatch:
     inputs:
       old_version:
@@ -28,12 +31,21 @@ defaults:
 
 jobs:
   pacman-upgrade:
-    name: pacman -U upgrade x86_64 (Arch container)
+    name: pacman -U x86_64 (${{ inputs.old_version || matrix.old_version }} → ${{ inputs.new_version || matrix.new_version }})
     runs-on: ubuntu-24.04
     timeout-minutes: 65
+    continue-on-error: ${{ matrix.informational }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: >-
+          ${{ fromJSON(github.event_name == 'push' &&
+            '[{"old_version":"0.43.0.13","new_version":"0.43.0.14","informational":false},
+              {"old_version":"0.43.0.14","new_version":"0.44.1.1","informational":true}]' ||
+            '[{"old_version":"","new_version":"","informational":false}]') }}
     env:
-      OLD_VERSION: ${{ inputs.old_version }}
-      NEW_VERSION: ${{ inputs.new_version }}
+      OLD_VERSION: ${{ inputs.old_version || matrix.old_version }}
+      NEW_VERSION: ${{ inputs.new_version || matrix.new_version }}
       RELEASE_REPO: alexandru-savinov/agterm-omarchy
       RECIPE_COMMIT: 3a37004c65f4b1fd6010b38492e87250ebd73f28 # omacom/omarchy-pkgs#3268
       ARCH_IMAGE: archlinux:base-devel@sha256:fa2d4ce3310ddd90a4208e5168be8ad367da5129af1245f38fd2d803bcbe3239
@@ -133,7 +145,7 @@ jobs:
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
-          name: omarchy-x86-pkg-upgrade-${{ github.run_id }}-${{ github.run_attempt }}
+          name: omarchy-x86-pkg-upgrade-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index }}
           path: ${{ runner.temp }}/evidence
           if-no-files-found: error
           retention-days: 30
