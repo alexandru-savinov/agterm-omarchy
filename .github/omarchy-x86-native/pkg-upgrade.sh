@@ -14,7 +14,7 @@ row() {
 }
 
 upgrade_reported() {
-  grep -Eq '(^|[[:space:]])upgrading agterm-omarchy-bin([[:space:]]|$)' "$1"
+  grep -Eq '^[[:space:]]*upgrading agterm-omarchy-bin(\.\.\.)?[[:space:]]*$' "$1"
 }
 
 # Ignore shared directories, but detect broken symlinks among the packaged files.

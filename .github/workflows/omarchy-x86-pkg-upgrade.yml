@@ -119,7 +119,7 @@ jobs:
             | tee "$RUNNER_TEMP/evidence/package-SHA256SUMS"
           printf 'UPG\tbuild\tPASS\tbin/build built both verified releases (see package-SHA256SUMS)\n' \
             | tee "$RUNNER_TEMP/evidence/upgrade.tsv"
-      - name: Run the pacman transaction
+      - name: Run the pacman transaction and verify the upgrade message
         timeout-minutes: 18
         run: |
           docker run --rm --platform linux/amd64 \
