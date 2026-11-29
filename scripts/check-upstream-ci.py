@@ -7,7 +7,11 @@ import os
 import re
 import subprocess
 
-INHERITED = frozenset(f".github/workflows/{name}" for name in ("ci.yml", "release-linux.yml", "publish-aur.yml"))
+LINUX_RELEASE = ".github/workflows/release-linux.yml"
+INHERITED = frozenset({".github/workflows/ci.yml", LINUX_RELEASE, ".github/workflows/publish-aur.yml"})
+# Accept the exact permission fix for Scorecard alert #453 against this upstream blob.
+UPSTREAM_LINUX_RELEASE = b"100644 blob ac30e74c38748203c97148731575d010dbf5b7f7"
+HARDENED_LINUX_RELEASE = b"100644 blob 044d888bf5e41f7a3232f7fb709b3c378ab8f7df"
 ROOT_KEY = re.compile(r"""^(?P<key>[a-zA-Z][a-zA-Z0-9_-]*|'on'|"on")\s*:(?P<value>.*)$""")
 CALL_KEY = re.compile(r"""^(?:workflow_call|'workflow_call'|"workflow_call")\s*:\s*(?:\{\}\s*)?(?:#.*)?$""")
 
@@ -75,9 +79,13 @@ def registry_state(repository, path):
 def check_layout(linux_port, upstream, local, states, sources):
     errors = []
     for path in sorted(INHERITED):
-        if not linux_port.get(path, b"").startswith(b"100644 blob "):
+        expected = linux_port.get(path, b"")
+        if not expected.startswith(b"100644 blob "):
             errors.append(f"linux-port must ship {path} as a regular workflow file")
-        elif local.get(path) != linux_port[path]:
+        elif path == LINUX_RELEASE and expected == UPSTREAM_LINUX_RELEASE:
+            if local.get(path) != HARDENED_LINUX_RELEASE:
+                errors.append(f"{path} must match the pinned linux-port copy with the reviewed token permissions")
+        elif local.get(path) != expected:
             errors.append(f"{path} must be byte-identical to the pinned linux-port copy")
         state = states[path]
         if state is None and workflow_call_only(sources.get(path, "")):
@@ -103,7 +111,9 @@ def main():
         raise SystemExit("\n".join(errors))
     for path in sorted(INHERITED):
         state = states[path] or "unregistered with workflow_call as its only trigger"
-        print(f"{path} matches linux-port at {args.linux_port}: {state}")
+        suffix = " with the reviewed token permissions" if path == LINUX_RELEASE and (
+            linux_port[path] == UPSTREAM_LINUX_RELEASE) else ""
+        print(f"{path} matches linux-port at {args.linux_port}{suffix}: {state}")
 
 
 if __name__ == "__main__":

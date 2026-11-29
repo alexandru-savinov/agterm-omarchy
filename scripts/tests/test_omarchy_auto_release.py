@@ -662,7 +662,14 @@ class WatchTests(unittest.TestCase):
 
 
 def rehearse_retract():
-    tag = "omarchy-v0.44.1.1"
+    tag = TAG
+    attempts = {"fixture": {"result": "failure", "outputs": {
+        "passed": "false", "attested": "true", "gate_failed": "true", "release_tag": tag,
+    }}}
+    verdict = auto.watch_verdict(tag, attempts)
+    action = auto.watch_action(verdict, "")
+    if action != "retract":
+        raise AssertionError(f"Expected retraction for the simulated native failure, got {action!r}")
     writes = []
 
     def stub_write(path, *, method, data):
