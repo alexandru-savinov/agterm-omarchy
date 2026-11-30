@@ -258,6 +258,25 @@ Sources at Omarchy `fa3c833238fa55042d6f10a4d59d33d51aea6381`.
 [omarchy-profile-hypr]: https://github.com/omacom/omarchy/tree/fa3c833238fa55042d6f10a4d59d33d51aea6381/default/hypr/bindings
 [omarchy-profile-pi]: https://github.com/omacom/omarchy/discussions/14576
 
+## Omarchy layout presets
+
+The [Omarchy layout presets](../../cookbook/omarchy-layout-presets/) bring Omarchy's terminal workflows to agterm.
+Source the recipe in Bash or zsh to use the functions in that shell.
+
+| Omarchy tmux function | agterm preset | agterm layout |
+| --- | --- | --- |
+| `tdl AGENT [SECOND_AGENT]` | `agterm_tdl AGENT [SECOND_AGENT]` | `$EDITOR .` above a shell, plus one session per agent. |
+| `tds` | `agterm_tds` | Neovim above a shell, plus sessions for `hunk diff --watch` and OpenCode. |
+| `tdlm AGENT [SECOND_AGENT]` | `agterm_tdlm AGENT [SECOND_AGENT]` | One development layout per immediate non-hidden subdirectory, with rows named by project. |
+| `tsl COUNT COMMAND` | `agterm_tsl COUNT COMMAND [ARG ...]` | One session per agent or command instance. |
+
+The sessions open in the caller's workspace.
+Each editor shares its session with the shell through a top/bottom split.
+agterm selects each new session to start its program, then returns to the first editor or agent.
+Use `agterm_tsl COUNT -- EXECUTABLE [ARG ...]` for a literal executable path with optional arguments.
+Use the sidebar to switch to the other sessions.
+See the [Omarchy terminal manual at `fa3c8332`](https://github.com/omacom/omarchy/blob/fa3c833238fa55042d6f10a4d59d33d51aea6381/manual/15-terminal.md#tmux-layout-functions).
+
 ## Rendering
 
 On Mesa 26.3.1 with affected GTK builds, the packaged launcher retries GTK's failed
