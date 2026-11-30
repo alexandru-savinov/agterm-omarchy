@@ -174,7 +174,7 @@ final class AppController {
     var settingsInterfaceRows: [OpaquePointer: InterfaceElement] = [:]
     var integrationRows: [IntegrationKind: OpaquePointer] = [:]
     var integrationKindButtons: [IntegrationKind: OpaquePointer] = [:]
-    var integrationButtons: [OpaquePointer: IntegrationPlanKind] = [:]
+    var integrationButtons: [OpaquePointer: SettingsIntegrationAction] = [:]
     var integrationRefreshGeneration: UInt64 = 0
     var pendingIntegrationPlan: IntegrationPlan?
     var integrationOperationInFlight = false
