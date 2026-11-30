@@ -449,7 +449,7 @@ extension IntegrationService {
             var externalChecks: [IntegrationOperation] = []
             if activationInstall == true {
                 if AgentHooksInstall.codexHooksAreDisabled(in: existing ?? "") {
-                    warnings.append("Codex hooks are disabled by [features] hooks = false in \(path.path).")
+                    warnings.append("Codex hooks are disabled in \(path.path) by [features] hooks or its codex_hooks alias.")
                     return
                 }
                 let target = IntegrationFilesystem.resolvedWriteTarget(external)
@@ -540,6 +540,10 @@ extension IntegrationService {
     ) throws {
         if skipOpenCode { warnings.append("OpenCode plugin skipped by choice."); return }
         let detection = activationDetection ?? resolveOpenCode()
+        if let conflict = detection.activationConflict {
+            conflicts.append(conflict)
+            return
+        }
         guard let base = detection.configurationDirectory else {
             warnings.append("OpenCode configuration directory is unavailable; its plugin will be skipped.")
             return

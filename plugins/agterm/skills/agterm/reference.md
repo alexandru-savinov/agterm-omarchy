@@ -1621,7 +1621,10 @@ These Linux-only commands manage local files and work while agterm is stopped.
 - `integration install hooks [--only claude|codex|pi|opencode] [--dry-run] [--json] [--opencode-version v1|v2|skip]`
   — install hooks for all detected agents or only the selected one.
   The command creates missing profiles and respects `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `PI_CODING_AGENT_DIR`, and OpenCode's `OPENCODE_CONFIG_DIR` and `XDG_CONFIG_HOME`.
+  Pi accepts local `file://` URLs, and an empty `OPENCODE_CONFIG_DIR` selects the global config.
   OpenCode uses its reported major when available, with a fallback from `--opencode-version v1|v2` or one existing managed entrypoint.
+  Choose `--opencode-version` when the probe is unavailable and the two directories contain different managed versions.
+  OpenCode v1 reuses an existing global plugin when the override has no managed v1 copy.
   An unsupported reported major is skipped.
   The dry-run preview uses the fallback or an existing entrypoint without running OpenCode or shell startup.
   Existing files are backed up before the first change and subsequent writes retain that backup and other integrations.

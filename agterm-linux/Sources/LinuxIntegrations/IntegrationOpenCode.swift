@@ -8,10 +8,11 @@ import Darwin
 
 struct OpenCodeDetection {
     var version: AgentHooksInstall.OpenCode.Version?
-    let configurationDirectory: URL?
+    var configurationDirectory: URL?
     var executableFound = false
     var unsupportedMajor: String?
     var versionProbeDeferred = false
+    var activationConflict: String?
 }
 
 public extension IntegrationService {
@@ -60,6 +61,11 @@ extension IntegrationService {
         openCodeDirectory(override: nil)
     }
 
+    var openCodeActivationDirectory: URL? {
+        let override = environment.openCodeConfigDirectory.flatMap { $0.isEmpty ? nil : $0 }
+        return openCodeDirectory(override: override)
+    }
+
     private func openCodeDirectory(override: String?) -> URL? {
         AgentHooksInstall.OpenCode.configurationDirectory(
             home: environment.homeDirectory.path, opencodeConfigDirectory: override,
@@ -68,27 +74,54 @@ extension IntegrationService {
     }
 
     private func resolveOpenCodeActivation(probeVersion: Bool) -> OpenCodeDetection {
-        let base = openCodeDirectory(override: environment.openCodeConfigDirectory)
+        let base = openCodeActivationDirectory
         let executable = environment.agentExecutable(.opencode)
         var detection = OpenCodeDetection(version: nil, configurationDirectory: base,
                                           executableFound: executable != nil, versionProbeDeferred: !probeVersion)
         if probeVersion, let executable, let output = openCodeVersionOutput(executable),
            let major = AgentHooksInstall.OpenCode.majorVersion(in: output) {
             detection.version = AgentHooksInstall.OpenCode.Version(rawValue: "v" + major)
-            if detection.version == nil { detection.unsupportedMajor = major }
-            return detection
-        }
-        detection.version = openCodeVersion
-        if detection.version == nil, let base {
-            let candidates = AgentHooksInstall.OpenCode.Version.allCases.filter { version in
-                let path = AgentHooksInstall.OpenCode.pluginPath(configurationDirectory: base.path, version: version)
-                guard IntegrationFilesystem.itemType(URL(fileURLWithPath: path)) == .typeRegular,
-                      let text = try? String(contentsOfFile: path, encoding: .utf8) else { return false }
-                return text.firstHookLine == AgentHooksInstall.OpenCode.marker(version: version)
+            if detection.version == nil {
+                detection.unsupportedMajor = major
+                return detection
             }
-            if candidates.count == 1 { detection.version = candidates.first }
+        } else {
+            detection.version = openCodeVersion
         }
+
+        let directories = [base, globalOpenCodeDirectory].compactMap { $0 }
+        let entries = Set(directories).flatMap { directory in
+            managedOpenCodeVersions(in: directory).map { (directory: directory, version: $0) }
+        }
+        if detection.version == nil {
+            let versions = Set(entries.map(\.version))
+            if versions.count == 1 {
+                detection.version = versions.first
+            } else if versions.count > 1, Set(entries.map(\.directory)).count > 1 {
+                detection.activationConflict = "OpenCode's global and override directories contain different managed plugin "
+                    + "versions. Rerun and choose --opencode-version v1 or v2, or use --opencode-version skip."
+            }
+        }
+        if detection.version == .v1 {
+            let v1 = entries.filter { $0.version == .v1 }
+            if v1.count > 1 {
+                detection.activationConflict = "OpenCode v1 loads both the global and override copies of the agterm plugin. "
+                    + "Run agtermctl integration uninstall hooks --only opencode, then install again."
+            } else if let existing = v1.first {
+                detection.configurationDirectory = existing.directory
+            }
+        }
+
         return detection
+    }
+
+    private func managedOpenCodeVersions(in directory: URL) -> [AgentHooksInstall.OpenCode.Version] {
+        AgentHooksInstall.OpenCode.Version.allCases.filter { version in
+            let path = AgentHooksInstall.OpenCode.pluginPath(configurationDirectory: directory.path, version: version)
+            guard IntegrationFilesystem.itemType(URL(fileURLWithPath: path)) == .typeRegular,
+                  let text = try? String(contentsOfFile: path, encoding: .utf8) else { return false }
+            return text.firstHookLine == AgentHooksInstall.OpenCode.marker(version: version)
+        }
     }
 
     private func openCodeVersionOutput(_ executable: URL) -> String? {

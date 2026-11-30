@@ -451,7 +451,17 @@ public enum AgentHooksInstall {
         return definitions.components(separatedBy: "\n\n").allSatisfy(legacy.contains)
     }
 
-    // the two top-level keys the merge cares about (Codable ignores every other). `hooksPresent` is a presence
+    private struct CodexFeatures: Decodable {
+        let hooks: Bool?
+        let codexHooks: Bool?
+
+        private enum CodingKeys: String, CodingKey {
+            case hooks
+            case codexHooks = "codex_hooks"
+        }
+    }
+
+    // The top-level keys the merge cares about (Codable ignores every other). `hooksPresent` is a presence
     // check across any hooks shape; `notify` is the top-level notify program (array-of-argv or a bare string),
     // so the retired codex-notify.sh is recognized by its PARSED value, not a fragile line match.
     private struct CodexConfigProbe: Decodable {
@@ -460,12 +470,11 @@ public enum AgentHooksInstall {
         let hooksEnabled: Bool?
 
         private enum CodingKeys: String, CodingKey { case hooks, notify, features }
-        private struct Features: Decodable { let hooks: Bool? }
-
         init(from decoder: Decoder) throws {
             let container = try decoder.container(keyedBy: CodingKeys.self)
             hooksPresent = container.contains(.hooks)
-            hooksEnabled = (try? container.decode(Features.self, forKey: .features))?.hooks
+            let features = try? container.decode(CodexFeatures.self, forKey: .features)
+            hooksEnabled = features?.hooks ?? features?.codexHooks
             if let array = try? container.decodeIfPresent([String].self, forKey: .notify) {
                 notify = array
             } else if let single = try? container.decodeIfPresent(String.self, forKey: .notify) {

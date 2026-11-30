@@ -90,6 +90,10 @@ public struct IntegrationEnvironment: Sendable {
         if value.hasPrefix("~/") {
             return homeDirectory.appendingPathComponent(String(value.dropFirst(2)), isDirectory: true).standardizedFileURL
         }
+        if value.hasPrefix("file://"), let file = URL(string: value), !file.path.isEmpty,
+           file.host.map({ $0.isEmpty || $0.lowercased() == "localhost" }) ?? true {
+            return URL(fileURLWithPath: file.path, isDirectory: true).standardizedFileURL
+        }
         return URL(fileURLWithPath: value, isDirectory: true).standardizedFileURL
     }
 

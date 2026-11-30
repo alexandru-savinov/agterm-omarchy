@@ -64,7 +64,7 @@ struct AgentActivationReviewTests {
         }
     }
 
-    @Test func openCodeUsesCallerProfileAndRemovesManagedGlobalV1() throws {
+    @Test func openCodeKeepsOneV1PluginWithAnOverride() throws {
         let fixture = try Fixture()
         try fixture.makeHookResources()
         try fixture.write("#!/bin/sh\necho 1.2.3\n", to: fixture.bin.appendingPathComponent("opencode"), mode: 0o755)
@@ -78,15 +78,73 @@ struct AgentActivationReviewTests {
         let global = xdg.appendingPathComponent("opencode/\(loader)")
         let original = try String(contentsOf: fixture.resources.appendingPathComponent(
             "agent-status/" + AgentHooksInstall.OpenCode.relativePath(version: .v1)), encoding: .utf8)
-        try fixture.write(original, to: global)
-
         #expect(try service.apply(service.planAgentHooks(only: .opencode)).succeeded)
         #expect(FileManager.default.fileExists(atPath: profile.appendingPathComponent(loader).path))
         #expect(!FileManager.default.fileExists(atPath: fixture.home.appendingPathComponent("other-profile").path))
         #expect(try service.apply(service.planAgentHooks(only: .opencode, install: false)).succeeded)
+
+        try fixture.write(original, to: global)
+        let reuse = try service.planAgentHooks(only: .opencode)
+        #expect(reuse.conflicts.isEmpty)
+        if reuse.canApply { #expect(try service.apply(reuse).succeeded) }
+        #expect(service.activationStatus(.opencode).path == global.path)
+        let overridePlugin = profile.appendingPathComponent(loader)
+        #expect(!FileManager.default.fileExists(atPath: overridePlugin.path))
+
+        try fixture.write(original, to: overridePlugin)
+        let duplicate = try service.planAgentHooks(only: .opencode)
+        #expect(!duplicate.canApply)
+        #expect(duplicate.conflicts.contains { $0.contains("both the global and override copies") })
+        #expect(try service.apply(service.planAgentHooks(only: .opencode, install: false)).succeeded)
         #expect(!FileManager.default.fileExists(atPath: global.path))
-        #expect(!FileManager.default.fileExists(atPath: profile.appendingPathComponent(loader).path))
+        #expect(!FileManager.default.fileExists(atPath: overridePlugin.path))
         #expect(try String(contentsOfFile: global.path + ".bak", encoding: .utf8) == original)
+    }
+
+    @Test(arguments: [true, false])
+    func openCodeConflictingFallbackRequiresVersionChoice(probe: Bool) throws {
+        let fixture = try Fixture()
+        try fixture.makeHookResources()
+        try fixture.write(AgentHooksInstall.OpenCode.marker(version: .v2) + "\nexport {}\n",
+                          to: fixture.resources.appendingPathComponent("agent-status/opencode/agterm-v2/tui.js"))
+        try fixture.write("#!/bin/sh\nexit 1\n", to: fixture.bin.appendingPathComponent("opencode"), mode: 0o755)
+        let profile = fixture.home.appendingPathComponent("profile")
+        let global = fixture.home.appendingPathComponent(".config/opencode")
+        try writeOpenCodePlugin(.v1, in: global, fixture: fixture)
+        try writeOpenCodePlugin(.v2, in: profile, fixture: fixture)
+
+        let service = serviceFor(fixture, opencode: profile.path)
+        let plan = try service.planAgentHooks(only: .opencode, probeOpenCodeVersion: probe)
+        #expect(!plan.canApply)
+        #expect(plan.conflicts.contains { $0.contains("choose --opencode-version") })
+        let chosen = serviceFor(fixture, opencode: profile.path, version: .v2)
+        #expect(try chosen.planAgentHooks(only: .opencode, probeOpenCodeVersion: probe).conflicts.isEmpty)
+    }
+
+    @Test func openCodeEmptyOverrideRemovesGlobalV1() throws {
+        let fixture = try Fixture()
+        try fixture.makeHookResources()
+        let xdg = fixture.home.appendingPathComponent("xdg")
+        let global = xdg.appendingPathComponent("opencode")
+        let plugin = try writeOpenCodePlugin(.v1, in: global, fixture: fixture)
+        let service = serviceFor(fixture, opencode: "", xdg: xdg.path)
+
+        let removal = try service.planAgentHooks(only: .opencode, install: false)
+        #expect(try service.apply(removal).succeeded)
+        #expect(!FileManager.default.fileExists(atPath: plugin.path))
+        #expect(FileManager.default.fileExists(atPath: plugin.path + ".bak"))
+    }
+
+    @discardableResult
+    private func writeOpenCodePlugin(_ version: AgentHooksInstall.OpenCode.Version, in directory: URL,
+                                     fixture: Fixture) throws -> URL {
+        let resource = fixture.resources.appendingPathComponent(
+            "agent-status/" + AgentHooksInstall.OpenCode.relativePath(version: version)
+        )
+        let path = AgentHooksInstall.OpenCode.pluginPath(configurationDirectory: directory.path, version: version)
+        let url = URL(fileURLWithPath: path)
+        try fixture.write(String(contentsOf: resource, encoding: .utf8), to: url)
+        return url
     }
 
     @Test func openCodeConfirmedMajorTakesPrecedenceOverFallback() throws {
@@ -122,7 +180,8 @@ struct AgentActivationReviewTests {
         #expect(try Data(contentsOf: external) == data)
     }
 
-    @Test func codexDisabledHooksAreNotCurrent() throws {
+    @Test(arguments: ["hooks", "codex_hooks"])
+    func codexDisabledHooksAreNotCurrent(feature: String) throws {
         let fixture = try Fixture()
         try fixture.makeHookResources()
         try fixture.write("#!/bin/sh\n", to: fixture.bin.appendingPathComponent("codex"), mode: 0o755)
@@ -130,7 +189,7 @@ struct AgentActivationReviewTests {
         #expect(try service.apply(service.planAgentHooks(only: .codex)).succeeded)
         let settings = service.environment.codexSettingsFile
         let current = try String(contentsOf: settings, encoding: .utf8)
-        let disabled = "[features]\nhooks = false\n\n" + current
+        let disabled = "[features]\n\(feature) = false\n\n" + current
         try fixture.write(disabled, to: settings)
         let status = service.activationStatus(.codex)
         #expect(status.state != .installed)
@@ -138,14 +197,18 @@ struct AgentActivationReviewTests {
         #expect(try String(contentsOf: settings, encoding: .utf8) == disabled)
     }
 
-    @Test func piActivationUsesConfiguredAgentDirectory() throws {
+    @Test(arguments: [false, true])
+    func piActivationUsesConfiguredAgentDirectory(fileURL: Bool) throws {
         let fixture = try Fixture()
         try fixture.makeHookResources()
         try fixture.write("#!/bin/sh\n", to: fixture.bin.appendingPathComponent("pi"), mode: 0o755)
         let profile = fixture.home.appendingPathComponent("Pi Profile")
-        let service = serviceFor(fixture, pi: profile.path)
+        let service = serviceFor(fixture, pi: fileURL ? profile.absoluteString : profile.path)
         let plugin = profile.appendingPathComponent("extensions/agterm-status.ts")
-        #expect(try service.apply(service.planAgentHooks(only: .pi)).succeeded)
+        let plan = try service.planAgentHooks(only: .pi)
+        // Check the destination before applying so the regression cannot write outside the fixture.
+        try #require(plan.steps.contains { $0.path == plugin.path })
+        #expect(try service.apply(plan).succeeded)
         #expect(service.activationStatus(.pi).path == plugin.path)
         #expect(FileManager.default.fileExists(atPath: plugin.path))
         #expect(!FileManager.default.fileExists(atPath: fixture.home.appendingPathComponent(".pi").path))

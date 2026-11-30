@@ -86,13 +86,18 @@ The package leaves activation to you.
 The installer creates missing profiles for detected agent executables and reports skipped agents.
 It keeps existing settings and other integrations such as herdr, saves the first version of each changed configuration file as `.bak`, and can be rerun safely.
 Same-named user-owned plugins and incompatible Codex TOML are reported as conflicts.
+Updates publish complete files and shared assets atomically. First backups are independent copies synced before a change.
+The CLI checks for edits before publishing. A save made between that check and the rename can race with the command.
 
 Use `--only claude`, `--only codex`, `--only pi`, or `--only opencode` to activate an individual agent.
 Claude Code honors `CLAUDE_CONFIG_DIR`, Codex honors `CODEX_HOME`, Pi honors `PI_CODING_AGENT_DIR`, and OpenCode honors `OPENCODE_CONFIG_DIR` and `XDG_CONFIG_HOME`.
+Pi accepts a local `file://` URL, and the OpenCode CLI integration treats an empty `OPENCODE_CONFIG_DIR` as unset.
 The CLI detects OpenCode on `PATH` or in `~/.local/bin` and uses its reported major.
 Use `--opencode-version v1|v2` as a fallback when detection is unavailable, or `--opencode-version skip` to omit OpenCode.
+The CLI requires that choice if detection is unavailable and the global and override directories contain different managed versions.
+OpenCode v1 reuses an existing managed global plugin when the override has no managed v1 copy.
 During a dry run, the CLI reads an existing entrypoint or uses the supplied fallback to preview OpenCode without running the agent or shell startup.
-If Codex hooks are disabled in `config.toml` or `hooks.json` already registers an agterm command, the CLI reports the setting or conflict for you to resolve.
+If Codex hooks are disabled through `features.hooks` or its `features.codex_hooks` alias, or `hooks.json` already registers an agterm command, the CLI reports the setting or conflict for you to resolve.
 Review Codex's new commands with `/hooks` to trust them, then restart OpenCode and restart Pi or run `/reload` there.
 
 To remove an agent's entries, use the same profile environment:

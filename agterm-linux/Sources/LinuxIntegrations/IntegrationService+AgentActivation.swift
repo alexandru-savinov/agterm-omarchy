@@ -114,7 +114,7 @@ private extension IntegrationService {
             appendCodexPlan(steps: &steps, warnings: &warnings, conflicts: &conflicts,
                             operations: &operations, activationInstall: install)
         } else if !install {
-            appendPluginRemoval(agent, openCode: openCode, steps: &steps, conflicts: &conflicts, operations: &operations)
+            appendPluginRemoval(agent, steps: &steps, conflicts: &conflicts, operations: &operations)
         }
         if install, conflicts.isEmpty {
             guard let source = environment.resource(named: "agent-status") else {
@@ -169,8 +169,7 @@ private extension IntegrationService {
         }
     }
 
-    func appendPluginRemoval(_ agent: IntegrationHookAgent, openCode: OpenCodeDetection?,
-                             steps: inout [IntegrationPlanStep], conflicts: inout [String],
+    func appendPluginRemoval(_ agent: IntegrationHookAgent, steps: inout [IntegrationPlanStep], conflicts: inout [String],
                              operations: inout [IntegrationOperation]) {
         if agent == .pi {
             appendPluginRemoval(at: (environment.piExtensionFile.path, AgentHooksInstall.piExtensionMarker,
@@ -178,7 +177,7 @@ private extension IntegrationService {
                                 steps: &steps, conflicts: &conflicts, operations: &operations)
             return
         }
-        guard let base = openCode?.configurationDirectory else { return }
+        guard let base = openCodeActivationDirectory else { return }
         var entries = AgentHooksInstall.OpenCode.Version.allCases.map { (base, $0) }
         // V1 loads the global directory even if OPENCODE_CONFIG_DIR is set.
         if let global = globalOpenCodeDirectory, global.path != base.path {
