@@ -22,6 +22,41 @@ struct OmarchyKeymapTests {
         #expect(keymap.builtinOverrides[.toggleFlag] == Chord(mods: [.command], key: "n"))
     }
 
+    @Test func omarchyKeymapInheritedDefaultsUseThePlatformTable() {
+        let text = "map cmd+n toggle_flag"
+        let chord = Chord(mods: [.command], key: "n")
+        let linux = parseLinuxKeymap(text)
+        #expect(linux.diagnostics.isEmpty)
+        #expect(linux.keymap.builtinOverrides[.toggleFlag] == chord)
+        #expect(linux.keymap.builtinOverrides[.newSession] == nil)
+        #expect(BuiltinAction.newSession.linuxDefaultChord == Chord(mods: [.control, .shift], key: "t"))
+
+        let mac = parseKeymap(text)
+        #expect(mac.diagnostics == [KeymapDiagnostic(line: 1, message: "chord conflicts with built-in 'new_session'; map skipped")])
+        #expect(mac.keymap.builtinOverrides[.toggleFlag] == nil)
+        #expect(mac.keymap.equivalent(for: .newSession) == chord)
+    }
+
+    @Test func omarchyKeymapUninstallKeepsUserShortcutActive() throws {
+        let fixture = try KeymapFixture()
+        let path = ConfigPaths.keymapPath(configDirectory: fixture.config)
+        let original = "map cmd+n toggle_flag\n"
+        let chord = Chord(mods: [.command], key: "n")
+        try FileManager.default.createDirectory(at: fixture.config, withIntermediateDirectories: false)
+        try original.write(to: path, atomically: true, encoding: .utf8)
+
+        try #require(fixture.service.apply(fixture.plan(install: true)).succeeded)
+        let installed = loadLinuxKeymap(configDirectory: fixture.config)
+        #expect(installed.diagnostics.isEmpty)
+        #expect(installed.keymap.builtinOverrides[.toggleFlag] == chord)
+
+        try #require(fixture.service.apply(fixture.plan(install: false)).succeeded)
+        #expect(try String(contentsOf: path, encoding: .utf8) == original)
+        let uninstalled = loadLinuxKeymap(configDirectory: fixture.config)
+        #expect(uninstalled.diagnostics.isEmpty)
+        #expect(uninstalled.keymap.builtinOverrides[.toggleFlag] == chord)
+    }
+
     @Test(arguments: ["create", "replace", "remove"])
     func omarchyKeymapConcurrentSaveIsPreserved(action: String) throws {
         let fixture = try KeymapFixture()

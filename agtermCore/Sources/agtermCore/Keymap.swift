@@ -120,14 +120,19 @@ public struct KeymapStore: Sendable {
 /// `unboundAfterRestoringStrandedDefaults` hands its default back to an action that ended up with nothing.
 /// Repeating one action is intentionally last-wins; collisions between distinct actions are order-independent.
 public func parseKeymap(_ text: String) -> (keymap: Keymap, diagnostics: [KeymapDiagnostic]) {
-    parseKeymap(text, additionalMonitorDefaults: [:])
+    parseKeymap(text, platformDefaults: nil)
 }
 
-/// A host can supply additional built-in defaults for monitor shadowing. Direct overrides that match
-/// those defaults go through the host's built-in collision policy.
+private let defaultKeymapChords = Dictionary(uniqueKeysWithValues: BuiltinAction.allCases.compactMap { action in
+    action.defaultChord.map { (action, $0) }
+})
+
+/// A host can supply its complete built-in default table. Omitted actions are keyless.
+/// Explicit maps of a host-supplied default keep that chord's default precedence.
 public func parseKeymap(
-    _ text: String, additionalMonitorDefaults: [BuiltinAction: Chord]
+    _ text: String, platformDefaults: [BuiltinAction: Chord]?
 ) -> (keymap: Keymap, diagnostics: [KeymapDiagnostic]) {
+    let defaults = platformDefaults ?? defaultKeymapChords
     // collected in file order, NOT folded into a dict yet, so repeated actions can settle last-wins
     // before collision checks run against the fully resolved chord set.
     var mapLines: [ParsedMapLine] = []
@@ -180,7 +185,7 @@ public func parseKeymap(
     } || commandLines.contains { line in
         line.alternatives.contains { $0.keybind.first == oldDashboardChord }
     }
-    if !horizontalMapped, oldConfigUsesHorizontalChord {
+    if defaults[.toggleHorizontalSplit] == oldDashboardChord, !horizontalMapped, oldConfigUsesHorizontalChord {
         compatibilityUnbound.insert(.toggleHorizontalSplit)
     }
     // Cmd-Shift-G was previously free. An existing explicit binding on it keeps working; Dashboard becomes
@@ -195,10 +200,12 @@ public func parseKeymap(
     } || commandLines.contains { line in
         line.alternatives.contains { $0.keybind.first == newDashboardChord }
     }
-    if !dashboardMapped, oldConfigUsesNewDashboardChord { compatibilityUnbound.insert(.dashboard) }
+    if defaults[.dashboard] == newDashboardChord, !dashboardMapped, oldConfigUsesNewDashboardChord {
+        compatibilityUnbound.insert(.dashboard)
+    }
     // later defaults: explicit bindings keep these chords unless the new action is mapped.
     for newAction in [BuiltinAction.attachRemote, .toggleOverlay] {
-        guard let newChord = newAction.defaultChord else { continue }
+        guard let newChord = newAction.defaultChord, defaults[newAction] == newChord else { continue }
         let mapped = resolved.overrides.contains { $0.action == newAction }
             || resolved.alternatives[newAction] != nil || resolved.unbound.contains(newAction)
         let oldConfigUsesChord = resolved.overrides.contains {
@@ -210,13 +217,12 @@ public func parseKeymap(
         }
         if !mapped, oldConfigUsesChord { compatibilityUnbound.insert(newAction) }
     }
-    let hostOverrides = resolved.overrides.filter { additionalMonitorDefaults[$0.action] == $0.chord }
-    let sharedOverrides = resolved.overrides.filter { additionalMonitorDefaults[$0.action] != $0.chord }
-    // These overrides vacate the shared defaults while the host handles collisions on their new chords.
-    let sharedUnbound = compatibilityUnbound.union(hostOverrides.map(\.action))
-    var builtinOverrides = resolveBuiltinOverrides(sharedOverrides, unbound: sharedUnbound,
+    let explicitDefaults = resolved.overrides.filter { platformDefaults?[$0.action] == $0.chord }
+    let customOverrides = resolved.overrides.filter { platformDefaults?[$0.action] != $0.chord }
+    // Explicit host defaults already take part in collision checks through the default table.
+    var builtinOverrides = resolveBuiltinOverrides(customOverrides, unbound: compatibilityUnbound, defaults: defaults,
                                                    alternatives: resolved.alternatives, diagnostics: &diagnostics)
-    for override in hostOverrides {
+    for override in explicitDefaults {
         builtinOverrides[override.action] = override.chord
     }
 
@@ -225,12 +231,8 @@ public func parseKeymap(
     var menuOwners: [Chord: BuiltinAction] = [:]
     for action in BuiltinAction.allCases {
         guard let chord = resolvedMenuChord(action, overrides: builtinOverrides,
-                                            unbound: compatibilityUnbound) else { continue }
+                                            unbound: compatibilityUnbound, defaults: defaults) else { continue }
         menuOwners[chord] = action
-    }
-    for (action, chord) in additionalMonitorDefaults
-    where builtinOverrides[action] == nil && !compatibilityUnbound.contains(action) {
-        if menuOwners[chord] == nil { menuOwners[chord] = action }
     }
     let rejectedOverrideActions = Set(resolved.overrides.map(\.action)).subtracting(builtinOverrides.keys)
     let survivors = validateBindings(monitorAlternatives(commandLines: commandLines,
@@ -246,6 +248,7 @@ public func parseKeymap(
                    builtinSequences: sequences,
                    builtinUnbound: unboundAfterRestoringStrandedDefaults(compatibilityUnbound,
                                                                          overrides: builtinOverrides,
+                                                                         defaults: defaults,
                                                                          survivors: survivors),
                    builtinRepeating: Set(sequences.filter { action, keybinds in
                        resolved.alternatives[action]?.repeats == true && keybinds.contains { $0.count > 1 }
@@ -323,9 +326,9 @@ private enum DropScope {
 /// The menu chord an action resolves to against a given override set — the parse-time spelling of
 /// `Keymap.equivalent(for:)`, shared by the built-in collision fixpoint and the cross-section chord set.
 private func resolvedMenuChord(_ action: BuiltinAction, overrides: [BuiltinAction: Chord],
-                               unbound: Set<BuiltinAction>) -> Chord? {
+                               unbound: Set<BuiltinAction>, defaults: [BuiltinAction: Chord]) -> Chord? {
     if let chord = overrides[action] { return chord }
-    return unbound.contains(action) ? nil : action.defaultChord
+    return unbound.contains(action) ? nil : defaults[action]
 }
 
 /// A binding token's alternatives as raw-substring / parsed-keybind pairs — the shape the whole parse carries
@@ -406,6 +409,7 @@ private func resolveMapLines(_ mapLines: [ParsedMapLine])
 /// another built-in may claim the default they no longer use. `alternatives` names the lines that also carry
 /// monitor-bound binds, which this pass never touches — only a line offering nothing else is skipped whole.
 private func resolveBuiltinOverrides(_ overrides: [ParsedOverride], unbound: Set<BuiltinAction>,
+                                     defaults: [BuiltinAction: Chord],
                                      alternatives: [BuiltinAction: MapLineAlternatives],
                                      diagnostics: inout [KeymapDiagnostic]) -> [BuiltinAction: Chord] {
     // fold last-wins, remembering each winner's file line for its diagnostic.
@@ -419,7 +423,7 @@ private func resolveBuiltinOverrides(_ overrides: [ParsedOverride], unbound: Set
     // Drop a whole collision batch per pass. Diagnostics remain in file order regardless of dictionary order.
     var pending: [(loser: BuiltinAction, peer: BuiltinAction, line: Int)] = []
     while true {
-        let drops = builtinCollisionDrops(candidates: candidates, unbound: unbound,
+        let drops = builtinCollisionDrops(candidates: candidates, unbound: unbound, defaults: defaults,
                                           overrideLine: overrideLine)
         guard !drops.isEmpty else { break }
         for drop in drops {
@@ -441,13 +445,14 @@ private func resolveBuiltinOverrides(_ overrides: [ParsedOverride], unbound: Set
 /// One fixpoint iteration: every overridden owner participating in a collision, paired with a stable peer
 /// for its diagnostic. Empty when the candidate set is collision-free.
 private func builtinCollisionDrops(candidates: [BuiltinAction: Chord], unbound: Set<BuiltinAction>,
+                                   defaults: [BuiltinAction: Chord],
                                    overrideLine: [BuiltinAction: Int])
     -> [(loser: BuiltinAction, peer: BuiltinAction, line: Int)] {
     // an unbound action holds no chord, so its shipped default stops blocking another built-in. It has no
     // candidate to drop either, which keeps the loop terminating.
     var ownersByChord: [Chord: [BuiltinAction]] = [:]
     for action in BuiltinAction.allCases {
-        guard let chord = resolvedMenuChord(action, overrides: candidates, unbound: unbound) else { continue }
+        guard let chord = resolvedMenuChord(action, overrides: candidates, unbound: unbound, defaults: defaults) else { continue }
         ownersByChord[chord, default: []].append(action)
     }
 
@@ -645,6 +650,7 @@ private func applySurvivingShortcuts(to commandLines: [ParsedCommandLine],
 /// permitted — the passes above ran against a chord set this action had vacated.
 private func unboundAfterRestoringStrandedDefaults(_ unbound: Set<BuiltinAction>,
                                                    overrides: [BuiltinAction: Chord],
+                                                   defaults: [BuiltinAction: Chord],
                                                    survivors: [MonitorAlternative]) -> Set<BuiltinAction> {
     let stillBound = Set(survivors.compactMap { survivor -> BuiltinAction? in
         guard case .builtin(let action) = survivor.target else { return nil }
@@ -655,12 +661,12 @@ private func unboundAfterRestoringStrandedDefaults(_ unbound: Set<BuiltinAction>
 
     var occupied = Set(survivors.compactMap(\.keybind.first))
     for action in BuiltinAction.allCases where !stranded.contains(action) {
-        guard let chord = resolvedMenuChord(action, overrides: overrides, unbound: unbound) else { continue }
+        guard let chord = resolvedMenuChord(action, overrides: overrides, unbound: unbound, defaults: defaults) else { continue }
         occupied.insert(chord)
     }
     // the shipped defaults are all distinct, so two stranded actions can never want the same chord.
     return unbound.subtracting(stranded.filter { action in
-        guard let chord = action.defaultChord else { return false }
+        guard let chord = defaults[action] else { return false }
         return !occupied.contains(chord)
     })
 }

@@ -7,9 +7,8 @@ package func isLinuxReservedChord(_ chord: Chord) -> Bool {
     isReservedMonitorChord(chord) || chord == linuxPreferencesChord
 }
 
-/// Re-resolve parsed overrides against the Linux default chord table. The shared parser already does
-/// this against upstream's macOS defaults, but removing a Linux-reserved override restores a different
-/// default and can expose a fresh collision. Iterate to a fixpoint because dropping one override may
+/// Re-resolve parsed overrides after dropping Linux-reserved chords. Removing an override can restore
+/// a default and expose a fresh collision. Iterate to a fixpoint because dropping one override may
 /// restore another Linux default that invalidates a second override.
 private func resolveLinuxBuiltinOverrides(
     _ parsed: [BuiltinAction: Chord], unbound: Set<BuiltinAction>, diagnostics: inout [KeymapDiagnostic]
@@ -50,7 +49,7 @@ private func resolveLinuxBuiltinOverrides(
     }
 }
 
-private let linuxMonitorDefaults = Dictionary(uniqueKeysWithValues: BuiltinAction.allCases.compactMap { action in
+private let linuxKeymapDefaults = Dictionary(uniqueKeysWithValues: BuiltinAction.allCases.compactMap { action in
     action.linuxDefaultChord.map { (action, $0) }
 })
 
@@ -59,7 +58,7 @@ package func loadLinuxKeymap(configDirectory: URL) -> (keymap: Keymap, diagnosti
 }
 
 package func parseLinuxKeymap(_ text: String) -> (keymap: Keymap, diagnostics: [KeymapDiagnostic]) {
-    let (parsed, baseDiagnostics) = parseKeymap(text, additionalMonitorDefaults: linuxMonitorDefaults)
+    let (parsed, baseDiagnostics) = parseKeymap(text, platformDefaults: linuxKeymapDefaults)
     var diagnostics = baseDiagnostics
     var overrides = parsed.builtinOverrides
     for (action, chord) in parsed.builtinOverrides.sorted(by: { $0.key.rawValue < $1.key.rawValue })
@@ -75,8 +74,8 @@ package func parseLinuxKeymap(_ text: String) -> (keymap: Keymap, diagnostics: [
         unbound: parsed.builtinUnbound,
         diagnostics: &diagnostics
     )
-    // Dropping an override restores that action's Linux default. Re-check custom commands against the
-    // resulting Linux chord set because the shared parser validated against the upstream macOS defaults.
+    // Dropping an override restores that action's Linux default. Re-check monitor bindings against
+    // the resulting chord set.
     let activeBuiltinChords: Set<Chord> = Set(BuiltinAction.allCases.compactMap { action -> Chord? in
         if parsed.builtinUnbound.contains(action), overrides[action] == nil { return nil }
         return overrides[action] ?? action.linuxDefaultChord

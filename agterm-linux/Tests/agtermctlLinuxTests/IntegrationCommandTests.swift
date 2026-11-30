@@ -137,11 +137,16 @@ struct IntegrationCommandTests {
         try #require(preview.status == 0, "\(preview.output) \(preview.error)")
         try #require(fixture.run(arguments).status == 0)
         let merged = try String(contentsOf: keymap, encoding: .utf8)
-        #expect(merged.hasSuffix(original))
+        try #require(merged.hasSuffix(original))
         let baseline = parseLinuxKeymap(original)
         let installed = parseLinuxKeymap(merged)
         #expect(baseline.diagnostics.count == 1)
-        #expect(installed.diagnostics == baseline.diagnostics)
+        let profileLineCount = merged.dropLast(original.count).utf8.filter { $0 == 10 }.count
+        let shiftedDiagnostics = baseline.diagnostics.map { diagnostic in
+            KeymapDiagnostic(line: diagnostic.line == 0 ? 0 : diagnostic.line + profileLineCount,
+                             message: diagnostic.message)
+        }
+        #expect(installed.diagnostics == shiftedDiagnostics)
         if original.hasPrefix("command") {
             #expect(installed.keymap.commands.first(where: { $0.name == "Mine" })?.shortcut == "alt+x")
         } else {
