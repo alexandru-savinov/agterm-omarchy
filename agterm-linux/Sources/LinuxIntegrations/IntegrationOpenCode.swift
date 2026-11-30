@@ -90,8 +90,12 @@ extension IntegrationService {
         }
 
         let directories = [base, globalOpenCodeDirectory].compactMap { $0 }
-        let entries = Set(directories).flatMap { directory in
+        var seenPlugins: Set<String> = []
+        let entries = directories.flatMap { directory in
             managedOpenCodeVersions(in: directory).map { (directory: directory, version: $0) }
+        }.filter { entry in
+            let path = AgentHooksInstall.OpenCode.pluginPath(configurationDirectory: entry.directory.path, version: entry.version)
+            return seenPlugins.insert(IntegrationFilesystem.resolvedWriteTarget(URL(fileURLWithPath: path)).path).inserted
         }
         if detection.version == nil {
             let versions = Set(entries.map(\.version))
@@ -105,7 +109,7 @@ extension IntegrationService {
         if detection.version == .v1 {
             let v1 = entries.filter { $0.version == .v1 }
             if v1.count > 1 {
-                detection.activationConflict = "OpenCode v1 loads both the global and override copies of the agterm plugin. "
+                detection.activationConflict = "OpenCode has both the global and override copies of the managed v1 plugin. "
                     + "Run agtermctl integration uninstall hooks --only opencode, then install again."
             } else if let existing = v1.first {
                 detection.configurationDirectory = existing.directory

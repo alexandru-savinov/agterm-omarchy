@@ -7,6 +7,8 @@ import Darwin
 #endif
 
 enum IntegrationFilesystem {
+    private static let legacyCodexNotifier = "codex-notify.sh"
+
     static func validate(_ operation: IntegrationOperation) throws {
         switch operation {
         case .validate(let path, let expected):
@@ -122,8 +124,11 @@ enum IntegrationFilesystem {
         let fm = FileManager.default
         guard itemType(source) == .typeDirectory, itemType(destination) == .typeDirectory,
               let sourceEntries = try? fm.subpathsOfDirectory(atPath: source.path).sorted(),
-              let destinationEntries = try? fm.subpathsOfDirectory(atPath: destination.path).sorted(),
-              sourceEntries == destinationEntries else { return false }
+              var destinationEntries = try? fm.subpathsOfDirectory(atPath: destination.path).sorted() else { return false }
+        if bakedCLI != nil, !sourceEntries.contains(legacyCodexNotifier), managedLegacyCodexNotifier(in: destination) != nil {
+            destinationEntries.removeAll { $0 == legacyCodexNotifier }
+        }
+        guard sourceEntries == destinationEntries else { return false }
 
         for relative in sourceEntries {
             let sourceItem = source.appendingPathComponent(relative)
@@ -172,6 +177,13 @@ enum IntegrationFilesystem {
                   text.localizedCaseInsensitiveContains("agterm") else { return false }
         }
         return true
+    }
+
+    private static func managedLegacyCodexNotifier(in directory: URL) -> URL? {
+        let script = directory.appendingPathComponent(legacyCodexNotifier)
+        guard itemType(script) == .typeRegular,
+              let text = try? read(script), text.localizedCaseInsensitiveContains("agterm-agent-status") else { return nil }
+        return script
     }
 
     static func read(_ url: URL) throws -> String? {
@@ -251,7 +263,14 @@ enum IntegrationFilesystem {
             try publishItem(for: operation, at: destination, mode: expected.value == "missing" ? .exclusive : .exchange,
                             checkpoint: hookCheckpoint) { staged in
                 try copyTree(source, staged)
-                if let bakedCLI { try bakeCLIPath(bakedCLI, in: staged) }
+                if let bakedCLI {
+                    try bakeCLIPath(bakedCLI, in: staged)
+                    let stagedNotify = staged.appendingPathComponent(legacyCodexNotifier)
+                    // Codex profiles and running sessions can outlive this activation's environment.
+                    if itemType(stagedNotify) == nil, let liveNotify = managedLegacyCodexNotifier(in: destination) {
+                        try FileManager.default.copyItem(at: liveNotify, to: stagedNotify)
+                    }
+                }
             }
             return IntegrationOperationResult(action: "Copy", path: destinationPath, success: true,
                                               message: "installed bundled resources")

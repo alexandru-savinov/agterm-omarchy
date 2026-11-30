@@ -96,18 +96,28 @@ struct HookFilesystemTests {
         try Self.checkBackup(path, expected: step != .backupStaged)
     }
 
-    @Test(arguments: [HookFilesystemStep.parentCreated, .parentSynced, .replacementStaged,
-                      .beforePublish, .published, .publicationSynced])
-    func firstPluginInstallCanBeRetriedAfterProcessDeath(step: HookFilesystemStep) async throws {
+    @Test(arguments: [(HookFilesystemStep.parentCreated, 1), (.parentSynced, 1),
+                      (.parentCreated, 2), (.parentSynced, 2),
+                      (.replacementStaged, 1), (.beforePublish, 1), (.published, 1), (.publicationSynced, 1)])
+    func firstPluginInstallCanBeRetriedAfterProcessDeath(interruption: (HookFilesystemStep, Int)) async throws {
+        let (step, occurrence) = interruption
         let fixture = try Fixture()
-        let path = fixture.root.appendingPathComponent("profile/extensions/plugin.js")
+        let profile = fixture.root.appendingPathComponent("profile")
+        let extensions = profile.appendingPathComponent("extensions")
+        let path = extensions.appendingPathComponent("plugin.js")
 
-        _ = try await #require(processExitsWith: .signal(SIGKILL)) { [path = path as URL, name = step.rawValue as String] in
+        _ = try await #require(processExitsWith: .signal(SIGKILL)) { [path = path as URL, name = step.rawValue as String, occurrence = occurrence as Int] in
+            var remaining = occurrence
             _ = try IntegrationFilesystem.apply(Self.pluginOperation(path, backup: false), hookCheckpoint: {
-                Self.killAt($0, name: name)
+                guard $0.rawValue == name else { return }
+                remaining -= 1
+                if remaining == 0 { Self.killAt($0, name: name) }
             })
         }
 
+        let stoppedAtProfile = [.parentCreated, .parentSynced].contains(step) && occurrence == 1
+        #expect(FileManager.default.fileExists(atPath: profile.path))
+        #expect(FileManager.default.fileExists(atPath: extensions.path) == !stoppedAtProfile)
         let published = [.published, .publicationSynced].contains(step)
         #expect(FileManager.default.fileExists(atPath: path.path) == published)
         if !published { _ = try IntegrationFilesystem.apply(Self.pluginOperation(path, backup: false)) }

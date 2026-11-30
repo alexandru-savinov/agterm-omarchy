@@ -398,15 +398,15 @@ struct IntegrationServiceTests {
         try fixture.makeHookResources()
         let destination = fixture.home.appendingPathComponent(".config/agterm/agent-status")
         try fixture.write(
-            "#!/bin/sh\n# agterm-agent-status — retired Codex notify chain\n",
-            to: destination.appendingPathComponent("codex-notify.sh"), mode: 0o755
+            "#!/bin/sh\n# agterm-agent-status — retired helper\n",
+            to: destination.appendingPathComponent("retired-helper.sh"), mode: 0o755
         )
 
         let service = fixture.service(path: [])
         let plan = try service.planHooks()
         #expect(plan.canApply)
         #expect(try service.apply(plan).succeeded)
-        #expect(!FileManager.default.fileExists(atPath: destination.appendingPathComponent("codex-notify.sh").path))
+        #expect(!FileManager.default.fileExists(atPath: destination.appendingPathComponent("retired-helper.sh").path))
         #expect(service.status()[.claudeHooks]?.state == .installed)
     }
 

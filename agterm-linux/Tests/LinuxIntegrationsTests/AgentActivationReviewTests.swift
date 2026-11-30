@@ -4,6 +4,44 @@ import agtermCore
 @testable import LinuxIntegrations
 
 struct AgentActivationReviewTests {
+    @Test(arguments: [IntegrationHookAgent.pi, .codex])
+    func assetSwapPreservesLegacyCodexNotify(agent: IntegrationHookAgent) throws {
+        struct ActivationInterrupted: Error {}
+
+        let fixture = try Fixture()
+        try fixture.makeHookResources()
+        try fixture.write("#!/bin/sh\n", to: fixture.bin.appendingPathComponent(agent.rawValue), mode: 0o755)
+        let service = serviceFor(fixture)
+        let legacy = service.environment.hooksDirectory.appendingPathComponent("codex-notify.sh")
+        let script = "#!/bin/sh\n# agterm-agent-status — legacy Codex notify\n"
+        try fixture.write(script, to: legacy, mode: 0o755)
+        // Pi may be activated from a shell that cannot see another running agent's CODEX_HOME.
+        let config = agent == .pi ? fixture.root.appendingPathComponent("alternate-codex/config.toml")
+            : service.environment.codexSettingsFile
+        let original = "notify = [\"\(legacy.path)\"]\n"
+        try fixture.write(original, to: config)
+
+        let plan = try service.planAgentHooks(only: agent)
+        if agent == .codex {
+            let asset = try #require(plan.operations.first { $0.changesFilesystem })
+            #expect(throws: ActivationInterrupted.self) {
+                try IntegrationFilesystem.apply(asset, hookCheckpoint: { step in
+                    if step == .published { throw ActivationInterrupted() }
+                })
+            }
+        } else {
+            #expect(try service.apply(plan).succeeded)
+        }
+        #expect(try String(contentsOf: config, encoding: .utf8) == original)
+        #expect((try? String(contentsOf: legacy, encoding: .utf8)) == script)
+        #expect(FileManager.default.isExecutableFile(atPath: legacy.path))
+        if agent == .codex {
+            #expect(try service.apply(service.planAgentHooks(only: .codex)).succeeded)
+            #expect(try !String(contentsOf: config, encoding: .utf8).contains("codex-notify.sh"))
+        }
+        #expect(try !service.planAgentHooks(only: agent).canApply)
+    }
+
     @Test func pluginEditAtRemovalSurvives() throws {
         let fixture = try Fixture()
         let plugin = fixture.home.appendingPathComponent("plugin.js").resolvingSymlinksInPath()
@@ -119,6 +157,25 @@ struct AgentActivationReviewTests {
         #expect(plan.conflicts.contains { $0.contains("choose --opencode-version") })
         let chosen = serviceFor(fixture, opencode: profile.path, version: .v2)
         #expect(try chosen.planAgentHooks(only: .opencode, probeOpenCodeVersion: probe).conflicts.isEmpty)
+    }
+
+    @Test func openCodeSymlinkedOverrideReinstallsOneV1Plugin() throws {
+        let fixture = try Fixture()
+        try fixture.makeHookResources()
+        try fixture.write("#!/bin/sh\necho 1.2.3\n", to: fixture.bin.appendingPathComponent("opencode"), mode: 0o755)
+        let global = fixture.home.appendingPathComponent(".config/opencode")
+        let plugin = try writeOpenCodePlugin(.v1, in: global, fixture: fixture)
+        let original = try String(contentsOf: plugin, encoding: .utf8)
+        let profile = fixture.home.appendingPathComponent("profile")
+        try FileManager.default.createSymbolicLink(at: profile, withDestinationURL: global)
+        let service = serviceFor(fixture, opencode: profile.path)
+
+        let reinstall = try service.planAgentHooks(only: .opencode)
+        try #require(reinstall.conflicts.isEmpty)
+        #expect(try service.apply(reinstall).succeeded)
+        #expect(try !service.planAgentHooks(only: .opencode).canApply)
+        #expect(try FileManager.default.destinationOfSymbolicLink(atPath: profile.path) == global.path)
+        #expect(try String(contentsOf: plugin, encoding: .utf8) == original)
     }
 
     @Test func openCodeEmptyOverrideRemovesGlobalV1() throws {
