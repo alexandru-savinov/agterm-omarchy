@@ -203,6 +203,8 @@ Source the recipe in Bash or zsh to use the functions in that shell.
 
 The sessions open in the caller's workspace.
 Each editor shares its session with the shell through a top/bottom split.
+agterm selects each new session to start its program, then returns to the first editor or agent.
+Use `agterm_tsl COUNT -- EXECUTABLE [ARG ...]` for a literal executable path with optional arguments.
 Use the sidebar to switch to the other sessions.
 See the [Omarchy terminal manual at `fa3c8332`](https://github.com/omacom/omarchy/blob/fa3c833238fa55042d6f10a4d59d33d51aea6381/manual/15-terminal.md#tmux-layout-functions).
 

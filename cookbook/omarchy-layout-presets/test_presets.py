@@ -3,6 +3,7 @@
 
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -37,7 +38,7 @@ def call(*argv):
 
 def new(cwd, name, command):
     return call("session", "new", "--before", ORIGIN, "--cwd", str(cwd), "--name", name,
-                "--no-select", "--command", command)
+                "--command", command)
 
 
 def editor(cwd, command, number=1):
@@ -56,12 +57,16 @@ def select(number=1):
 class PresetsTest(unittest.TestCase):
     maxDiff = None
 
-    def check_preset(self, args, expected, status=0, projects=True, **overrides):
+    def check_preset(self, args, expected, status=0, projects=True, *, project_name="project space",
+                     extra_project=None, noglob=False, execute=False, **overrides):
         for shell in ("bash", "zsh"):
             with self.subTest(shell=shell), tempfile.TemporaryDirectory() as tmp:
                 base = Path(tmp).resolve()
-                cwd = base / "project space"
+                cwd = base / project_name
                 cwd.mkdir()
+                if project_name != "project space":
+                    # A sanitized cwd would name an existing but different directory.
+                    (base / "project space").mkdir()
                 stub = base / "agtermctl stub"
                 stub.write_text(STUB, encoding="utf-8")
                 stub.chmod(0o755)
@@ -83,18 +88,33 @@ class PresetsTest(unittest.TestCase):
                 if projects:
                     (cwd / "a folder").mkdir()
                     (cwd / "b project").mkdir()
+                if extra_project is not None:
+                    (cwd / extra_project).mkdir()
                 (cwd / ".hidden").mkdir()
                 (cwd / "file").touch()
                 binary = shutil.which(shell)
                 self.assertIsNotNone(binary, f"{shell} is required")
                 startup = ["--noprofile", "--norc"] if shell == "bash" else ["-f"]
+                script = '. "$1"; shift; "$@"'
+                if noglob:
+                    disable_glob = "set -f" if shell == "bash" else "setopt noglob"
+                    script = f'{disable_glob}; {script}; [[ -o noglob ]]'
+                if execute:
+                    executable = cwd / args[3]
+                    executable.write_text('#!/bin/sh\nprintf "%s\\n" "$#" "$@"\n', encoding="utf-8")
+                    executable.chmod(0o755)
                 result = subprocess.run(
-                    [binary, *startup, "-eu", "-c", '. "$1"; shift; "$@"', shell, str(RECIPE), *args],
+                    [binary, *startup, "-eu", "-c", script, shell, str(RECIPE), *args],
                     check=False, cwd=cwd, env=env, text=True, capture_output=True, timeout=15,
                 )
                 self.assertEqual(result.returncode, status, result.stderr)
                 actual = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
                 self.assertEqual(actual, expected(cwd))
+                if execute:
+                    command = actual[0][actual[0].index("--command") + 1]
+                    launch = subprocess.run(shlex.split(command), check=True, cwd=cwd, env=env, text=True,
+                                            capture_output=True, timeout=15)
+                    self.assertEqual(launch.stdout.splitlines(), [str(len(args[4:])), *args[4:]])
 
     def test_tdl_editor_shell_and_two_agents(self):
         def expected(cwd):
@@ -125,10 +145,22 @@ class PresetsTest(unittest.TestCase):
                 new(second, "Agent 1 · b project", "bash -c 'omarchy-agent --inline'"),
                 select(),
             ]
-        self.check_preset(["agterm_tdlm", "a"], expected)
+        for noglob in (False, True):
+            with self.subTest(noglob=noglob):
+                self.check_preset(["agterm_tdlm", "a"], expected, noglob=noglob)
 
     def test_tdlm_empty_parent(self):
         self.check_preset(["agterm_tdlm", "c"], lambda _: [], projects=False)
+        self.check_preset(["agterm_tdlm", "c"], lambda _: [], projects=False, noglob=True)
+
+    def test_tdlm_rejects_invalid_child_before_creating_any_rows(self):
+        self.check_preset(["agterm_tdlm", "c"], lambda _: [], status=2, extra_project="z\nproject")
+
+    def test_rejects_project_cwd_that_agterm_would_sanitize(self):
+        for args, character in ((["agterm_tdl", "c"], "\t"), (["agterm_tds"], "\n"),
+                                (["agterm_tsl", "1", "cy"], "\x7f")):
+            with self.subTest(preset=args[0], character=repr(character)):
+                self.check_preset(args, lambda _: [], status=2, project_name=f"project{character} space")
 
     def test_tsl_repeats_shortcut_with_args(self):
         self.check_preset(["agterm_tsl", "3", "cy", "--model", "my model"], lambda cwd: [
@@ -145,6 +177,20 @@ class PresetsTest(unittest.TestCase):
             new(cwd, "Agent 1 · project space", "bash -c 'printf x | cat'"),
             select(),
         ])
+
+    def test_tsl_accepts_literal_executable_with_or_without_arguments(self):
+        self.check_preset(["agterm_tsl", "1", "--", "./my executable"], lambda cwd: [
+            new(cwd, "Agent 1 · project space", r"bash -c 'exec -- '\''./my executable'\'''"),
+            select(),
+        ], execute=True)
+        self.check_preset(["agterm_tsl", "1", "--", "./my executable", "arg space"], lambda cwd: [
+            new(cwd, "Agent 1 · project space", r"bash -c 'exec -- '\''./my executable'\'' '\''arg space'\'''"),
+            select(),
+        ], execute=True)
+
+    def test_tsl_rejects_literal_mode_without_an_executable(self):
+        for args in (["agterm_tsl", "1", "--"], ["agterm_tsl", "1", "--", ""]):
+            self.check_preset(args, lambda _: [], status=2)
 
     def test_missing_context_and_invalid_count_do_not_call_cli(self):
         self.check_preset(["agterm_tdl", "c"], lambda _: [], status=1, AGTERM_SOCKET="")

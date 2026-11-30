@@ -30,7 +30,7 @@ The development layouts use the calling shell's `EDITOR` command, with `omarchy-
 
 ## Usage
 
-Run a preset from the project directory in a regular agterm session.
+Run a preset from the project directory in a regular agterm session with terminal zoom off.
 
 ```bash
 agterm_tdl c
@@ -39,12 +39,16 @@ agterm_tds
 agterm_tdlm a
 agterm_tsl 4 cy
 agterm_tsl 3 codex --model "my model"
+agterm_tsl 1 -- "/path/to/my executable"
 ```
 
 - `agterm_tdl AGENT [SECOND_AGENT]` opens `$EDITOR .` over a shell and one or two agent sessions.
 - `agterm_tds` opens `nvim .` over a shell, plus `hunk diff --watch` and `opencode` sessions.
 - `agterm_tdlm AGENT [SECOND_AGENT]` opens a development layout for each immediate non-hidden subdirectory, naming rows by project and selecting the first editor.
-- `agterm_tsl COUNT COMMAND [ARG ...]` opens that many agent sessions and selects the first. Pass a quoted Bash command line to use operators, or a program followed by separate arguments.
+- `agterm_tsl COUNT COMMAND [ARG ...]` opens that many agent sessions and selects the first.
+  Pass a quoted Bash command line to use operators, or a program followed by separate arguments.
+- `agterm_tsl COUNT -- EXECUTABLE [ARG ...]` runs the literal executable with the given arguments.
+  Use `--` for an executable path that contains spaces, including when it takes zero arguments.
 
 The shortcuts use the same programs and options as Omarchy's aliases.
 Use the full program name when you want its default approval behavior.
@@ -62,7 +66,9 @@ See the [pinned aliases](https://github.com/omacom/omarchy/blob/fa3c833238fa5504
 Each new row is inserted before `$AGTERM_SESSION_ID` in the window named by `$AGTERM_WINDOW_ID`.
 The session anchor resolves its current workspace even if the shell's `$AGTERM_WORKSPACE_ID` reflects an earlier location.
 Every call uses `$AGTERM_SOCKET`, and programs start with `session new --command`.
-The recipe selects the editor or first agent by the ID returned by agtermctl after creating the layout.
+Each creation selects the new row so GTK can start its program.
+Once the layout is open, the recipe selects the first editor or agent by its returned ID.
+The recipe rejects project paths containing ASCII control characters before creating any rows.
 
 ## Limits
 

@@ -7,6 +7,16 @@ _agterm_omarchy_context() {
         printf '%s\n' 'Run this preset from an agterm session with a socket and window ID.' >&2
         return 1
     fi
+    _agterm_omarchy_check_cwd "$PWD"
+}
+
+_agterm_omarchy_check_cwd() {
+    # Match the C0 and DEL characters TerminalText strips from a session cwd.
+    local LC_ALL=C
+    if [[ $1 == *[[:cntrl:]]* ]]; then
+        printf 'Project path contains a control character: %q\n' "$1" >&2
+        return 2
+    fi
 }
 
 _agterm_omarchy_ctl() {
@@ -32,6 +42,7 @@ _agterm_omarchy_agent() {
         cx) line='printf "\033[2J\033[3J\033[H" && exec claude --permission-mode auto' ;;
         cy) line='codex --approve-for-me' ;;
         a)  line='omarchy-agent --inline' ;;
+        --) line='exec --' ;;
         *)
             if (( $# == 1 )); then
                 printf '%s' "$1"
@@ -49,8 +60,9 @@ _agterm_omarchy_agent() {
 
 _agterm_omarchy_new() {
     # The session anchor resolves its current workspace, even after a sidebar move.
+    # Creation must select each row so GTK realizes its terminal and starts its command.
     _agterm_omarchy_ctl session new --before "$AGTERM_SESSION_ID" --cwd "$1" \
-        --name "$2" --no-select --command "bash -c $(_agterm_omarchy_quote "$3")"
+        --name "$2" --command "bash -c $(_agterm_omarchy_quote "$3")"
 }
 
 _agterm_omarchy_layout() {
@@ -105,16 +117,26 @@ agterm_tdlm() (
         return 2
     fi
     _agterm_omarchy_context || return
-    # A directory without child projects is also valid in zsh's default NOMATCH mode.
+    # Enable globbing in this subshell and allow a directory with no child projects.
     if [[ -n ${ZSH_VERSION:-} ]]; then
+        setopt glob
         unsetopt nomatch globdots
     else
+        set +f
         shopt -u failglob dotglob
     fi
     local directory editor first=''
+    local -a directories
+    directories=()
     for directory in "${PWD%/}"/*/; do
         [[ -d $directory ]] || continue
-        editor=$(_agterm_omarchy_dev "${directory%/}" "$@") || return
+        directory=${directory%/}
+        _agterm_omarchy_check_cwd "$directory" || return
+        directories+=("$directory")
+    done
+    # Bash 3.2 with nounset treats an empty array as unset.
+    for directory in ${directories[@]+"${directories[@]}"}; do
+        editor=$(_agterm_omarchy_dev "$directory" "$@") || return
         first=${first:-$editor}
     done
     if [[ -n $first ]]; then
@@ -125,8 +147,10 @@ agterm_tdlm() (
 agterm_tsl() {
     local count=${1:-}
     if [[ ! $count =~ ^[1-9][0-9]*$ || -z ${2:-} ]] ||
+        [[ $2 == -- && -z ${3:-} ]] ||
         (( count <= 0 )) || [[ $((count)) != "$count" ]]; then
-        printf '%s\n' 'Usage: agterm_tsl COUNT COMMAND [ARG ...]' >&2
+        printf '%s\n' 'Usage: agterm_tsl COUNT COMMAND [ARG ...]' \
+            '       agterm_tsl COUNT -- EXECUTABLE [ARG ...]' >&2
         return 2
     fi
     shift
