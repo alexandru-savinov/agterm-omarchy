@@ -70,8 +70,8 @@ including setup's `swift-compat`.
 Because `--purge-state` deletes `swift-compat`, and the build helpers silently skip a missing one,
 run `scripts/setup-omarchy.sh --skip-packages` again before rebuilding from source after a purge.
 
-Uninstalling does not undo what **Preferences ▸ Integrations** (or `agtermctl integration install`) wrote,
-and neither offers a remove action, so remove those edits by hand if you are not reinstalling.
+Uninstalling the application leaves the hooks and skills that **Preferences ▸ Integrations** or
+`agtermctl integration install` added. Remove those edits by hand when you want to remove the integration.
 They stay behind pointing at an `agtermctl` that no longer exists:
 - the agent-status scripts in `~/.config/agterm/agent-status/`, which carry the `agtermctl` path baked
   in at install time (kept with the rest of `~/.config/agterm`);
@@ -188,6 +188,70 @@ Run `agtermctl integration omarchy enable` again to restore the include.
 
 `status` checks the files on disk.
 After Hyprland reloads, `hyprctl clients -j` should show `terminal` or `terminal*` in the tags for `io.github.melonamin.agterm`.
+
+## Opt-in Omarchy keymap
+
+The `omarchy` profile adds the tmux and Herdr shortcuts Omarchy users already use.
+It is bundled as a resource. Run these commands as your desktop user to preview, enable, or remove it.
+
+```sh
+agtermctl integration install keymap --profile omarchy --dry-run
+agtermctl integration install keymap --profile omarchy
+agtermctl integration uninstall keymap --profile omarchy
+```
+
+The commands work offline and use agterm's configured keymap directory. Use `--config-dir DIR` on both
+commands to target a specific directory. They preserve user mappings outside the managed block and
+write a `keymap.conf.omarchy-*.bak` before replacing an existing keymap. Your own `map` lines take
+precedence for the same action. The installer reports shortcut conflicts detected by the keymap parser
+before writing. Use **Settings ▸ Key Mapping ▸ Reload** after enabling or removing the profile.
+Keep the matching release's `agtermctl` on the desktop session's `PATH` for shortcuts backed by control commands.
+
+Press **Ctrl+Space**, release it, then press the second key shown as `Leader, …`.
+A tmux window or Herdr tab corresponds to an agterm session. A tmux session or Herdr workspace
+corresponds to an agterm workspace.
+
+| Shortcut | agterm action |
+| --- | --- |
+| Leader, H / V | Show a top/bottom or left/right split |
+| Ctrl+Alt+Left / Right or Leader, Left / Right | Focus the left or right pane |
+| Leader, Up / Down | Focus the upper or lower pane |
+| Leader, `;` / Z | Focus the other pane / toggle terminal zoom |
+| Ctrl+Alt+Shift+Arrow | Move the split divider by five percentage points |
+| Leader, C / R / K | Create, rename, or close the current session |
+| Leader, P / N | Previous or next session |
+| Alt+1–9 or Leader, 1–9 | Select a session by its position in the current window's navigable list |
+| Alt+Shift+Left / Right | Move the active session earlier or later in its workspace |
+| Leader, Shift+C / Shift+R / Shift+K | Create, rename, or remove the current workspace |
+| Leader, Shift+P / Shift+N | Previous or next workspace |
+| Leader, Q | Reload the keymap |
+
+### Omarchy bindings left unmapped
+
+| Omarchy shortcut | Reason |
+| --- | --- |
+| Alt+Enter / Alt+Shift+Enter | Pi uses Alt+Enter to queue a follow-up. The Omarchy Ghostty layer sends CSI-u on Alt+Shift+Enter. Use Leader, H / V for splits. |
+| Alt+Left / Right / Up / Down | Pi uses these for word movement, queued messages, and model reordering. Use the P / N leader sequences for navigation. |
+| Ctrl+Alt+Up / Down | The shared keymap parser assigns these to upstream attention defaults. Use Leader, Up / Down for vertical focus. |
+| Leader, X / Alt+Escape | The keymap has no close-focused-pane action. `session split close` always targets the secondary pane. Escape is reserved for cancelling a leader. |
+| Leader, Ctrl+Arrow, or Leader, Shift+O | No resize mode or pane-rename action. Direct divider movement is available above. |
+| Leader, `?`, D, `[`, or copy-mode V / Y | The tmux/Herdr help popup, detach, and vi copy mode have no equivalent keymap action. agterm has its own shortcut viewer, selection, and scrollback tools. |
+| Ctrl+B or Leader, Ctrl+Space | The profile uses Ctrl+Space as its sole leader. Ctrl+B remains available to the terminal, and the keymap has no send-prefix action. |
+
+The profile leaves Hyprland's Super+arrows, Super+number, Super+Tab, Alt+Tab and Ctrl+Alt+Tab families
+with the compositor. Omarchy's Fcitx handler passes Ctrl+Space through to the focused client.
+The profile keeps agterm's Ctrl+Shift+T/Q/W defaults for creating and closing sessions and creating
+workspaces. Ctrl+Tab, Ctrl+1/2, and Ctrl+PageUp/PageDown also remain available.
+
+Sources at Omarchy `fa3c833238fa55042d6f10a4d59d33d51aea6381`.
+[tmux config][omarchy-profile-tmux], [Herdr config][omarchy-profile-herdr], [Herdr shortcut menu][omarchy-profile-menu],
+[Hyprland bindings][omarchy-profile-hypr], [Pi shortcut discussion][omarchy-profile-pi].
+
+[omarchy-profile-tmux]: https://github.com/omacom/omarchy/blob/fa3c833238fa55042d6f10a4d59d33d51aea6381/config/tmux/tmux.conf
+[omarchy-profile-herdr]: https://github.com/omacom/omarchy/blob/fa3c833238fa55042d6f10a4d59d33d51aea6381/config/herdr/config.toml
+[omarchy-profile-menu]: https://github.com/omacom/omarchy/blob/fa3c833238fa55042d6f10a4d59d33d51aea6381/bin/omarchy-menu-herdr-keybindings
+[omarchy-profile-hypr]: https://github.com/omacom/omarchy/tree/fa3c833238fa55042d6f10a4d59d33d51aea6381/default/hypr/bindings
+[omarchy-profile-pi]: https://github.com/omacom/omarchy/discussions/14576
 
 ## Rendering
 

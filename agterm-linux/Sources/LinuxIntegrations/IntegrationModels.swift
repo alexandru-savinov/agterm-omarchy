@@ -73,6 +73,7 @@ public enum IntegrationPlanKind: String, Codable, Sendable {
     case commandLineTool = "cli"
     case hooks
     case skill
+    case keymap
 }
 
 public struct IntegrationPlanStep: Codable, Equatable, Sendable {
@@ -173,7 +174,8 @@ enum IntegrationOperation: Sendable {
                           expectedDisplayPath: FileFingerprint, bakedCLI: String?)
     case writeText(path: String, target: String, contents: String, backup: Bool,
                    expectedPath: FileFingerprint, expectedTarget: FileFingerprint,
-                   expectedBackup: FileFingerprint?)
+                   expectedBackup: FileFingerprint?, backupPath: String? = nil)
+    case removeFile(path: String, expected: FileFingerprint)
     case copyFile(source: String, path: String, target: String,
                   expectedSource: FileFingerprint, expectedPath: FileFingerprint,
                   expectedTarget: FileFingerprint)

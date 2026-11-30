@@ -4,7 +4,7 @@ import agtermCore
 enum IntegrationFilesystem {
     static func validate(_ operation: IntegrationOperation) throws {
         switch operation {
-        case .validate(let path, let expected):
+        case .validate(let path, let expected), .removeFile(let path, let expected):
             try check(URL(fileURLWithPath: path), expected: expected)
         case .replaceDirectory(let source, let destination, let displayPath, let expectedSource,
                                let expectedDestination, let expectedDisplayPath, _):
@@ -12,11 +12,11 @@ enum IntegrationFilesystem {
             try check(URL(fileURLWithPath: destination, isDirectory: true), expected: expectedDestination)
             try check(URL(fileURLWithPath: displayPath, isDirectory: true), expected: expectedDisplayPath)
         case .writeText(let path, let target, _, _, let expectedPath, let expectedTarget,
-                        let expectedBackup):
+                        let expectedBackup, let backupPath):
             try check(URL(fileURLWithPath: path), expected: expectedPath)
             try check(URL(fileURLWithPath: target), expected: expectedTarget)
             if let expectedBackup {
-                try check(backupURL(forTarget: target), expected: expectedBackup)
+                try check(backupURL(forTarget: target, override: backupPath), expected: expectedBackup)
             }
         case .copyFile(let source, let path, let target, let expectedSource, let expectedPath,
                        let expectedTarget):
@@ -281,20 +281,33 @@ enum IntegrationFilesystem {
             return IntegrationOperationResult(action: "Copy", path: destinationPath, success: true,
                                               message: "installed bundled resources")
 
+        case .removeFile(let path, let expected):
+            let url = URL(fileURLWithPath: path)
+            try check(url, expected: expected)
+            try FileManager.default.removeItem(at: url)
+            return IntegrationOperationResult(action: "Remove", path: path, success: true,
+                                              message: "removed profile-only keymap")
+
         case .writeText(let path, let target, let contents, let backup,
-                        let expectedPath, let expectedTarget, let expectedBackup):
+                        let expectedPath, let expectedTarget, let expectedBackup, let backupPath):
             let displayURL = URL(fileURLWithPath: path)
             let url = URL(fileURLWithPath: target)
             try check(displayURL, expected: expectedPath)
             try check(url, expected: expectedTarget)
             if let expectedBackup {
-                try check(backupURL(forTarget: target), expected: expectedBackup)
+                try check(backupURL(forTarget: target, override: backupPath), expected: expectedBackup)
             }
             let existing = try read(url)
             if backup, let existing {
-                let backup = backupURL(forTarget: target)
-                try AgentHooksInstall.writeFile(existing, toPath: backup.path,
-                                                posixMode: AgentHooksInstall.posixMode(ofFile: url.path))
+                let backup = backupURL(forTarget: target, override: backupPath)
+                if backupPath != nil {
+                    try FileManager.default.copyItem(at: url, to: backup)
+                    try check(displayURL, expected: expectedPath)
+                    try check(url, expected: expectedTarget)
+                } else {
+                    try AgentHooksInstall.writeFile(existing, toPath: backup.path,
+                                                    posixMode: AgentHooksInstall.posixMode(ofFile: url.path))
+                }
             }
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
                                                     withIntermediateDirectories: true)
@@ -369,15 +382,15 @@ enum IntegrationFilesystem {
         guard fingerprint(url) == expected else { throw IntegrationServiceError.stalePlan(url.path) }
     }
 
-    private static func backupURL(forTarget target: String) -> URL {
-        URL(fileURLWithPath: AgentHooksInstall.backupPath(for: target))
+    private static func backupURL(forTarget target: String, override: String? = nil) -> URL {
+        URL(fileURLWithPath: override ?? AgentHooksInstall.backupPath(for: target))
     }
 
     private static func itemExists(_ url: URL) -> Bool {
         (try? FileManager.default.attributesOfItem(atPath: url.path)) != nil
     }
 
-    private static func itemType(_ url: URL) -> FileAttributeType? {
+    static func itemType(_ url: URL) -> FileAttributeType? {
         (try? FileManager.default.attributesOfItem(atPath: url.path)[.type]) as? FileAttributeType
     }
 
@@ -417,7 +430,7 @@ enum IntegrationFilesystem {
     }
 }
 
-private struct StableDigest {
+struct StableDigest {
     private var value: UInt64 = 14_695_981_039_346_656_037
 
     mutating func add(_ string: String) { add(Data(string.utf8)) }

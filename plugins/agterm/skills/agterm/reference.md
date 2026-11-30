@@ -1623,6 +1623,10 @@ socket. They work when the app is stopped, ignore `--socket`, and operate separa
   custom hooks are conflicts.
 - `integration install skill [--dry-run] [--json]` — preview or safely install/update the bundled
   skill in detected Claude Code and Codex destinations. It replaces only agterm-managed content.
+- `integration install keymap --profile omarchy [--config-dir DIR] [--dry-run] [--json]` — add the opt-in
+  Omarchy leader and navigation bindings to `keymap.conf` with a backup of any existing keymap.
+- `integration uninstall keymap --profile omarchy [--config-dir DIR] [--dry-run] [--json]` — remove the
+  managed profile block while keeping user mappings. Reload the keymap after either operation.
 
 Install JSON contains `kind`, `steps`, `warnings`, `conflicts`, and `canApply`; applied output also
 contains structured per-operation results and protected targets skipped while independent safe targets were applied.

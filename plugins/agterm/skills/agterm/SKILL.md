@@ -1224,6 +1224,8 @@ These commands never connect to the socket and work while agterm is stopped:
 agtermctl integration status [--json]
 agtermctl integration install hooks [--dry-run] [--json]
 agtermctl integration install skill [--dry-run] [--json]
+agtermctl integration install keymap --profile omarchy [--dry-run] [--json]
+agtermctl integration uninstall keymap --profile omarchy [--dry-run] [--json]
 ```
 
 Use `--dry-run` before a mutation and show the user the plan when acting on their environment.
