@@ -7,7 +7,8 @@ import Darwin
 #endif
 
 public extension IntegrationService {
-    func planAgentHooks(only: IntegrationHookAgent? = nil, install: Bool = true) throws -> IntegrationPlan {
+    func planAgentHooks(only: IntegrationHookAgent? = nil, install: Bool = true,
+                        probeOpenCodeVersion: Bool = true) throws -> IntegrationPlan {
         guard geteuid() != 0 else {
             return IntegrationPlan(kind: .hooks, steps: [],
                                    conflicts: ["Run agent hook setup as the desktop user."], operations: [])
@@ -15,7 +16,7 @@ public extension IntegrationService {
         let agents = only.map { [$0] } ?? IntegrationHookAgent.allCases
         let plans = try agents.map { agent in
             let detection = agent == .opencode && (!install || !skipOpenCode)
-                ? resolveOpenCode(forActivation: true) : nil
+                ? resolveOpenCode(forActivation: true, probeVersion: install && probeOpenCodeVersion) : nil
             let plan = try planAgent(agent, install: install, openCode: detection)
             if !install, !plan.canApply, plan.conflicts.isEmpty, !agentIsInstalled(agent, openCode: detection) {
                 return IntegrationPlan(kind: .hooks, steps: [],
@@ -39,7 +40,7 @@ extension IntegrationService {
         switch agent {
         case .claude: path = environment.claudeSettingsFile.path
         case .codex: path = environment.codexSettingsFile.path
-        case .pi: path = AgentHooksInstall.piExtensionPath(home: environment.homeDirectory.path)
+        case .pi: path = environment.piExtensionFile.path
         case .opencode:
             path = openCode?.configurationDirectory.map { directory in
                 guard let version = openCode?.version else { return directory.path }
@@ -172,26 +173,43 @@ private extension IntegrationService {
                              steps: inout [IntegrationPlanStep], conflicts: inout [String],
                              operations: inout [IntegrationOperation]) {
         if agent == .pi {
-            let path = AgentHooksInstall.piExtensionPath(home: environment.homeDirectory.path)
-            appendPluginRemoval(path: path, marker: AgentHooksInstall.piExtensionMarker,
+            appendPluginRemoval(at: (environment.piExtensionFile.path, AgentHooksInstall.piExtensionMarker,
+                                     AgentHooksInstall.piExtensionRelativePath),
                                 steps: &steps, conflicts: &conflicts, operations: &operations)
-        } else if let base = openCode?.configurationDirectory {
-            for version in AgentHooksInstall.OpenCode.Version.allCases {
-                let path = AgentHooksInstall.OpenCode.pluginPath(configurationDirectory: base.path, version: version)
-                appendPluginRemoval(path: path, marker: AgentHooksInstall.OpenCode.marker(version: version),
-                                    steps: &steps, conflicts: &conflicts, operations: &operations)
-            }
+            return
+        }
+        guard let base = openCode?.configurationDirectory else { return }
+        var entries = AgentHooksInstall.OpenCode.Version.allCases.map { (base, $0) }
+        // V1 loads the global directory even if OPENCODE_CONFIG_DIR is set.
+        if let global = globalOpenCodeDirectory, global.path != base.path {
+            entries.append((global, .v1))
+        }
+        var seen: Set<String> = []
+        for (directory, version) in entries {
+            let path = AgentHooksInstall.OpenCode.pluginPath(configurationDirectory: directory.path, version: version)
+            guard seen.insert(IntegrationFilesystem.resolvedWriteTarget(URL(fileURLWithPath: path)).path).inserted else { continue }
+            appendPluginRemoval(at: (path, AgentHooksInstall.OpenCode.marker(version: version),
+                                     AgentHooksInstall.OpenCode.relativePath(version: version)),
+                                steps: &steps, conflicts: &conflicts, operations: &operations)
         }
     }
 
-    func appendPluginRemoval(path: String, marker: String, steps: inout [IntegrationPlanStep],
+    func appendPluginRemoval(at plugin: (path: String, marker: String, resource: String), steps: inout [IntegrationPlanStep],
                              conflicts: inout [String], operations: inout [IntegrationOperation]) {
+        let (path, marker, resource) = plugin
         let url = URL(fileURLWithPath: path)
         guard IntegrationFilesystem.itemType(url) == .typeRegular else { return }
         let target = IntegrationFilesystem.resolvedWriteTarget(url)
         do {
             let expected = IntegrationFilesystem.fingerprint(target)
             guard let existing = try IntegrationFilesystem.read(target), existing.firstHookLine == marker else { return }
+            let bundled = environment.resource(named: "agent-status").flatMap {
+                try? String(contentsOf: $0.appendingPathComponent(resource), encoding: .utf8)
+            }
+            guard LifecyclePlugin.isOwned(existing, marker: marker, bundled: bundled) else {
+                conflicts.append("\(path) contains customized or unrecognized plugin code and will not be removed.")
+                return
+            }
             let backup = hookBackup(path: target, exists: true, steps: &steps)
             operations.append(.removeFile(path: path, target: target.path, expected: expected, expectedBackup: backup))
             steps.append(IntegrationPlanStep(action: "Remove", path: path, detail: "Remove the managed lifecycle plugin."))

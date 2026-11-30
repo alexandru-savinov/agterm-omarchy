@@ -78,10 +78,10 @@ struct OpenCodeV2IntegrationTests {
         _ = try service.apply(plan)
         #expect(try String(contentsOf: path, encoding: .utf8) == "// my plugin\n")
         let marker = AgentHooksInstall.OpenCode.marker(version: .v2)
-        try fixture.write("\(marker)\nold\n", to: path)
+        try fixture.write(LifecyclePlugin.seal("\(marker)\nold\n"), to: path)
         try fixture.write("\(marker)\nnew\n", to: fixture.resources.appendingPathComponent("agent-status/opencode/agterm-v2/tui.js"))
         #expect(service.detectedOpenCodeVersion() == .v2)
         #expect(try service.apply(service.planHooks()).succeeded)
-        #expect(try String(contentsOf: path, encoding: .utf8) == "\(marker)\nnew\n")
+        #expect(try String(contentsOf: path, encoding: .utf8) == LifecyclePlugin.seal("\(marker)\nnew\n"))
     }
 }

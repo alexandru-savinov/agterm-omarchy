@@ -96,7 +96,7 @@ struct Integration: ParsableCommand {
         @Option(name: .long, help: "Choose the OpenCode plugin major when detection is unavailable: v1, v2, or skip.")
         var opencodeVersion: String?
 
-        @Flag(name: .long, help: "Print the exact plan without changing files.")
+        @Flag(name: .long, help: "Preview changes without writing files or running version detection.")
         var dryRun = false
 
         @Flag(name: .long, help: "Print the plan or result as JSON.")
@@ -123,7 +123,8 @@ struct Integration: ParsableCommand {
         func run() throws {
             let service = IntegrationService(openCodeVersion: opencodeVersion.flatMap(AgentHooksInstall.OpenCode.Version.init(rawValue:)),
                                              skipOpenCode: opencodeVersion == "skip")
-            let plan = try integration == "hooks" ? service.planAgentHooks(only: only) : service.planSkill()
+            let plan = try integration == "hooks"
+                ? service.planAgentHooks(only: only, probeOpenCodeVersion: !dryRun) : service.planSkill()
             try runIntegrationPlan(plan, service: service, dryRun: dryRun, json: json)
         }
     }

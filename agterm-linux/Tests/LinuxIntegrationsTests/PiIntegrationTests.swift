@@ -13,7 +13,7 @@ struct PiIntegrationTests {
         let status = fixture.service(path: []).status()[.piHooks]
 
         #expect(status?.state == .unavailable)
-        #expect(status?.detail.contains("No ~/.pi/agent") == true)
+        #expect(status?.detail.contains("No Pi agent directory") == true)
     }
 
     @Test("Pi installs idempotently without a backup and becomes current")
@@ -41,9 +41,10 @@ struct PiIntegrationTests {
         let service = fixture.service(path: [])
         #expect(try service.apply(service.planHooks()).succeeded)
         let destination = piDestination(fixture)
+        let old = try String(contentsOf: destination, encoding: .utf8)
         try fixture.write(
-            "\(AgentHooksInstall.piExtensionMarker)\n// old managed extension\n",
-            to: destination
+            "\(AgentHooksInstall.piExtensionMarker)\nexport default () => ({ updated: true })\n",
+            to: piSource(fixture)
         )
 
         #expect(service.status()[.piHooks]?.state == .updateAvailable)
@@ -52,7 +53,7 @@ struct PiIntegrationTests {
         #expect(result.succeeded)
         #expect(service.status()[.piHooks]?.state == .installed)
         #expect(try String(contentsOf: destination, encoding: .utf8).contains("export default"))
-        #expect(!FileManager.default.fileExists(atPath: destination.path + ".bak"))
+        #expect(try String(contentsOfFile: destination.path + ".bak", encoding: .utf8) == old)
     }
 
     @Test("a user-owned Pi extension is preserved while safe hooks install")
@@ -125,7 +126,7 @@ struct PiIntegrationTests {
         let destination = piDestination(fixture)
         let first = fixture.root.appendingPathComponent("shared/first.ts")
         let second = fixture.root.appendingPathComponent("shared/second.ts")
-        let old = "\(AgentHooksInstall.piExtensionMarker)\n// old\n"
+        let old = LifecyclePlugin.seal("\(AgentHooksInstall.piExtensionMarker)\n// old\n")
         try fixture.write(old, to: first)
         try fixture.write(old, to: second)
         try FileManager.default.createDirectory(

@@ -445,12 +445,30 @@ extension IntegrationService {
             let expected = HookWriteTarget(path: path, target: target)
             let existing = try IntegrationFilesystem.read(target)
             let scriptDir = environment.hooksDirectory.path
+            let external = path.deletingLastPathComponent().appendingPathComponent("hooks.json")
+            var externalChecks: [IntegrationOperation] = []
+            if activationInstall == true {
+                if AgentHooksInstall.codexHooksAreDisabled(in: existing ?? "") {
+                    warnings.append("Codex hooks are disabled by [features] hooks = false in \(path.path).")
+                    return
+                }
+                let target = IntegrationFilesystem.resolvedWriteTarget(external)
+                externalChecks = (target.path == external.path ? [external] : [external, target]).map {
+                    .validate(path: $0.path, expected: IntegrationFilesystem.fingerprint($0))
+                }
+                if IntegrationFilesystem.itemType(target) == .typeRegular,
+                   AgentHooksInstall.codexHooksConflict(withJSON: try Data(contentsOf: target), scriptDir: scriptDir) {
+                    conflicts.append("\(external.path) already registers an agterm hook command. Review the duplicate before installing inline hooks.")
+                    return
+                }
+            }
             let outcome = activationInstall.map {
                 AgentHooksInstall.configureCodexConfig(existing: existing ?? "", scriptDir: scriptDir, install: $0)
             } ?? AgentHooksInstall.mergeCodexConfig(existing: existing ?? "", scriptDir: scriptDir)
             switch outcome {
             case .merged(let contents):
                 if let install = activationInstall {
+                    operations.append(contentsOf: externalChecks)
                     appendProtectedHookWrite(expected: expected, existing: existing, contents: contents,
                                              steps: &steps, operations: &operations, install: install)
                 } else {
@@ -490,12 +508,11 @@ extension IntegrationService {
     func appendPiPlan(source package: URL, steps: inout [IntegrationPlanStep],
                       warnings: inout [String], conflicts: inout [String],
                       operations: inout [IntegrationOperation], agentActivation: Bool = false) throws {
-        let home = environment.homeDirectory.path
-        let base = environment.homeDirectory.appendingPathComponent(".pi/agent", isDirectory: true)
+        let base = environment.piAgentDirectory
         var isDirectory: ObjCBool = false
         let profileExists = FileManager.default.fileExists(atPath: base.path, isDirectory: &isDirectory)
         if !agentActivation, !profileExists {
-            warnings.append("No ~/.pi/agent directory was detected; the Pi extension will be skipped.")
+            warnings.append("No Pi agent directory was detected at \(base.path); the Pi extension will be skipped.")
             return
         }
         if profileExists, !isDirectory.boolValue {
@@ -509,9 +526,8 @@ extension IntegrationService {
                 "The bundled Pi extension is missing or invalid: \(source.path)"
             )
         }
-        let path = URL(fileURLWithPath: AgentHooksInstall.piExtensionPath(home: home))
-        let plugin = PluginInstall(source: source, contents: bundled, path: path, agentActivation: agentActivation,
-                                   mayOverwrite: AgentHooksInstall.mayOverwritePiExtension)
+        let plugin = PluginInstall(source: source, contents: bundled, path: environment.piExtensionFile,
+                                   agentActivation: agentActivation)
         if appendPluginPlan(plugin, steps: &steps, conflicts: &conflicts, operations: &operations) {
             warnings.append("Restart Pi or run /reload after installing or updating its extension.")
         }
@@ -540,8 +556,17 @@ extension IntegrationService {
             return
         }
         guard let version = detection.version else {
-            warnings.append("OpenCode major version is unknown; choose v1 or v2, or skip its plugin.")
+            if let unsupported = detection.unsupportedMajor {
+                warnings.append("OpenCode major version \(unsupported) is unsupported; its plugin will be skipped.")
+            } else if detection.versionProbeDeferred {
+                warnings.append("OpenCode version detection is deferred during dry-run; supply --opencode-version to preview a plugin plan.")
+            } else {
+                warnings.append("OpenCode major version is unknown; choose v1 or v2, or skip its plugin.")
+            }
             return
+        }
+        if detection.versionProbeDeferred {
+            warnings.append("OpenCode plugin preview uses \(version.rawValue); installation verifies the executable's version.")
         }
         let source = package.appendingPathComponent(AgentHooksInstall.OpenCode.relativePath(version: version))
         guard let bundled = try? String(contentsOf: source, encoding: .utf8),
@@ -551,9 +576,7 @@ extension IntegrationService {
             )
         }
         let path = URL(fileURLWithPath: AgentHooksInstall.OpenCode.pluginPath(configurationDirectory: base.path, version: version))
-        let plugin = PluginInstall(source: source, contents: bundled, path: path, agentActivation: activationDetection != nil) { exists, contents in
-            AgentHooksInstall.OpenCode.mayOverwrite(fileExists: exists, existingContents: contents, version: version)
-        }
+        let plugin = PluginInstall(source: source, contents: bundled, path: path, agentActivation: activationDetection != nil)
         if appendPluginPlan(plugin, steps: &steps, conflicts: &conflicts, operations: &operations) {
             warnings.append("Restart OpenCode after installing or updating its lifecycle plugin.")
         }
@@ -564,34 +587,21 @@ extension IntegrationService {
         let path = plugin.path
         do {
             let target = IntegrationFilesystem.resolvedWriteTarget(path)
-            if plugin.agentActivation {
-                try checkHookFile(path: path, target: target)
-                if IntegrationFilesystem.itemType(path) == .typeSymbolicLink {
-                    conflicts.append("\(path.path) is a user-owned symbolic link.")
-                    return false
-                }
-            }
-            let expected = HookWriteTarget(path: path, target: target)
-            let existing = try IntegrationFilesystem.read(path)
-            let exists = expected.pathFingerprint.value != "missing"
-            guard plugin.mayOverwrite(exists, existing),
-                  !plugin.agentActivation || !exists || existing?.firstHookLine == plugin.contents.firstHookLine else {
-                conflicts.append("\(path.path) is user-owned and will not be changed.")
+            try checkHookFile(path: path, target: target)
+            if plugin.agentActivation, IntegrationFilesystem.itemType(path) == .typeSymbolicLink {
+                conflicts.append("\(path.path) is a user-owned symbolic link.")
                 return false
             }
-            guard existing != plugin.contents else { return false }
-            if plugin.agentActivation {
-                appendProtectedHookWrite(expected: expected, existing: existing, contents: plugin.contents,
-                                         steps: &steps, operations: &operations)
-            } else {
-                operations.append(.copyFile(
-                    source: plugin.source.path, path: path.path, target: target.path,
-                    expectedSource: IntegrationFilesystem.fingerprint(plugin.source),
-                    expectedPath: expected.pathFingerprint, expectedTarget: expected.targetFingerprint
-                ))
-                steps.append(IntegrationPlanStep(action: exists ? "Update" : "Install", path: path.path,
-                                                 detail: "Copy the managed lifecycle plugin."))
+            let expected = HookWriteTarget(path: path, target: target)
+            let existing = try IntegrationFilesystem.read(target)
+            if let existing, !LifecyclePlugin.isOwned(existing, bundled: plugin.contents) {
+                conflicts.append("\(path.path) contains user-owned, customized, or unrecognized plugin code and will not be changed.")
+                return false
             }
+            if let existing, LifecyclePlugin.isCurrent(existing, bundled: plugin.contents) { return false }
+            operations.append(.validate(path: plugin.source.path, expected: IntegrationFilesystem.fingerprint(plugin.source)))
+            appendProtectedHookWrite(expected: expected, existing: existing, contents: LifecyclePlugin.seal(plugin.contents),
+                                     steps: &steps, operations: &operations)
             return true
         } catch {
             conflicts.append("\(path.path) could not be read or is not a regular hook file.")
@@ -610,5 +620,4 @@ private struct PluginInstall {
     let contents: String
     let path: URL
     let agentActivation: Bool
-    let mayOverwrite: (Bool, String?) -> Bool
 }

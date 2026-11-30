@@ -88,8 +88,11 @@ It keeps existing settings and other integrations such as herdr, saves the first
 Same-named user-owned plugins and incompatible Codex TOML are reported as conflicts.
 
 Use `--only claude`, `--only codex`, `--only pi`, or `--only opencode` to activate an individual agent.
-Claude Code honors `CLAUDE_CONFIG_DIR`, Codex honors `CODEX_HOME`, and OpenCode honors `OPENCODE_CONFIG_DIR` and `XDG_CONFIG_HOME`.
-OpenCode uses the same version probe as Preferences, with `--opencode-version v1|v2|skip` available if you need to choose.
+Claude Code honors `CLAUDE_CONFIG_DIR`, Codex honors `CODEX_HOME`, Pi honors `PI_CODING_AGENT_DIR`, and OpenCode honors `OPENCODE_CONFIG_DIR` and `XDG_CONFIG_HOME`.
+The CLI detects OpenCode on `PATH` or in `~/.local/bin` and uses its reported major.
+Use `--opencode-version v1|v2` as a fallback when detection is unavailable, or `--opencode-version skip` to omit OpenCode.
+During a dry run, the CLI reads an existing entrypoint or uses the supplied fallback to preview OpenCode without running the agent or shell startup.
+If Codex hooks are disabled in `config.toml` or `hooks.json` already registers an agterm command, the CLI reports the setting or conflict for you to resolve.
 Review Codex's new commands with `/hooks` to trust them, then restart OpenCode and restart Pi or run `/reload` there.
 
 To remove an agent's entries, use the same profile environment:
@@ -102,6 +105,8 @@ agtermctl integration uninstall hooks --only opencode
 ```
 
 Removal preserves other hooks, backups, and the shared agterm scripts that other installed agents may use.
+OpenCode removal also checks the global v1 plugin directory because OpenCode v1 loads it alongside an override.
+Customized Pi and OpenCode plugins are kept and reported as conflicts.
 If agterm has already been removed, reinstall it to run the uninstall command or remove the entries by hand.
 Claude's guarded commands exit quietly after package removal.
 With an executable `/usr/bin/timeout`, Claude's packaged launcher gives each control request three seconds, with one extra second before forced termination.

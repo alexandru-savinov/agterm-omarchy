@@ -74,9 +74,27 @@ public struct IntegrationEnvironment: Sendable {
     }
 
     func hasAgentExecutable(_ agent: IntegrationHookAgent) -> Bool {
-        (pathDirectories + [userBinDirectory]).contains {
-            Self.isExecutableCommand($0.appendingPathComponent(agent.rawValue))
+        agentExecutable(agent) != nil
+    }
+
+    func agentExecutable(_ agent: IntegrationHookAgent) -> URL? {
+        (pathDirectories + [userBinDirectory]).lazy.map { $0.appendingPathComponent(agent.rawValue) }
+            .first(where: Self.isExecutableCommand)
+    }
+
+    var piAgentDirectory: URL {
+        guard let value = probeEnvironment["PI_CODING_AGENT_DIR"], !value.isEmpty else {
+            return homeDirectory.appendingPathComponent(".pi/agent", isDirectory: true)
         }
+        if value == "~" { return homeDirectory }
+        if value.hasPrefix("~/") {
+            return homeDirectory.appendingPathComponent(String(value.dropFirst(2)), isDirectory: true).standardizedFileURL
+        }
+        return URL(fileURLWithPath: value, isDirectory: true).standardizedFileURL
+    }
+
+    var piExtensionFile: URL {
+        piAgentDirectory.appendingPathComponent("extensions/agterm-status.ts")
     }
 
     var codexSettingsFile: URL {

@@ -40,18 +40,20 @@ public enum AgentHooksInstall {
 
             /// Parses a supported semantic version, optionally prefixed with `opencode ` or `v`.
             public init?(versionOutput: String) {
-                var output = versionOutput.trimmingCharacters(in: .whitespacesAndNewlines)
-                let prefix = "opencode "
-                if output.hasPrefix(prefix) { output.removeFirst(prefix.count) }
-                let pattern = #"^v?[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$"#
-                guard output.range(of: pattern, options: .regularExpression) != nil else { return nil }
-                let version = output.hasPrefix("v") ? String(output.dropFirst()) : output
-                switch version.split(separator: ".").first {
-                case "1": self = .v1
-                case "2": self = .v2
-                default: return nil
-                }
+                guard let major = OpenCode.majorVersion(in: versionOutput) else { return nil }
+                self.init(rawValue: "v" + major)
             }
+        }
+
+        /// Distinguishes an unsupported major from output that contains no detected version.
+        public static func majorVersion(in versionOutput: String) -> String? {
+            var output = versionOutput.trimmingCharacters(in: .whitespacesAndNewlines)
+            let prefix = "opencode "
+            if output.hasPrefix(prefix) { output.removeFirst(prefix.count) }
+            let pattern = #"^v?[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$"#
+            guard output.range(of: pattern, options: .regularExpression) != nil else { return nil }
+            if output.hasPrefix("v") { output.removeFirst() }
+            return output.split(separator: ".").first.map(String.init)
         }
 
         /// Plugin path relative to the bundled agent-status package for the selected version.
@@ -343,31 +345,15 @@ public enum AgentHooksInstall {
     /// `codex-notify.sh`, so a comment merely naming the file, or the user's own notifier, is never touched.
     /// The surgical append/removal preserves the user's comments and layout.
     public static func mergeCodexConfig(existing: String, scriptDir: String) -> CodexMergeOutcome {
-        // marker present → refresh only our managed hook definitions. Codex may append hook trust-state
-        // tables before our end marker; the refresh preserves that suffix byte-for-byte.
-        if existing.contains(rcMarkerBegin) {
-            let refreshed = refreshManagedCodexBlock(in: existing, scriptDir: scriptDir)
-            return refreshed == existing ? .unchanged : .merged(contents: refreshed)
+        let markers = codexMarkers(in: existing)
+        if !markers.begins.isEmpty || !markers.ends.isEmpty {
+            let outcome = configureCodexConfig(existing: existing, scriptDir: scriptDir, install: true)
+            return outcome == .hooksExist ? .unchanged : outcome
         }
-
-        // a genuinely empty/whitespace file has no TOML to parse — start fresh.
-        if existing.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return .merged(contents: appendCodexBlock(to: existing, scriptDir: scriptDir))
-        }
-
-        // parse to make the merge decisions structurally; a parse failure means don't rewrite it.
-        guard let probe = try? TOMLDecoder().decode(CodexConfigProbe.self, from: existing) else {
-            return .unparseable
-        }
-        if probe.hooksPresent {
-            return .hooksExist
-        }
-
-        var text = existing
-        if probe.notify.contains(where: { $0.contains("codex-notify.sh") }) {
-            text = removeLegacyCodexNotify(from: text)
-        }
-        return .merged(contents: appendCodexBlock(to: text, scriptDir: scriptDir))
+        guard let probe = codexConfigProbe(existing) else { return .unparseable }
+        guard !probe.hooksPresent else { return .hooksExist }
+        let base = removingLegacyCodexNotify(from: existing, scriptDir: scriptDir, probe: probe)
+        return .merged(contents: appendCodexBlock(to: base, scriptDir: scriptDir))
     }
 
     /// Configure the same lifecycle block through the reversible Linux activation command.
@@ -375,14 +361,11 @@ public enum AgentHooksInstall {
     /// Keep the original text, including custom notify commands and separate hooks.json files.
     public static func configureCodexConfig(existing: String, scriptDir: String,
                                             install: Bool) -> CodexMergeOutcome {
-        var lines = existing.components(separatedBy: "\n")
-        let begins = lines.indices.filter { lines[$0] == rcMarkerBegin }
-        let ends = lines.indices.filter { lines[$0] == rcMarkerEnd }
+        let (lines, begins, ends) = codexMarkers(in: existing)
         if begins.isEmpty, ends.isEmpty {
             guard install else { return .unchanged }
             guard let probe = codexConfigProbe(existing) else { return .unparseable }
-            let base = probe.notify.contains(where: { $0.contains("codex-notify.sh") })
-                ? removeLegacyCodexNotify(from: existing) : existing
+            let base = removingLegacyCodexNotify(from: existing, scriptDir: scriptDir, probe: probe)
             let merged = appendCodexBlock(to: base, scriptDir: scriptDir)
             return codexConfigProbe(merged) == nil ? .hooksExist : .merged(contents: merged)
         }
@@ -403,18 +386,54 @@ public enum AgentHooksInstall {
         guard definitions == current || isLegacyCodexBlock(definitions, scriptDir: scriptDir) else {
             return .hooksExist
         }
+        let updated: String
         if install {
             guard definitions != current else { return .unchanged }
-            var replacement = current.components(separatedBy: "\n")
-            if trustStart < end { replacement.append("") }
-            lines.replaceSubrange((begin + 1)..<trustStart, with: replacement)
+            let newline = String(existing[lines[begin].endIndex])
+            let replacement = current.replacingOccurrences(of: "\n", with: newline)
+            updated = String(existing[..<lines[begin + 1].startIndex]) + replacement + newline
+                + (trustStart < end ? newline : "") + existing[lines[trustStart].startIndex...]
         } else {
-            lines.remove(at: end)
             let start = begin > 0 && lines[begin - 1].isEmpty ? begin - 1 : begin
-            lines.removeSubrange(start..<trustStart)
+            let afterEnd = lines[end].endIndex == existing.endIndex
+                ? existing.endIndex : existing.index(after: lines[end].endIndex)
+            updated = String(existing[..<lines[start].startIndex])
+                + existing[lines[trustStart].startIndex..<lines[end].startIndex] + existing[afterEnd...]
         }
-        let updated = lines.joined(separator: "\n")
         return codexConfigProbe(updated) == nil ? .unparseable : .merged(contents: updated)
+    }
+
+    private static func codexMarkers(in contents: String) -> (lines: [Substring], begins: [Int], ends: [Int]) {
+        let lines = codexLines(contents)
+        // A prefix ending inside a multiline TOML value cannot parse as a complete document.
+        let markers = lines.indices.filter { index in
+            let line = lines[index].trimmingCharacters(in: .whitespaces)
+            return (line == rcMarkerBegin || line == rcMarkerEnd)
+                && codexConfigProbe(String(contents[..<lines[index].startIndex])) != nil
+        }
+        let begins = markers.filter { lines[$0].trimmingCharacters(in: .whitespaces) == rcMarkerBegin }
+        return (lines, begins, markers.filter { !begins.contains($0) })
+    }
+
+    private static func codexLines(_ contents: String) -> [Substring] {
+        contents.split(omittingEmptySubsequences: false) { $0 == "\n" || $0 == "\r\n" }
+    }
+
+    public static func codexHooksAreDisabled(in contents: String) -> Bool {
+        codexConfigProbe(contents)?.hooksEnabled == false
+    }
+
+    public static func codexHooksConflict(withJSON data: Data, scriptDir: String) -> Bool {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let hooks = root["hooks"] as? [String: Any] else { return false }
+        let wrapper = shellQuote(codexWrapperPath(scriptDir: scriptDir))
+        return codexHooks.contains { hook in
+            guard let groups = hooks[hook.event] as? [[String: Any]] else { return false }
+            return groups.contains { group in
+                let entries = group["hooks"] as? [[String: Any]] ?? []
+                return entries.contains { $0["command"] as? String == wrapper + " " + hook.action }
+            }
+        }
     }
 
     private static func codexConfigProbe(_ contents: String) -> CodexConfigProbe? {
@@ -438,12 +457,15 @@ public enum AgentHooksInstall {
     private struct CodexConfigProbe: Decodable {
         let hooksPresent: Bool
         let notify: [String]
+        let hooksEnabled: Bool?
 
-        private enum CodingKeys: String, CodingKey { case hooks, notify }
+        private enum CodingKeys: String, CodingKey { case hooks, notify, features }
+        private struct Features: Decodable { let hooks: Bool? }
 
         init(from decoder: Decoder) throws {
             let container = try decoder.container(keyedBy: CodingKeys.self)
             hooksPresent = container.contains(.hooks)
+            hooksEnabled = (try? container.decode(Features.self, forKey: .features))?.hooks
             if let array = try? container.decodeIfPresent([String].self, forKey: .notify) {
                 notify = array
             } else if let single = try? container.decodeIfPresent(String.self, forKey: .notify) {
@@ -456,59 +478,26 @@ public enum AgentHooksInstall {
 
     // append the marker-guarded Codex hooks block, one blank line after any prior content.
     private static func appendCodexBlock(to text: String, scriptDir: String) -> String {
-        let block = rcMarkerBegin + "\n" + codexHooksBlock(scriptDir: scriptDir) + "\n" + rcMarkerEnd + "\n"
+        let newline = String(text.first { $0 == "\n" || $0 == "\r\n" } ?? "\n")
+        let definitions = codexHooksBlock(scriptDir: scriptDir).replacingOccurrences(of: "\n", with: newline)
+        let block = [rcMarkerBegin, definitions, rcMarkerEnd, ""].joined(separator: newline)
         if text.isEmpty { return block }
         var prefix = text
-        if !prefix.hasSuffix("\n") { prefix += "\n" }
-        return prefix + "\n" + block
+        if prefix.last != "\n", prefix.last != "\r\n" { prefix += newline }
+        return prefix + newline + block
     }
 
-    // replace only the generated definitions inside an existing managed block. Codex writes its
-    // `[hooks.state...]` trust records at the end of config.toml, landing inside our EOF marker, so retain that
-    // suffix. A coincidental marker block without one of our hook scripts is foreign and left untouched.
-    private static func refreshManagedCodexBlock(in text: String, scriptDir: String) -> String {
-        var lines = text.components(separatedBy: "\n")
-        guard let begin = lines.firstIndex(where: { $0.trimmingCharacters(in: .whitespaces) == rcMarkerBegin }),
-              let end = lines.indices.dropFirst(begin + 1).first(where: {
-                  lines[$0].trimmingCharacters(in: .whitespaces) == rcMarkerEnd
-              }) else { return text }
-        let body = lines[(begin + 1)..<end]
-        guard body.contains(where: { $0.contains(wrapperName) || $0.contains(codexWrapperName) }) else {
-            return text
+    // The retired installer wrote one absolute executable with no arguments. Confirm that deleting
+    // the candidate line removes the parsed top-level assignment, even if a string contains a copy.
+    private static func removingLegacyCodexNotify(from text: String, scriptDir: String, probe: CodexConfigProbe) -> String {
+        guard probe.notify == [scriptDir + "/codex-notify.sh"] else { return text }
+        let lines = codexLines(text)
+        for index in lines.indices where codexConfigProbe(String(lines[index]))?.notify == probe.notify {
+            let end = index + 1 < lines.count ? lines[index + 1].startIndex : text.endIndex
+            let updated = String(text[..<lines[index].startIndex]) + text[end...]
+            if codexConfigProbe(updated)?.notify.isEmpty == true { return updated }
         }
-
-        var suffix: [String] = []
-        if var stateStart = body.firstIndex(where: {
-            $0.trimmingCharacters(in: .whitespaces).hasPrefix("[hooks.state")
-        }) {
-            if stateStart > begin + 1, lines[stateStart - 1].trimmingCharacters(in: .whitespaces).isEmpty {
-                stateStart -= 1
-            }
-            suffix = Array(lines[stateStart..<end])
-        }
-
-        var replacement = codexHooksBlock(scriptDir: scriptDir).components(separatedBy: "\n")
-        if !suffix.isEmpty {
-            if suffix.first?.trimmingCharacters(in: .whitespaces).isEmpty == false { replacement.append("") }
-            replacement.append(contentsOf: suffix)
-        }
-        lines.replaceSubrange((begin + 1)..<end, with: replacement)
-        return lines.joined(separator: "\n")
-    }
-
-    // remove the retired single-line `notify = [...codex-notify.sh...]` — only the old installer wrote that
-    // form, and the caller already confirmed the parsed value. Restricted to the TOP-LEVEL region (above the
-    // first table header), so a table-scoped notify is untouched, and to codex-notify.sh in the VALUE, so a
-    // hand-authored multi-line array isn't half-removed.
-    private static func removeLegacyCodexNotify(from text: String) -> String {
-        var lines = text.components(separatedBy: "\n")
-        let limit = lines.firstIndex { $0.trimmingCharacters(in: .whitespaces).hasPrefix("[") } ?? lines.count
-        guard let idx = lines[..<limit].firstIndex(where: { line in
-            guard line.contains("codex-notify.sh"), let eq = line.firstIndex(of: "=") else { return false }
-            return line[..<eq].trimmingCharacters(in: .whitespaces) == "notify"
-        }) else { return text }
-        lines.remove(at: idx)
-        return lines.joined(separator: "\n")
+        return text
     }
 
     /// bake `toolPath` — the bundled `agtermctl` — into an installed wrapper, replacing the block a previous

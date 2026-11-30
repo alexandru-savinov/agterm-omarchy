@@ -54,9 +54,16 @@ enum IntegrationFilesystem {
             }
             return FileFingerprint(value: "dir:\(digest.hex)")
         }
+        guard type == .typeRegular else {
+            return FileFingerprint(value: "item:\(type?.rawValue ?? "unknown"):\(mode)")
+        }
         guard let data = try? Data(contentsOf: url) else {
             return FileFingerprint(value: "unreadable")
         }
+        return regularFingerprint(mode: mode, data: data)
+    }
+
+    static func regularFingerprint(mode: Int, data: Data) -> FileFingerprint {
         var digest = StableDigest()
         digest.add("file:\(mode)")
         digest.add(data)
@@ -234,7 +241,8 @@ enum IntegrationFilesystem {
         },
         copyTree: (URL, URL) throws -> Void = { source, destination in
             try IntegrationFilesystem.installCopy(from: source, to: destination)
-        }
+        },
+        beforeHookPublish: () throws -> Void = {}
     ) throws -> IntegrationOperationResult {
         switch operation {
         case .validate(let path, let expected):
@@ -261,9 +269,11 @@ enum IntegrationFilesystem {
             }
             try copyTree(source, staged)
             if let bakedCLI { try bakeCLIPath(bakedCLI, in: staged) }
+            try validate(operation)
             let hadPrevious = itemExists(destination)
             if hadPrevious { try moveItem(destination, previous) }
             do {
+                if hadPrevious { try check(previous, expected: expectedDestination) }
                 try moveItem(staged, destination)
             } catch let installError {
                 if hadPrevious {
@@ -281,7 +291,12 @@ enum IntegrationFilesystem {
                 }
                 throw installError
             }
-            if hadPrevious { try? fm.removeItem(at: previous) }
+            if hadPrevious, fingerprint(previous) != expectedDestination {
+                preservePrevious = true
+                throw IntegrationServiceError.rollbackFailed(
+                    destination: destination.path, backup: previous.path, detail: "the prior directory changed during publication"
+                )
+            }
             return IntegrationOperationResult(action: "Copy", path: destinationPath, success: true,
                                               message: "installed bundled resources")
 
@@ -290,39 +305,47 @@ enum IntegrationFilesystem {
             let url = URL(fileURLWithPath: target)
             try validateWrite((path, expectedPath), (target, expectedTarget), expectedBackup,
                               protectedWrite: protectedWrite)
-            let existing = try read(url)
             let backupPath = backupURL(forTarget: target)
-            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
-                                                    withIntermediateDirectories: true)
+            var backedUp = false
             if protectedWrite {
-                let attributes = existing == nil ? nil : try FileManager.default.attributesOfItem(atPath: target)
+                let directory = try ProtectedHookDirectory(url.deletingLastPathComponent(), create: true)
+                let name = url.lastPathComponent
+                let existing = try directory.read(name)
+                try directory.check(existing, expected: expectedTarget, name: name)
                 if backup, let existing {
-                    try writeProtectedText(existing, to: backupPath, attributes: attributes, exclusive: true)
+                    try directory.write(existing.data, to: backupPath.lastPathComponent, preserving: existing)
+                    backedUp = true
                 }
-                try writeProtectedText(contents, to: url, attributes: attributes, exclusive: existing == nil) {
+                try directory.write(Data(contents.utf8), to: name, preserving: existing, replacing: existing) {
                     try validateWrite((path, expectedPath), (target, expectedTarget), nil, protectedWrite: true)
+                    try beforeHookPublish()
                 }
             } else {
+                let existing = try read(url)
+                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
+                                                        withIntermediateDirectories: true)
                 let mode = AgentHooksInstall.posixMode(ofFile: url.path)
                 if backup, let existing {
                     try AgentHooksInstall.writeFile(existing, toPath: backupPath.path, posixMode: mode)
+                    backedUp = true
                 }
                 try AgentHooksInstall.writeFile(contents, toPath: target, posixMode: mode)
             }
             return IntegrationOperationResult(action: "Write", path: path, success: true,
-                                              message: backup && existing != nil ? "updated with backup" : "updated")
+                                              message: backedUp ? "updated with backup" : "updated")
 
         case .removeFile(let path, let target, let expected, let expectedBackup):
             try validate(operation)
             let url = URL(fileURLWithPath: target)
-            guard let existing = try read(url) else { throw IntegrationServiceError.stalePlan(path) }
-            let attributes = try FileManager.default.attributesOfItem(atPath: target)
-            try requireUserOwnership(attributes)
+            let directory = try ProtectedHookDirectory(url.deletingLastPathComponent())
+            let name = url.lastPathComponent
+            guard let existing = try directory.read(name) else { throw IntegrationServiceError.stalePlan(path) }
+            try directory.check(existing, expected: expected, name: name)
             if expectedBackup != nil {
-                try writeProtectedText(existing, to: backupURL(forTarget: target), attributes: attributes, exclusive: true)
+                try directory.write(existing.data, to: backupURL(forTarget: target).lastPathComponent, preserving: existing)
             }
             try validateWrite((path, expected), (target, expected), nil, protectedWrite: true)
-            guard unlink(url.path) == 0 else { throw posixWriteError() }
+            try directory.remove(name, expected: existing, beforeMove: beforeHookPublish)
             return IntegrationOperationResult(action: "Remove", path: path, success: true, message: "removed agterm hooks")
 
         case .copyFile(let sourcePath, let path, let targetPath, let expectedSource,
@@ -406,42 +429,6 @@ enum IntegrationFilesystem {
         }
     }
 
-    private static func writeProtectedText(
-        _ text: String, to url: URL, attributes: [FileAttributeKey: Any]?, exclusive: Bool,
-        beforePublish: () throws -> Void = {}
-    ) throws {
-        if let attributes { try requireUserOwnership(attributes) }
-        let temporary = url.deletingLastPathComponent().appendingPathComponent(".agterm-hooks-\(UUID().uuidString)")
-        let fd = open(temporary.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
-        guard fd >= 0 else { throw posixWriteError() }
-        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-        defer {
-            try? handle.close()
-            _ = unlink(temporary.path)
-        }
-        try handle.write(contentsOf: Data(text.utf8))
-        if let group = (attributes?[.groupOwnerAccountID] as? NSNumber)?.uint32Value,
-           fchown(fd, uid_t.max, group) != 0 {
-            throw posixWriteError()
-        }
-        let mode = (attributes?[.posixPermissions] as? NSNumber)?.uint16Value ?? 0o600
-        guard fchmod(fd, mode_t(mode)) == 0 else { throw posixWriteError() }
-        try handle.synchronize()
-        try beforePublish()
-        let status = exclusive ? link(temporary.path, url.path) : rename(temporary.path, url.path)
-        guard status == 0 else { throw posixWriteError() }
-    }
-
-    private static func requireUserOwnership(_ attributes: [FileAttributeKey: Any]) throws {
-        guard (attributes[.ownerAccountID] as? NSNumber)?.uint32Value == geteuid() else {
-            throw IntegrationServiceError.conflicts(["Hook configuration must be owned by the user running agtermctl."])
-        }
-    }
-
-    private static func posixWriteError() -> POSIXError {
-        POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-    }
-
     static func backupURL(forTarget target: String) -> URL {
         URL(fileURLWithPath: AgentHooksInstall.backupPath(for: target))
     }
@@ -490,7 +477,7 @@ enum IntegrationFilesystem {
     }
 }
 
-private struct StableDigest {
+struct StableDigest {
     private var value: UInt64 = 14_695_981_039_346_656_037
 
     mutating func add(_ string: String) { add(Data(string.utf8)) }
