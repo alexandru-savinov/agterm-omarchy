@@ -329,7 +329,7 @@ extension IntegrationService {
         }
         let paths = hookAssetPaths(hooksCLI: hooksCLI)
         if let conflict = IntegrationFilesystem.hookAssetAliasConflict(destination: destination.path, paths: paths)
-            ?? IntegrationFilesystem.hookAssetContentConflict(source: source, destination: destination, bakedCLI: bakedCLI) {
+            ?? IntegrationFilesystem.hookAssetContentConflict(source: source, destination: destination) {
             conflicts.append(conflict)
             return false
         }

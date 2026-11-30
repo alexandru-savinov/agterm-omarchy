@@ -198,6 +198,87 @@ struct SharedHookAssetTests {
         #expect(IntegrationFilesystem.itemType(target) == nil)
     }
 
+    @Test(arguments: [false, true])
+    func recursiveDefaultProfileReportsConflict(checkStatus: Bool) throws {
+        let fixture = try Fixture()
+        try fixture.makeHookResources()
+        try fixture.write("#!/bin/sh\n", to: fixture.bin.appendingPathComponent("codex"), mode: 0o755)
+        let profile = fixture.home.appendingPathComponent(".codex")
+        let destination = profile.appendingPathComponent("nested").path
+        let fm = FileManager.default
+        try fm.moveItem(at: profile, to: fixture.home.appendingPathComponent("selected-codex"))
+        try fm.createSymbolicLink(atPath: profile.path, withDestinationPath: destination)
+        let service = IntegrationService(environment: IntegrationEnvironment(
+            homeDirectory: fixture.home,
+            executableURL: fixture.bin.appendingPathComponent("agterm-linux"),
+            pathDirectories: [fixture.bin],
+            resourceRoot: fixture.resources,
+            probeEnvironment: ["CODEX_HOME": fixture.home.appendingPathComponent("selected-codex").path]
+        ))
+
+        if checkStatus {
+            let status = try #require(service.status(agentActivation: true).items.first { $0.kind == .codexHooks })
+            #expect(status.state == .conflict)
+            #expect(status.detail.contains(profile.path) && status.detail.contains("symlink"))
+        } else {
+            let plan = try service.planAgentHooks(only: .codex)
+            #expect(!plan.canApply)
+            #expect(plan.conflicts.contains { $0.contains(profile.path) && $0.contains("symlink") })
+        }
+        #expect(try fm.destinationOfSymbolicLink(atPath: profile.path) == destination)
+    }
+
+    @Test(arguments: ["extracted archive", "extracted 'archive'\ncopy"])
+    func sharedRefreshRebakesWrappersAfterCLIMoves(archiveName: String) throws {
+        let fixture = try Fixture()
+        try fixture.makeHookResources()
+        try fixture.write("#!/bin/sh\n", to: fixture.bin.appendingPathComponent("codex"), mode: 0o755)
+        let oldBin = fixture.root.appendingPathComponent(archiveName).appendingPathComponent("bin")
+        let newBin = fixture.home.appendingPathComponent(".local/bin")
+        for bin in [oldBin, newBin] {
+            try fixture.write("#!/bin/sh\n", to: bin.appendingPathComponent("agtermctl"), mode: 0o755)
+        }
+        func service(in bin: URL) -> IntegrationService {
+            IntegrationService(environment: IntegrationEnvironment(
+                homeDirectory: fixture.home,
+                executableURL: bin.appendingPathComponent("agterm-linux"),
+                pathDirectories: [bin, fixture.bin],
+                resourceRoot: fixture.resources,
+                probeEnvironment: [:]
+            ))
+        }
+        let old = service(in: oldBin)
+        let new = service(in: newBin)
+        let live = new.environment.hooksDirectory
+        let wrappers = [AgentHooksInstall.wrapperName, AgentHooksInstall.codexWrapperName]
+        let oldTool = oldBin.appendingPathComponent("agtermctl")
+        let newTool = newBin.appendingPathComponent("agtermctl")
+        try #require(old.apply(old.planAgentHooks(only: .codex)).succeeded)
+        let before = try wrappers.map { try Data(contentsOf: live.appendingPathComponent($0)) }
+        let oldPath = Data(AgentHooksInstall.shellQuote(oldTool.path).utf8)
+        #expect(before.allSatisfy { $0.range(of: oldPath) != nil })
+
+        let plan = try new.planAgentHooks(only: .codex)
+        #expect(plan.conflicts.isEmpty)
+        try #require(plan.steps.contains { $0.action == "Replace" && $0.path == live.path })
+        try #require(new.apply(plan).succeeded)
+
+        let archive = live.appendingPathComponent(".agterm-previous")
+        let revisions = try FileManager.default.contentsOfDirectory(at: archive, includingPropertiesForKeys: nil)
+        try #require(revisions.count == 1)
+        let saved = try #require(revisions.first)
+        let newPath = Data(AgentHooksInstall.shellQuote(newTool.path).utf8)
+        for (wrapper, previous) in zip(wrappers, before) {
+            #expect(try Data(contentsOf: saved.appendingPathComponent(wrapper)) == previous)
+            let installed = try Data(contentsOf: live.appendingPathComponent(wrapper))
+            #expect(installed.range(of: newPath) != nil)
+            #expect(installed.range(of: oldPath) == nil)
+        }
+        let retry = try new.planAgentHooks(only: .codex)
+        #expect(retry.conflicts.isEmpty)
+        #expect(!retry.canApply)
+    }
+
     @Test(arguments: ["shell/integration.sh", AgentHooksInstall.wrapperName])
     func sharedRefreshRefusesHandEditedBundledScript(relative: String) throws {
         let fixture = try Fixture()

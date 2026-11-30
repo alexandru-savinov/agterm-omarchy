@@ -372,7 +372,7 @@ private extension IntegrationService {
         }
         let bakedCLI = hooksCLI.path
         if let conflict = IntegrationFilesystem.hookAssetAliasConflict(destination: destination.path, paths: hookAssetPaths(hooksCLI: hooksCLI))
-            ?? IntegrationFilesystem.hookAssetContentConflict(source: source, destination: destination, bakedCLI: bakedCLI) {
+            ?? IntegrationFilesystem.hookAssetContentConflict(source: source, destination: destination) {
             return HookComponentStatus(state: .conflict, detail: conflict)
         }
         if IntegrationFilesystem.directoryMatches(source: source, destination: destination,

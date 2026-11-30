@@ -9,6 +9,9 @@ import Darwin
 enum IntegrationFilesystem {
     private static let hookArchiveName = ".agterm-previous"
     private static let hookWrappers = [AgentHooksInstall.wrapperName, AgentHooksInstall.codexWrapperName]
+    private static let bakedCLIMarker = "# >>> agterm agtermctl path (installer-baked) >>>"
+    private static let bakedCLIAssignment = "[ -n \"${AGTERMCTL:-}\" ] || AGTERMCTL="
+    private static let hookAliasHopLimit = 40
     private static let hookPluginPaths = [AgentHooksInstall.piExtensionRelativePath]
         + AgentHooksInstall.OpenCode.Version.allCases.map { AgentHooksInstall.OpenCode.relativePath(version: $0) }
     private static let hookPluginEntries = Set(hookPluginPaths.flatMap { [$0, AgentHooksInstall.backupPath(for: $0)] })
@@ -162,7 +165,7 @@ enum IntegrationFilesystem {
         return true
     }
 
-    static func hookAssetContentConflict(source: URL, destination: URL, bakedCLI: String) -> String? {
+    static func hookAssetContentConflict(source: URL, destination: URL) -> String? {
         let fm = FileManager.default
         guard itemType(destination) != nil else { return nil }
         guard itemType(destination) == .typeDirectory,
@@ -172,14 +175,14 @@ enum IntegrationFilesystem {
         for relative in destinationEntries.sorted() {
             let item = destination.appendingPathComponent(relative)
             let bundled = source.appendingPathComponent(relative)
-            guard mayCarryOrReplaceHookAsset(item, bundled: bundled, relative: relative, bakedCLI: bakedCLI) else {
+            guard mayCarryOrReplaceHookAsset(item, bundled: bundled, relative: relative) else {
                 return "\(item.path) does not match a shipped hook asset or a supported backup. Move it before refreshing hooks."
             }
         }
         return nil
     }
 
-    private static func mayCarryOrReplaceHookAsset(_ item: URL, bundled: URL, relative: String, bakedCLI: String) -> Bool {
+    private static func mayCarryOrReplaceHookAsset(_ item: URL, bundled: URL, relative: String) -> Bool {
         let type = itemType(item)
         if hookPluginEntries.contains(relative) {
             // The agent installer owns these files. The shared refresh only carries them.
@@ -193,13 +196,15 @@ enum IntegrationFilesystem {
               let bytes = try? Data(contentsOf: item) else { return false }
         let current = bundledType == .typeRegular ? try? Data(contentsOf: bundled) : nil
         if bytes == current { return true }
-        let original = hookWrappers.contains(relative) ? unbakedWrapper(bytes, tool: bakedCLI) : bytes
+        let original = hookWrappers.contains(relative) ? unbakedWrapper(bytes) ?? bytes : bytes
         return original == current || SharedHookAssetHistory.contains(original, at: relative)
     }
 
     static func hookAssetAliasConflict(destination: String, paths: [HookAssetPath]) -> String? {
         for path in paths {
-            let target = resolvedHookAlias(path.url).path
+            guard let target = resolvedHookAlias(path.url)?.path else {
+                return "Cannot resolve the symlink for \(path.url.path). Check for a loop or a chain longer than \(hookAliasHopLimit) hops."
+            }
             guard target == destination || target.hasPrefix(destination + "/") else { continue }
             if let plugin = path.pluginRelativePath, target == destination + "/" + plugin { continue }
             return "\(path.url.path) resolves to \(target) inside the shared hooks directory. Move it or change its alias before refreshing hooks."
@@ -207,21 +212,22 @@ enum IntegrationFilesystem {
         return nil
     }
 
-    private static func resolvedHookAlias(_ url: URL) -> URL {
+    private static func resolvedHookAlias(_ url: URL) -> URL? {
         var target = resolvedWriteTarget(url)
-        var seen: Set<String> = []
+        var remainingHops = hookAliasHopLimit
         // A dangling link can start resolving as soon as this refresh supplies a missing asset.
-        while seen.insert(target.path).inserted {
+        while true {
             let anchor = nearestExistingAncestor(of: target)
-            guard isDanglingSymbolicLink(anchor),
-                  let link = try? FileManager.default.destinationOfSymbolicLink(atPath: anchor.path) else { break }
+            guard isDanglingSymbolicLink(anchor) else { return target }
+            guard remainingHops > 0,
+                  let link = try? FileManager.default.destinationOfSymbolicLink(atPath: anchor.path) else { return nil }
+            remainingHops -= 1
             var resolved = URL(fileURLWithPath: link, relativeTo: anchor.deletingLastPathComponent())
             for component in target.pathComponents.dropFirst(anchor.pathComponents.count) {
                 resolved.appendPathComponent(component)
             }
             target = resolvedWriteTarget(resolved)
         }
-        return target
     }
 
     private static func carryHookState(from current: URL, to staged: URL, archive: String) throws {
@@ -357,7 +363,7 @@ enum IntegrationFilesystem {
             let source = URL(fileURLWithPath: sourcePath, isDirectory: true)
             let destination = URL(fileURLWithPath: destinationPath, isDirectory: true)
             try validate(operation)
-            if let bakedCLI, let conflict = hookAssetContentConflict(source: source, destination: destination, bakedCLI: bakedCLI) {
+            if bakedCLI != nil, let conflict = hookAssetContentConflict(source: source, destination: destination) {
                 throw IntegrationServiceError.conflicts([conflict])
             }
             let archive = bakedCLI.map { _ in "\(hookArchiveName)/\(UUID().uuidString)" }
@@ -578,24 +584,28 @@ enum IntegrationFilesystem {
         }
     }
 
-    private static func bakedCLIBlock(_ tool: String) -> [String] {
-        ["# >>> agterm agtermctl path (installer-baked) >>>",
-         "[ -n \"${AGTERMCTL:-}\" ] || AGTERMCTL=\(AgentHooksInstall.shellQuote(tool))"]
-    }
-
-    private static func unbakedWrapper(_ bytes: Data, tool: String) -> Data {
-        let block = Data((bakedCLIBlock(tool).joined(separator: "\n") + "\n").utf8)
-        let start = bytes.starts(with: [0x23, 0x21]) ? bytes.firstIndex(of: 0x0A).map { $0 + 1 } : bytes.startIndex
-        guard let start, bytes[start...].starts(with: block) else { return bytes }
-        var original = bytes
-        original.removeSubrange(start..<(start + block.count))
-        return original
+    private static func unbakedWrapper(_ bytes: Data) -> Data? {
+        guard let text = String(data: bytes, encoding: .utf8) else { return nil }
+        let start = text.hasPrefix("#!") ? text.firstIndex(of: "\n").map { text.index(after: $0) } : text.startIndex
+        let prefix = bakedCLIMarker + "\n" + bakedCLIAssignment
+        guard let start, text[start...].hasPrefix(prefix) else { return nil }
+        let pathStart = text.index(start, offsetBy: prefix.count)
+        // Match shellQuote's single quotes, including escaped apostrophes and embedded newlines.
+        guard let quoted = text.range(of: #"'(?:[^']|'\\'')*'\n"#, options: [.regularExpression, .anchored],
+                                      range: pathStart..<text.endIndex) else { return nil }
+        let tool = text[quoted].dropFirst().dropLast(2).replacingOccurrences(of: "'\\''", with: "'")
+        guard tool.hasPrefix("/"), !tool.utf8.contains(0) else { return nil }
+        var original = text
+        original.removeSubrange(start..<quoted.upperBound)
+        // The caller checks the recovered template against the current bundle and shipped digests.
+        guard Data(bakedCLIContents(tool, text: original).utf8) == bytes else { return nil }
+        return Data(original.utf8)
     }
 
     private static func bakedCLIContents(_ tool: String, text: String) -> String {
-        let block = bakedCLIBlock(tool)
+        let block = [bakedCLIMarker, bakedCLIAssignment + AgentHooksInstall.shellQuote(tool)]
         var lines = text.components(separatedBy: "\n")
-        if let index = lines.firstIndex(of: block[0]) {
+        if let index = lines.firstIndex(of: bakedCLIMarker) {
             lines.remove(at: index)
             if index < lines.count { lines.remove(at: index) }
         }
