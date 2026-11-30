@@ -1,3 +1,4 @@
+import LinuxIntegrations
 import Foundation
 import Testing
 import agtermCore

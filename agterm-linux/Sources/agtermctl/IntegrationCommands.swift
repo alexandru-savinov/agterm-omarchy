@@ -131,6 +131,8 @@ struct Integration: ParsableCommand {
         @OptionGroup var keymap: KeymapProfileOptions
         @Flag(help: "Print the exact plan without changing files.") var dryRun = false
         @Flag(help: "Print the plan or result as JSON.") var json = false
+        @Option(name: .long, help: "Ignored compatibility option; integrations do not use the control socket.")
+        var socket: String?
 
         func validate() throws {
             guard integration == "keymap" else { throw ValidationError("integration must be keymap") }

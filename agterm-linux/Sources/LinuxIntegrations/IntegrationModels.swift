@@ -174,8 +174,8 @@ enum IntegrationOperation: Sendable {
                           expectedDisplayPath: FileFingerprint, bakedCLI: String?)
     case writeText(path: String, target: String, contents: String, backup: Bool,
                    expectedPath: FileFingerprint, expectedTarget: FileFingerprint,
-                   expectedBackup: FileFingerprint?, backupPath: String? = nil)
-    case removeFile(path: String, expected: FileFingerprint)
+                   expectedBackup: FileFingerprint?)
+    case editKeymap(KeymapFileEdit)
     case copyFile(source: String, path: String, target: String,
                   expectedSource: FileFingerprint, expectedPath: FileFingerprint,
                   expectedTarget: FileFingerprint)
@@ -183,6 +183,16 @@ enum IntegrationOperation: Sendable {
                  expectedTarget: FileFingerprint)
 }
 
+struct KeymapFileEdit: Sendable {
+    let path: URL
+    let target: URL
+    let expectedPath: FileFingerprint
+    let expectedTarget: FileFingerprint
+    let backup: URL
+    let contents: String?
+}
+
 struct FileFingerprint: Equatable, Sendable {
+    static let missing = Self(value: "missing")
     let value: String
 }

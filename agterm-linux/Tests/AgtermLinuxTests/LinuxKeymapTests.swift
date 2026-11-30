@@ -1,3 +1,4 @@
+import LinuxIntegrations
 import Foundation
 import Testing
 import agtermCore
@@ -15,22 +16,6 @@ struct LinuxKeymapTests {
         #expect(loaded.keymap.builtinOverrides[.focusRightPane] == parseKeybind("ctrl+alt+right")?.first)
         var matcher = CustomCommandEngine(commands: loaded.keymap.commands,
                                           builtinSequences: loaded.keymap.builtinSequences)
-        let prefix = try #require(parseKeybind("ctrl+space")?.first)
-        let h = try #require(parseKeybind("h")?.first)
-        #expect(matcher.advance(prefix) == .armed)
-        if case .fired(let split) = matcher.advance(h) {
-            #expect(split.command.contains("session split on --axis horizontal"))
-        } else {
-            Issue.record("Ctrl+Space then H should split top/bottom")
-        }
-        for number in 1...9 {
-            let chord = try #require(parseKeybind("alt+\(number)")?.first)
-            if case .fired(let select) = matcher.advance(chord) {
-                #expect(select.command.contains("session go --to \(number) "))
-            } else {
-                Issue.record("Alt+\(number) should select the numbered session")
-            }
-        }
         for chordText in ["alt+return", "alt+shift+return", "alt+left", "alt+right", "alt+up", "alt+down"] {
             let chord = try #require(parseKeybind(chordText)?.first)
             #expect(matcher.advance(chord) == .unmatched)

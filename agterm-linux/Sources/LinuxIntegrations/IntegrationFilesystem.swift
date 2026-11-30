@@ -1,23 +1,27 @@
 import Foundation
 import agtermCore
+#if canImport(Glibc)
+import Glibc
+#else
+import Darwin
+#endif
 
 enum IntegrationFilesystem {
     static func validate(_ operation: IntegrationOperation) throws {
         switch operation {
-        case .validate(let path, let expected), .removeFile(let path, let expected):
+        case .validate(let path, let expected):
             try check(URL(fileURLWithPath: path), expected: expected)
+        case .editKeymap(let edit):
+            try validateKeymapEdit(edit)
         case .replaceDirectory(let source, let destination, let displayPath, let expectedSource,
                                let expectedDestination, let expectedDisplayPath, _):
             try check(URL(fileURLWithPath: source, isDirectory: true), expected: expectedSource)
             try check(URL(fileURLWithPath: destination, isDirectory: true), expected: expectedDestination)
             try check(URL(fileURLWithPath: displayPath, isDirectory: true), expected: expectedDisplayPath)
-        case .writeText(let path, let target, _, _, let expectedPath, let expectedTarget,
-                        let expectedBackup, let backupPath):
+        case .writeText(let path, let target, _, _, let expectedPath, let expectedTarget, let expectedBackup):
             try check(URL(fileURLWithPath: path), expected: expectedPath)
             try check(URL(fileURLWithPath: target), expected: expectedTarget)
-            if let expectedBackup {
-                try check(backupURL(forTarget: target, override: backupPath), expected: expectedBackup)
-            }
+            if let expectedBackup { try check(backupURL(forTarget: target), expected: expectedBackup) }
         case .copyFile(let source, let path, let target, let expectedSource, let expectedPath,
                        let expectedTarget):
             try check(URL(fileURLWithPath: source), expected: expectedSource)
@@ -29,10 +33,10 @@ enum IntegrationFilesystem {
         }
     }
 
-    static func fingerprint(_ url: URL) -> FileFingerprint {
+    static func fingerprint(_ url: URL, contents: Data? = nil) -> FileFingerprint {
         let fm = FileManager.default
         guard let attrs = try? fm.attributesOfItem(atPath: url.path) else {
-            return FileFingerprint(value: "missing")
+            return .missing
         }
         let type = attrs[.type] as? FileAttributeType
         let mode = (attrs[.posixPermissions] as? NSNumber)?.intValue ?? 0
@@ -50,7 +54,7 @@ enum IntegrationFilesystem {
             }
             return FileFingerprint(value: "dir:\(digest.hex)")
         }
-        guard let data = try? Data(contentsOf: url) else {
+        guard type == .typeRegular, let data = contents ?? (try? Data(contentsOf: url)) else {
             return FileFingerprint(value: "unreadable")
         }
         var digest = StableDigest()
@@ -223,6 +227,7 @@ enum IntegrationFilesystem {
     /// staging copies through `installCopy` so neither arm can preserve source ownership. Both seams are
     /// defaulted closures of the same type, so pass either one as a *labeled* argument — an unlabeled
     /// trailing closure binds by declaration order, and the compiler warns about neither choice.
+    /// `beforeMutation` lets keymap tests save after the last content check.
     static func apply(
         _ operation: IntegrationOperation,
         moveItem: (URL, URL) throws -> Void = { source, destination in
@@ -230,7 +235,8 @@ enum IntegrationFilesystem {
         },
         copyTree: (URL, URL) throws -> Void = { source, destination in
             try IntegrationFilesystem.installCopy(from: source, to: destination)
-        }
+        },
+        beforeMutation: () throws -> Void = {}
     ) throws -> IntegrationOperationResult {
         switch operation {
         case .validate(let path, let expected):
@@ -281,33 +287,22 @@ enum IntegrationFilesystem {
             return IntegrationOperationResult(action: "Copy", path: destinationPath, success: true,
                                               message: "installed bundled resources")
 
-        case .removeFile(let path, let expected):
-            let url = URL(fileURLWithPath: path)
-            try check(url, expected: expected)
-            try FileManager.default.removeItem(at: url)
-            return IntegrationOperationResult(action: "Remove", path: path, success: true,
-                                              message: "removed profile-only keymap")
-
-        case .writeText(let path, let target, let contents, let backup,
-                        let expectedPath, let expectedTarget, let expectedBackup, let backupPath):
-            let displayURL = URL(fileURLWithPath: path)
-            let url = URL(fileURLWithPath: target)
-            try check(displayURL, expected: expectedPath)
-            try check(url, expected: expectedTarget)
-            if let expectedBackup {
-                try check(backupURL(forTarget: target, override: backupPath), expected: expectedBackup)
+        case .editKeymap(let edit):
+            try applyKeymapEdit(edit, beforeMutation: beforeMutation)
+            if edit.contents == nil {
+                return IntegrationOperationResult(action: "Remove", path: edit.path.path, success: true,
+                                                  message: "removed profile-only keymap with backup")
             }
+            return IntegrationOperationResult(action: "Write", path: edit.path.path, success: true,
+                                              message: edit.expectedTarget == .missing ? "updated" : "updated with backup")
+
+        case .writeText(let path, let target, let contents, let backup, _, _, _):
+            try validate(operation)
+            let url = URL(fileURLWithPath: target)
             let existing = try read(url)
             if backup, let existing {
-                let backup = backupURL(forTarget: target, override: backupPath)
-                if backupPath != nil {
-                    try FileManager.default.copyItem(at: url, to: backup)
-                    try check(displayURL, expected: expectedPath)
-                    try check(url, expected: expectedTarget)
-                } else {
-                    try AgentHooksInstall.writeFile(existing, toPath: backup.path,
-                                                    posixMode: AgentHooksInstall.posixMode(ofFile: url.path))
-                }
+                try AgentHooksInstall.writeFile(existing, toPath: backupURL(forTarget: target).path,
+                                                posixMode: AgentHooksInstall.posixMode(ofFile: url.path))
             }
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
                                                     withIntermediateDirectories: true)
@@ -382,8 +377,100 @@ enum IntegrationFilesystem {
         guard fingerprint(url) == expected else { throw IntegrationServiceError.stalePlan(url.path) }
     }
 
-    private static func backupURL(forTarget target: String, override: String? = nil) -> URL {
-        URL(fileURLWithPath: override ?? AgentHooksInstall.backupPath(for: target))
+    // The C3 write guard checks resolution as well as content, so aliases with identical leaf
+    // fingerprints still invalidate a plan when they point somewhere else.
+    private static func validateKeymapTarget(_ edit: KeymapFileEdit) throws {
+        guard resolvedWriteTarget(edit.path).path == edit.target.path else {
+            throw IntegrationServiceError.stalePlan(edit.path.path)
+        }
+    }
+
+    private static func validateKeymapEdit(_ edit: KeymapFileEdit) throws {
+        try validateKeymapTarget(edit)
+        try check(edit.path, expected: edit.expectedPath)
+        try check(edit.target, expected: edit.expectedTarget)
+        if edit.expectedTarget != .missing { try check(edit.backup, expected: .missing) }
+    }
+
+    private static func applyKeymapEdit(_ edit: KeymapFileEdit, beforeMutation: () throws -> Void) throws {
+        let fm = FileManager.default
+        let target = edit.target
+        try validateKeymapEdit(edit)
+        let fresh = edit.expectedTarget == .missing
+        let attributes = fresh ? nil : try fm.attributesOfItem(atPath: target.path)
+        let parent = target.deletingLastPathComponent()
+        try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+        let staging = parent.appendingPathComponent(".agterm-keymap-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: staging, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        var preserveStaging = false
+        defer { if !preserveStaging { try? fm.removeItem(at: staging) } }
+        let replacement = staging.appendingPathComponent("replacement")
+        if let contents = edit.contents { try stageText(contents, at: replacement, attributes: attributes) }
+        try validateKeymapEdit(edit)
+        try beforeMutation()
+        try validateKeymapTarget(edit)
+
+        if fresh {
+            try publishExclusive(replacement, to: target)
+            return
+        }
+
+        // Publish a recovery copy before moving the destination. Then capture and verify the
+        // entry that is actually present, since an editor could have saved after the backup.
+        try publishExclusive(target, to: edit.backup)
+        let previous = staging.appendingPathComponent("previous")
+        guard rename(target.path, previous.path) == 0 else { throw posixWriteError() }
+        do {
+            try check(previous, expected: edit.expectedTarget)
+            try check(edit.backup, expected: edit.expectedTarget)
+            if edit.contents != nil { try publishExclusive(replacement, to: target) }
+        } catch let editError {
+            do {
+                try publishExclusive(previous, to: target)
+            } catch let rollbackError {
+                preserveStaging = true
+                throw IntegrationServiceError.rollbackFailed(
+                    destination: target.path, backup: previous.path,
+                    detail: "keymap update failed: \(editError.localizedDescription); "
+                        + "rollback failed: \(rollbackError.localizedDescription)"
+                )
+            }
+            throw editError
+        }
+    }
+
+    // Staging and no-clobber publication use the same primitives as C3's Claude settings writes.
+    private static func stageText(_ text: String, at url: URL, attributes: [FileAttributeKey: Any]?) throws {
+        if let attributes, (attributes[.ownerAccountID] as? NSNumber)?.uint32Value != geteuid() {
+            throw IntegrationServiceError.conflicts(["The keymap must be owned by the user running agtermctl."])
+        }
+        let fd = open(url.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw posixWriteError() }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+        try handle.write(contentsOf: Data(text.utf8))
+        if let group = (attributes?[.groupOwnerAccountID] as? NSNumber)?.uint32Value,
+           fchown(fd, uid_t.max, group) != 0 {
+            throw posixWriteError()
+        }
+        let mode = (attributes?[.posixPermissions] as? NSNumber)?.uint16Value ?? 0o600
+        guard fchmod(fd, mode_t(mode)) == 0 else { throw posixWriteError() }
+        try handle.synchronize()
+    }
+
+    private static func publishExclusive(_ source: URL, to destination: URL) throws {
+        guard linkat(AT_FDCWD, source.path, AT_FDCWD, destination.path, 0) == 0 else {
+            if errno == EEXIST { throw IntegrationServiceError.stalePlan(destination.path) }
+            throw posixWriteError()
+        }
+    }
+
+    private static func posixWriteError() -> POSIXError {
+        POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+    }
+
+    private static func backupURL(forTarget target: String) -> URL {
+        URL(fileURLWithPath: AgentHooksInstall.backupPath(for: target))
     }
 
     private static func itemExists(_ url: URL) -> Bool {

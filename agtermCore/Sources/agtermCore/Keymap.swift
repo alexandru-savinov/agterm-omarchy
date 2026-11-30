@@ -85,9 +85,15 @@ public struct KeymapStore: Sendable {
     }
 
     public func load() -> (keymap: Keymap, diagnostics: [KeymapDiagnostic]) {
+        load(parse: parseKeymap)
+    }
+
+    public func load(
+        parse: (String) -> (keymap: Keymap, diagnostics: [KeymapDiagnostic])
+    ) -> (keymap: Keymap, diagnostics: [KeymapDiagnostic]) {
         do {
             let text = try String(contentsOf: path, encoding: .utf8)
-            return parseKeymap(text)
+            return parse(text)
         } catch {
             let empty = Keymap(builtinOverrides: [:], commands: [])
             guard FileManager.default.fileExists(atPath: path.path) else {
@@ -114,6 +120,14 @@ public struct KeymapStore: Sendable {
 /// `unboundAfterRestoringStrandedDefaults` hands its default back to an action that ended up with nothing.
 /// Repeating one action is intentionally last-wins; collisions between distinct actions are order-independent.
 public func parseKeymap(_ text: String) -> (keymap: Keymap, diagnostics: [KeymapDiagnostic]) {
+    parseKeymap(text, additionalMonitorDefaults: [:])
+}
+
+/// A host can supply additional implicit built-in chords for monitor shadowing. The shared grammar
+/// and its existing default collision rules still apply to the same configuration file.
+public func parseKeymap(
+    _ text: String, additionalMonitorDefaults: [BuiltinAction: Chord]
+) -> (keymap: Keymap, diagnostics: [KeymapDiagnostic]) {
     // collected in file order, NOT folded into a dict yet, so repeated actions can settle last-wins
     // before collision checks run against the fully resolved chord set.
     var mapLines: [ParsedMapLine] = []
@@ -206,6 +220,10 @@ public func parseKeymap(_ text: String) -> (keymap: Keymap, diagnostics: [Keymap
         guard let chord = resolvedMenuChord(action, overrides: builtinOverrides,
                                             unbound: compatibilityUnbound) else { continue }
         menuOwners[chord] = action
+    }
+    for (action, chord) in additionalMonitorDefaults
+    where builtinOverrides[action] == nil && !compatibilityUnbound.contains(action) {
+        if menuOwners[chord] == nil { menuOwners[chord] = action }
     }
     let rejectedOverrideActions = Set(resolved.overrides.map(\.action)).subtracting(builtinOverrides.keys)
     let survivors = validateBindings(monitorAlternatives(commandLines: commandLines,

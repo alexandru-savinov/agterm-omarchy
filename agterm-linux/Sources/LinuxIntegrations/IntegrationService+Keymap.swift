@@ -3,30 +3,47 @@ import agtermCore
 
 public extension IntegrationService {
     func planOmarchyKeymap(install: Bool, configDirectory: URL? = nil) throws -> IntegrationPlan {
-        let path = ConfigPaths.keymapPath(configDirectory: configDirectory ?? keymapConfigDirectory())
+        try planOmarchyKeymap(install: install, configDirectory: configDirectory,
+                              liveDirectory: PersistenceStore.defaultDirectory)
+    }
+}
+
+extension IntegrationService {
+    func planOmarchyKeymap(install: Bool, configDirectory: URL? = nil, liveDirectory: URL) throws -> IntegrationPlan {
+        let path = ConfigPaths.keymapPath(configDirectory: configDirectory ?? keymapConfigDirectory(liveDirectory))
         let target = IntegrationFilesystem.resolvedWriteTarget(path)
         let type = IntegrationFilesystem.itemType(path)
-        guard type == nil || type == .typeRegular else {
+        let targetType = IntegrationFilesystem.itemType(target)
+        let isLink = type == .typeSymbolicLink
+        guard (type == nil && targetType == nil)
+            || ((isLink || type == .typeRegular) && targetType == .typeRegular) else {
             return keymapConflict("Expected a regular keymap file at \(path.path).")
         }
 
         let expectedPath = IntegrationFilesystem.fingerprint(path)
-        let expectedTarget = IntegrationFilesystem.fingerprint(target)
+        let expectedTarget: FileFingerprint
         let existing: String?
-        if type == .typeRegular {
+        if targetType == .typeRegular {
             let bytes = try Data(contentsOf: target)
             let text = String(decoding: bytes, as: UTF8.self)
             guard bytes.elementsEqual(text.utf8) else {
                 return keymapConflict("The keymap at \(path.path) is not valid UTF-8.")
             }
+            expectedTarget = IntegrationFilesystem.fingerprint(target, contents: bytes)
             existing = text
         } else {
+            expectedTarget = .missing
             existing = nil
+        }
+        guard IntegrationFilesystem.resolvedWriteTarget(path).path == target.path,
+              isLink || expectedPath == expectedTarget,
+              IntegrationFilesystem.fingerprint(target) == expectedTarget else {
+            throw IntegrationServiceError.stalePlan(path.path)
         }
 
         let userText = existing ?? ""
         let managed = OmarchyKeymapBlock.find(in: userText)
-        let contents: String
+        let contents: String?
         let action: String
         switch (install, managed) {
         case (_, .edited):
@@ -36,38 +53,36 @@ public extension IntegrationService {
         case (true, .absent):
             let profile = try readOmarchyKeymap()
             let block = OmarchyKeymapBlock.make(profile: profile, newFile: existing == nil)
-            contents = block + userText
+            let merged = block + userText
+            contents = merged
             let lineOffset = block.utf8.filter { $0 == 10 }.count
-            let allowed = parseKeymap(userText).diagnostics.map {
+            var allowed = parseLinuxKeymap(userText).diagnostics.map {
                 KeymapDiagnostic(line: $0.line == 0 ? 0 : $0.line + lineOffset, message: $0.message)
             }
-            if let diagnostic = parseKeymap(contents).diagnostics.first(where: { !allowed.contains($0) }) {
-                return keymapConflict("\(path.path): \(diagnostic.message)")
+            for diagnostic in parseLinuxKeymap(merged).diagnostics {
+                guard let index = allowed.firstIndex(of: diagnostic) else {
+                    return keymapConflict("\(path.path): \(diagnostic.message)")
+                }
+                allowed.remove(at: index)
             }
             action = existing == nil ? "Create" : "Add profile to"
         case (false, .installed(let range, let newFile)):
             var remaining = userText
             remaining.removeSubrange(range)
-            if remaining.isEmpty, newFile {
-                let step = IntegrationPlanStep(action: "Remove", path: path.path, detail: "Remove the profile-only keymap.")
-                return IntegrationPlan(kind: .keymap, steps: [step],
-                                       operations: [.removeFile(path: path.path, expected: expectedPath)])
-            }
-            contents = remaining
-            action = "Remove profile from"
+            contents = remaining.isEmpty && newFile && !isLink ? nil : remaining
+            action = contents == nil ? "Remove" : "Remove profile from"
         }
 
-        let backup = existing.map { _ in "\(target.path).omarchy-\(UUID().uuidString).bak" }
+        let backup = URL(fileURLWithPath: "\(target.path).omarchy-\(UUID().uuidString).bak")
         var steps: [IntegrationPlanStep] = []
-        if let backup {
-            steps.append(IntegrationPlanStep(action: "Backup", path: backup, detail: "Save the current keymap."))
+        if existing != nil {
+            steps.append(IntegrationPlanStep(action: "Backup", path: backup.path, detail: "Save the current keymap."))
         }
         steps.append(IntegrationPlanStep(action: action, path: path.path, detail: "Apply the change on keymap reload."))
-        let operation = IntegrationOperation.writeText(
-            path: path.path, target: target.path, contents: contents, backup: backup != nil,
-            expectedPath: expectedPath, expectedTarget: expectedTarget,
-            expectedBackup: backup.map { _ in FileFingerprint(value: "missing") }, backupPath: backup
-        )
+        let operation = IntegrationOperation.editKeymap(KeymapFileEdit(
+            path: path, target: target, expectedPath: expectedPath, expectedTarget: expectedTarget,
+            backup: backup, contents: contents
+        ))
         return IntegrationPlan(kind: .keymap, steps: steps, operations: [operation])
     }
 
@@ -77,18 +92,22 @@ public extension IntegrationService {
             throw IntegrationServiceError.invalidResource("The bundled Omarchy keymap is missing.")
         }
         let profile = try String(contentsOf: resource, encoding: .utf8)
-        let parsed = parseKeymap(profile)
+        let parsed = parseLinuxKeymap(profile)
         guard parsed.diagnostics.isEmpty, !parsed.keymap.commands.isEmpty, profile.hasSuffix("\n") else {
             throw IntegrationServiceError.invalidResource("The bundled Omarchy keymap is invalid.")
         }
         return profile
     }
 
-    private func keymapConfigDirectory() -> URL {
-        let liveDirectory = PersistenceStore.defaultDirectory
-        let stateDir = DebugStateDirectory.configStateDirectory(environment: environment.probeEnvironment,
-                                                                liveDirectory: liveDirectory)
-        let state = environment.probeEnvironment[DebugStateDirectory.environmentKey].flatMap {
+    private func keymapConfigDirectory(_ liveDirectory: URL) -> URL {
+        var variables = environment.probeEnvironment
+        #if DEBUG
+        if let adopted = DebugStateDirectory.adopted(environment: variables, liveDirectory: liveDirectory) {
+            variables[DebugStateDirectory.environmentKey] = adopted
+        }
+        #endif
+        let stateDir = DebugStateDirectory.configStateDirectory(environment: variables, liveDirectory: liveDirectory)
+        let state = variables[DebugStateDirectory.environmentKey].flatMap {
             $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true)
         } ?? liveDirectory
         // SettingsStore.load() can quarantine a malformed file. The offline preview is a pure read.
@@ -111,7 +130,8 @@ private enum OmarchyKeymapBlock {
     private static let end = "# <<< agterm keymap profile omarchy <<<\n"
 
     static func make(profile: String, newFile: Bool) -> String {
-        "\(begin)\(newFile ? "new" : "existing") \(digest(profile)) >>>\n\(profile)\(end)"
+        let origin = newFile ? "new" : "existing"
+        return "\(begin)\(origin) \(digest("\(origin)\n\(profile)")) >>>\n\(profile)\(end)"
     }
 
     static func find(in text: String) -> Self {
@@ -122,8 +142,11 @@ private enum OmarchyKeymapBlock {
               headerEnd < finish.lowerBound else { return .edited }
         let body = String(text[text.index(after: headerEnd)..<finish.lowerBound])
         let header = text[start.upperBound..<headerEnd]
-        let newFile = header == "new \(digest(body)) >>>"
-        guard newFile || header == "existing \(digest(body)) >>>" else { return .edited }
+        let newFile = header == "new \(digest("new\n\(body)")) >>>"
+        // A round-one checksum can establish that the body is intact. It cannot authorize deletion.
+        let legacyHash = digest(body)
+        let legacy = header == "new \(legacyHash) >>>" || header == "existing \(legacyHash) >>>"
+        guard newFile || header == "existing \(digest("existing\n\(body)")) >>>" || legacy else { return .edited }
         let remainder = text[finish.upperBound...]
         guard !remainder.contains(begin), !remainder.contains(end.dropLast()) else { return .edited }
         return .installed(start.lowerBound..<finish.upperBound, newFile: newFile)
