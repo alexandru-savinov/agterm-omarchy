@@ -492,9 +492,8 @@ private extension IntegrationService {
     }
 
     func codexConfigurationStatus() -> IntegrationItemStatus {
-        let base = environment.homeDirectory.appendingPathComponent(".codex", isDirectory: true)
-        let path = base.appendingPathComponent("config.toml")
-        guard FileManager.default.fileExists(atPath: base.path) else {
+        let path = environment.codexSettingsFile
+        guard FileManager.default.fileExists(atPath: path.deletingLastPathComponent().path) else {
             return IntegrationItemStatus(kind: .codexHooks, state: .unavailable, path: path.path,
                                          detail: "No ~/.codex directory was detected.")
         }

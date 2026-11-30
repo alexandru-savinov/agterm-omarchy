@@ -1223,14 +1223,15 @@ These commands never connect to the socket and work while agterm is stopped:
 ```bash
 agtermctl integration status [--json]
 agtermctl integration install hooks [--dry-run] [--json]
-agtermctl integration install hooks --only claude [--dry-run] [--json]
-agtermctl integration uninstall hooks --only claude [--dry-run] [--json]
+agtermctl integration install hooks --only claude|codex|pi|opencode [--dry-run] [--json]
+agtermctl integration uninstall hooks --only claude|codex|pi|opencode [--dry-run] [--json]
 agtermctl integration install skill [--dry-run] [--json]
 ```
 
 Use `--dry-run` before a mutation and show the user the plan when acting on their environment.
 The engine refuses unrelated executables, hooks, settings, and skills rather than overwriting them.
-Claude-only changes are scoped to the selected Claude profile's settings and its backup.
+The unscoped install activates hooks for the four supported agents it detects and creates missing profiles.
+Choose one agent with `--only` to install or remove its hooks.
 See **reference.md** for the JSON shapes, states, package behavior, and exit statuses.
 
 ## Reference files

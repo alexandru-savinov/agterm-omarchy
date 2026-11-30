@@ -7,6 +7,7 @@ import Glibc
 struct OpenCodeDetection {
     var version: AgentHooksInstall.OpenCode.Version?
     let configurationDirectory: URL?
+    var executableFound = false
 }
 
 public extension IntegrationService {
@@ -25,9 +26,9 @@ public extension IntegrationService {
 }
 
 extension IntegrationService {
-    func resolveOpenCode() -> OpenCodeDetection {
+    func resolveOpenCode(forActivation: Bool = false) -> OpenCodeDetection {
         let legacy = environment.homeDirectory.appendingPathComponent(".config/opencode")
-        if openCodeVersion == .v1 { return OpenCodeDetection(version: .v1, configurationDirectory: legacy) }
+        if openCodeVersion == .v1, !forActivation { return OpenCodeDetection(version: .v1, configurationDirectory: legacy) }
         let probe = probeOpenCode()
         let fallback = AgentHooksInstall.OpenCode.configurationDirectory(
             home: environment.homeDirectory.path, opencodeConfigDirectory: environment.openCodeConfigDirectory,
@@ -38,13 +39,16 @@ extension IntegrationService {
         if version == nil {
             // An existing managed entrypoint proves its loader when the CLI is unavailable.
             for major in AgentHooksInstall.OpenCode.Version.allCases {
-                guard let base = major == .v1 ? legacy : v2Directory else { continue }
+                guard let base = major == .v1 && !forActivation ? legacy : v2Directory else { continue }
                 let path = AgentHooksInstall.OpenCode.pluginPath(configurationDirectory: base.path, version: major)
                 if let text = try? String(contentsOfFile: path, encoding: .utf8),
                    text.contains(AgentHooksInstall.OpenCode.marker(version: major)) { version = major; break }
             }
         }
-        return OpenCodeDetection(version: version, configurationDirectory: version == .v1 ? legacy : v2Directory)
+        return OpenCodeDetection(
+            version: version, configurationDirectory: version == .v1 && !forActivation ? legacy : v2Directory,
+            executableFound: probe?.executableFound == true || environment.hasAgentExecutable(.opencode)
+        )
     }
 
     private func probeOpenCode() -> OpenCodeDetection? {
@@ -59,8 +63,9 @@ extension IntegrationService {
         if let value = environment.xdgConfigHome { childEnvironment["XDG_CONFIG_HOME"] = value }
         let marker = "agterm-opencode-\(UUID().uuidString)"
         // The POSIX hop reads exported values even when the login shell is fish.
-        let command = "/usr/bin/printf '\\n\(marker)\\n%s\\000%s\\000%s\\000%s\\000%s\\000' "
-            + "\"$HOME\" \"$PWD\" \"${OPENCODE_CONFIG_DIR+x}\" \"${OPENCODE_CONFIG_DIR-}\" \"${XDG_CONFIG_HOME-}\"; "
+        let command = "/usr/bin/printf '\\n\(marker)\\n%s\\000%s\\000%s\\000%s\\000%s\\000%s\\000' "
+            + "\"$HOME\" \"$PWD\" \"${OPENCODE_CONFIG_DIR+x}\" \"${OPENCODE_CONFIG_DIR-}\" \"${XDG_CONFIG_HOME-}\" "
+            + "\"$(command -v opencode)\"; "
             + "exec /usr/bin/env opencode --version"
         let process = Process()
         process.executableURL = URL(fileURLWithPath: childEnvironment["SHELL"].flatMap { $0.isEmpty ? nil : $0 } ?? "/bin/zsh")
@@ -82,13 +87,13 @@ extension IntegrationService {
         guard let data = try? input.read(upToCount: 65_536) else { return nil }
         let output = String(decoding: data, as: UTF8.self)
         guard let boundary = output.range(of: "\n\(marker)\n") else { return nil }
-        let fields = output[boundary.upperBound...].split(separator: "\0", maxSplits: 5, omittingEmptySubsequences: false).map(String.init)
-        guard fields.count == 6 else { return nil }
+        let fields = output[boundary.upperBound...].split(separator: "\0", maxSplits: 6, omittingEmptySubsequences: false).map(String.init)
+        guard fields.count == 7 else { return nil }
         let path = AgentHooksInstall.OpenCode.configurationDirectory(
             home: fields[0], opencodeConfigDirectory: fields[2].isEmpty ? nil : fields[3],
             xdgConfigHome: fields[4], workingDirectory: fields[1])
         return OpenCodeDetection(
-            version: !timedOut && process.terminationStatus == 0 ? AgentHooksInstall.OpenCode.Version(versionOutput: fields[5]) : nil,
-            configurationDirectory: path.map { URL(fileURLWithPath: $0) })
+            version: !timedOut && process.terminationStatus == 0 ? AgentHooksInstall.OpenCode.Version(versionOutput: fields[6]) : nil,
+            configurationDirectory: path.map { URL(fileURLWithPath: $0) }, executableFound: !fields[5].isEmpty)
     }
 }

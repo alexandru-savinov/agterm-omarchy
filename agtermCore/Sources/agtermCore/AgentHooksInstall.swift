@@ -370,6 +370,68 @@ public enum AgentHooksInstall {
         return .merged(contents: appendCodexBlock(to: text, scriptDir: scriptDir))
     }
 
+    /// Configure the same lifecycle block through the reversible Linux activation command.
+    /// An existing array-of-tables can accept more entries if the combined TOML still parses.
+    /// Keep the original text, including custom notify commands and separate hooks.json files.
+    public static func configureCodexConfig(existing: String, scriptDir: String,
+                                            install: Bool) -> CodexMergeOutcome {
+        var lines = existing.components(separatedBy: "\n")
+        let begins = lines.indices.filter { lines[$0] == rcMarkerBegin }
+        let ends = lines.indices.filter { lines[$0] == rcMarkerEnd }
+        if begins.isEmpty, ends.isEmpty {
+            guard install else { return .unchanged }
+            guard let probe = codexConfigProbe(existing) else { return .unparseable }
+            let base = probe.notify.contains(where: { $0.contains("codex-notify.sh") })
+                ? removeLegacyCodexNotify(from: existing) : existing
+            let merged = appendCodexBlock(to: base, scriptDir: scriptDir)
+            return codexConfigProbe(merged) == nil ? .hooksExist : .merged(contents: merged)
+        }
+        guard begins.count == 1, ends.count == 1, let begin = begins.first, let end = ends.first,
+              begin < end else { return .hooksExist }
+        guard codexConfigProbe(existing) != nil else { return .unparseable }
+
+        let body = lines[(begin + 1)..<end]
+        // Codex may write trust tables inside the markers. Leave those tables and everything after
+        // them intact. Fields added to a generated hook group make that block user-edited.
+        let trustStart = body.indices.first {
+            let line = lines[$0].trimmingCharacters(in: .whitespaces)
+            return line == "[hooks.state]" || line.hasPrefix("[hooks.state.")
+        } ?? end
+        let definitions = lines[(begin + 1)..<trustStart].joined(separator: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let current = codexHooksBlock(scriptDir: scriptDir)
+        guard definitions == current || isLegacyCodexBlock(definitions, scriptDir: scriptDir) else {
+            return .hooksExist
+        }
+        if install {
+            guard definitions != current else { return .unchanged }
+            var replacement = current.components(separatedBy: "\n")
+            if trustStart < end { replacement.append("") }
+            lines.replaceSubrange((begin + 1)..<trustStart, with: replacement)
+        } else {
+            lines.remove(at: end)
+            let start = begin > 0 && lines[begin - 1].isEmpty ? begin - 1 : begin
+            lines.removeSubrange(start..<trustStart)
+        }
+        let updated = lines.joined(separator: "\n")
+        return codexConfigProbe(updated) == nil ? .unparseable : .merged(contents: updated)
+    }
+
+    private static func codexConfigProbe(_ contents: String) -> CodexConfigProbe? {
+        let input = contents.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "" : contents
+        return try? TOMLDecoder().decode(CodexConfigProbe.self, from: input)
+    }
+
+    private static func isLegacyCodexBlock(_ definitions: String, scriptDir: String) -> Bool {
+        // These were generated before the dedicated Codex adapter shipped.
+        let actions = ["idle", "active --blink", "active --blink", "active --blink", "blocked", "completed --auto-reset"]
+        let wrapper = shellQuote(wrapperPath(scriptDir: scriptDir))
+        let legacy = Set(zip(codexHooks, actions).map {
+            codexHookDefinition(event: $0.0.event, command: wrapper + " " + $0.1)
+        })
+        return definitions.components(separatedBy: "\n\n").allSatisfy(legacy.contains)
+    }
+
     // the two top-level keys the merge cares about (Codable ignores every other). `hooksPresent` is a presence
     // check across any hooks shape; `notify` is the top-level notify program (array-of-argv or a bare string),
     // so the retired codex-notify.sh is recognized by its PARSED value, not a fragile line match.
@@ -516,13 +578,17 @@ public enum AgentHooksInstall {
     static func codexHooksBlock(scriptDir: String) -> String {
         let wrapper = shellQuote(codexWrapperPath(scriptDir: scriptDir))
         return codexHooks.map { hook in
-            """
-            [[hooks.\(hook.event)]]
-            [[hooks.\(hook.event).hooks]]
-            type = "command"
-            command = \(tomlBasicString(wrapper + " " + hook.action))
-            """
+            codexHookDefinition(event: hook.event, command: wrapper + " " + hook.action)
         }.joined(separator: "\n\n")
+    }
+
+    private static func codexHookDefinition(event: String, command: String) -> String {
+        """
+        [[hooks.\(event)]]
+        [[hooks.\(event).hooks]]
+        type = "command"
+        command = \(tomlBasicString(command))
+        """
     }
 
     /// the POSIX permission bits of the file at `path`, or nil when it is absent or unreadable — captured

@@ -17,9 +17,11 @@ enum IntegrationFilesystem {
             try check(URL(fileURLWithPath: destination, isDirectory: true), expected: expectedDestination)
             try check(URL(fileURLWithPath: displayPath, isDirectory: true), expected: expectedDisplayPath)
         case .writeText(let path, let target, _, _, let expectedPath, let expectedTarget,
-                        let expectedBackup, let claudeSettings):
+                        let expectedBackup, let protectedWrite):
             try validateWrite((path, expectedPath), (target, expectedTarget), expectedBackup,
-                              claudeSettings: claudeSettings)
+                              protectedWrite: protectedWrite)
+        case .removeFile(let path, let target, let expected, let expectedBackup):
+            try validateWrite((path, expected), (target, expected), expectedBackup, protectedWrite: true)
         case .copyFile(let source, let path, let target, let expectedSource, let expectedPath,
                        let expectedTarget):
             try check(URL(fileURLWithPath: source), expected: expectedSource)
@@ -284,21 +286,21 @@ enum IntegrationFilesystem {
                                               message: "installed bundled resources")
 
         case .writeText(let path, let target, let contents, let backup,
-                        let expectedPath, let expectedTarget, let expectedBackup, let claudeSettings):
+                        let expectedPath, let expectedTarget, let expectedBackup, let protectedWrite):
             let url = URL(fileURLWithPath: target)
             try validateWrite((path, expectedPath), (target, expectedTarget), expectedBackup,
-                              claudeSettings: claudeSettings)
+                              protectedWrite: protectedWrite)
             let existing = try read(url)
             let backupPath = backupURL(forTarget: target)
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
                                                     withIntermediateDirectories: true)
-            if claudeSettings {
+            if protectedWrite {
                 let attributes = existing == nil ? nil : try FileManager.default.attributesOfItem(atPath: target)
                 if backup, let existing {
-                    try writeClaudeText(existing, to: backupPath, attributes: attributes, exclusive: true)
+                    try writeProtectedText(existing, to: backupPath, attributes: attributes, exclusive: true)
                 }
-                try writeClaudeText(contents, to: url, attributes: attributes, exclusive: existing == nil) {
-                    try validateWrite((path, expectedPath), (target, expectedTarget), nil, claudeSettings: true)
+                try writeProtectedText(contents, to: url, attributes: attributes, exclusive: existing == nil) {
+                    try validateWrite((path, expectedPath), (target, expectedTarget), nil, protectedWrite: true)
                 }
             } else {
                 let mode = AgentHooksInstall.posixMode(ofFile: url.path)
@@ -309,6 +311,19 @@ enum IntegrationFilesystem {
             }
             return IntegrationOperationResult(action: "Write", path: path, success: true,
                                               message: backup && existing != nil ? "updated with backup" : "updated")
+
+        case .removeFile(let path, let target, let expected, let expectedBackup):
+            try validate(operation)
+            let url = URL(fileURLWithPath: target)
+            guard let existing = try read(url) else { throw IntegrationServiceError.stalePlan(path) }
+            let attributes = try FileManager.default.attributesOfItem(atPath: target)
+            try requireUserOwnership(attributes)
+            if expectedBackup != nil {
+                try writeProtectedText(existing, to: backupURL(forTarget: target), attributes: attributes, exclusive: true)
+            }
+            try validateWrite((path, expected), (target, expected), nil, protectedWrite: true)
+            guard unlink(url.path) == 0 else { throw posixWriteError() }
+            return IntegrationOperationResult(action: "Remove", path: path, success: true, message: "removed agterm hooks")
 
         case .copyFile(let sourcePath, let path, let targetPath, let expectedSource,
                        let expectedPath, let expectedTarget):
@@ -378,10 +393,10 @@ enum IntegrationFilesystem {
 
     private static func validateWrite(
         _ display: (path: String, fingerprint: FileFingerprint), _ target: (path: String, fingerprint: FileFingerprint),
-        _ expectedBackup: FileFingerprint?, claudeSettings: Bool
+        _ expectedBackup: FileFingerprint?, protectedWrite: Bool
     ) throws {
         let displayURL = URL(fileURLWithPath: display.path)
-        if claudeSettings, resolvedWriteTarget(displayURL).path != target.path {
+        if protectedWrite, resolvedWriteTarget(displayURL).path != target.path {
             throw IntegrationServiceError.stalePlan(display.path)
         }
         try check(displayURL, expected: display.fingerprint)
@@ -391,15 +406,12 @@ enum IntegrationFilesystem {
         }
     }
 
-    private static func writeClaudeText(
+    private static func writeProtectedText(
         _ text: String, to url: URL, attributes: [FileAttributeKey: Any]?, exclusive: Bool,
         beforePublish: () throws -> Void = {}
     ) throws {
-        // Preserve owner by refusing to replace a file owned by another user.
-        if let attributes, (attributes[.ownerAccountID] as? NSNumber)?.uint32Value != geteuid() {
-            throw IntegrationServiceError.conflicts(["Claude Code settings must be owned by the user running agtermctl."])
-        }
-        let temporary = url.deletingLastPathComponent().appendingPathComponent(".agterm-claude-\(UUID().uuidString)")
+        if let attributes { try requireUserOwnership(attributes) }
+        let temporary = url.deletingLastPathComponent().appendingPathComponent(".agterm-hooks-\(UUID().uuidString)")
         let fd = open(temporary.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw posixWriteError() }
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
@@ -418,6 +430,12 @@ enum IntegrationFilesystem {
         try beforePublish()
         let status = exclusive ? link(temporary.path, url.path) : rename(temporary.path, url.path)
         guard status == 0 else { throw posixWriteError() }
+    }
+
+    private static func requireUserOwnership(_ attributes: [FileAttributeKey: Any]) throws {
+        guard (attributes[.ownerAccountID] as? NSNumber)?.uint32Value == geteuid() else {
+            throw IntegrationServiceError.conflicts(["Hook configuration must be owned by the user running agtermctl."])
+        }
     }
 
     private static func posixWriteError() -> POSIXError {

@@ -95,6 +95,7 @@ struct IntegrationCommandTests {
     @Test("Claude-only CLI activation changes only Claude settings and backup")
     func claudeOnlyProcess() throws {
         let fixture = try CLIFixture()
+        try fixture.installAgent("claude")
         let original = "{\"hooks\":{},\"customSetting\":true}\n"
         let settings = ".claude/settings.json"
         let backup = settings + ".bak"
@@ -131,6 +132,7 @@ struct IntegrationCommandTests {
 
     @Test func claudeInstallRefusesMissingOrNonExecutableLauncher() throws {
         let fixture = try CLIFixture()
+        try fixture.installAgent("claude")
         let settings = fixture.home.appendingPathComponent(".claude/settings.json")
         try fixture.write("{\"legacy\":true}", to: settings)
         let before = try fixture.homeSnapshot()
@@ -147,19 +149,20 @@ struct IntegrationCommandTests {
         }
     }
 
-    @Test("Claude-only CLI uses the selected profile and waits for it to exist")
+    @Test("Claude-only CLI creates the selected profile when Claude is installed")
     func claudeProfileProcess() throws {
         let fixture = try CLIFixture()
         let profile = fixture.home.appendingPathComponent("Claude Profile")
         let install = ["integration", "install", "hooks", "--only", "claude"]
         let missing = try fixture.run(install, claudeConfig: profile)
         #expect(missing.status == 0)
-        #expect(missing.output.contains("Re-run after it exists"))
+        #expect(missing.output.contains("claude: skipped: not installed"))
         #expect(try fixture.homeSnapshot().isEmpty)
 
         let settings = profile.appendingPathComponent("settings.json")
-        try fixture.write("{}", to: settings)
+        try fixture.installAgent("claude")
         #expect(try fixture.run(install, claudeConfig: profile).status == 0)
+        #expect(!FileManager.default.fileExists(atPath: settings.path + ".bak"))
         #expect(try String(contentsOf: settings, encoding: .utf8).contains("PermissionRequest"))
         #expect(!FileManager.default.fileExists(atPath: fixture.home.appendingPathComponent(".claude").path))
     }
@@ -179,7 +182,7 @@ struct IntegrationCommandTests {
 
         let text = try fixture.run(["integration", "status"])
         #expect(text.status == 0)
-        #expect(text.output.contains("Pi Extension: Unavailable"))
+        #expect(text.output.contains("Pi Extension: Not installed"))
     }
 
     @Test("dry-run JSON previews without mutating HOME")
@@ -236,8 +239,8 @@ struct IntegrationCommandTests {
     @Test("hooks CLI installs Pi into isolated HOME")
     func piHooksProcess() throws {
         let fixture = try CLIFixture()
+        try fixture.installAgent("pi")
         let piAgent = fixture.home.appendingPathComponent(".pi/agent", isDirectory: true)
-        try FileManager.default.createDirectory(at: piAgent, withIntermediateDirectories: true)
 
         let result = try fixture.run(["integration", "install", "hooks", "--json"])
 
@@ -296,6 +299,12 @@ private final class CLIFixture {
         return cli
     }
 
+    func installAgent(_ name: String) throws {
+        let binary = root.appendingPathComponent("agent-bin/\(name)")
+        try write("#!/bin/sh\nexit 0\n", to: binary)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: binary.path)
+    }
+
     func run(_ arguments: [String], home selectedHome: URL? = nil, path: String = "",
              claudeConfig: URL? = nil, executable: URL? = nil) throws -> Result {
         let process = Process()
@@ -309,7 +318,11 @@ private final class CLIFixture {
         environment["HOME"] = (selectedHome ?? home).path
         environment["XDG_CONFIG_HOME"] = nil
         environment["CLAUDE_CONFIG_DIR"] = claudeConfig?.path
-        environment["PATH"] = path
+        environment["OPENCODE_CONFIG_DIR"] = nil
+        environment["CODEX_HOME"] = nil
+        environment["SHELL"] = "/bin/sh"
+        environment["PATH"] = [root.appendingPathComponent("agent-bin").path, path]
+            .filter { !$0.isEmpty }.joined(separator: ":")
         environment["AGTERM_RESOURCE_ROOT"] = resources.path
         environment["AGTERM_STATE_DIR"] = root.appendingPathComponent("state").path
         environment["AGTERM_SOCKET"] = root.appendingPathComponent("missing.sock").path

@@ -61,10 +61,6 @@ def prepare(home, settings):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(f"# fixture for {name}\n")
     install = (CTL, "integration", "install", "hooks", "--only", "claude")
-    before_profile = snapshot(home)
-    assert "Re-run after it exists" in run(*install).stdout
-    assert snapshot(home) == before_profile, "activation created files before the Claude profile existed"
-
     settings.parent.mkdir()
     settings.write_text(json.dumps(ORIGINAL) + "\n")
     before = snapshot(home)

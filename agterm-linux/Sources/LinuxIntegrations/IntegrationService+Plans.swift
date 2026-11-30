@@ -115,38 +115,8 @@ public extension IntegrationService {
         var warnings: [String] = []
         var conflicts: [String] = []
         var operations: [IntegrationOperation] = []
-        let displayDestination = environment.hooksDirectory
-        let destination = IntegrationFilesystem.resolvedDirectoryTarget(displayDestination)
-        let bakedCLI = hooksCLI.path
-
-        if hookDirectoryIsSafe(source: source, destination: destination) {
-            if !IntegrationFilesystem.directoryMatches(source: source, destination: destination,
-                                                       bakedCLI: bakedCLI) {
-                let exists = FileManager.default.fileExists(atPath: destination.path)
-                let action = exists ? "Replace" : "Install"
-                operations.append(.replaceDirectory(
-                    source: source.path,
-                    destination: destination.path,
-                    displayPath: displayDestination.path,
-                    expectedSource: IntegrationFilesystem.fingerprint(source),
-                    expectedDestination: IntegrationFilesystem.fingerprint(destination),
-                    expectedDisplayPath: IntegrationFilesystem.fingerprint(displayDestination),
-                    bakedCLI: bakedCLI
-                ))
-                var detail = "Copy the bundled lifecycle scripts from \(source.path)."
-                if displayDestination.path != destination.path {
-                    detail += " Preserve the symlink and update its target at \(destination.path)."
-                }
-                steps.append(IntegrationPlanStep(action: action, path: displayDestination.path,
-                                                 detail: detail))
-                steps.append(IntegrationPlanStep(action: "Configure", path: displayDestination.path,
-                                                 detail: "Use the durable agtermctl at \(bakedCLI)."))
-            }
-        } else {
-            conflicts.append("\(displayDestination.path) exists but is not an agterm-managed hooks directory.")
-            // Every generated agent and shell entry invokes a script in this directory. They are not
-            // independently safe when the scripts cannot be installed, so do not write dangling hook
-            // configuration merely because those destination files themselves are unprotected.
+        guard appendHookAssets(source: source, hooksCLI: hooksCLI, steps: &steps, conflicts: &conflicts,
+                               operations: &operations) else {
             return IntegrationPlan(kind: .hooks, steps: steps, warnings: warnings,
                                    conflicts: conflicts, operations: operations)
         }
@@ -177,7 +147,7 @@ public extension IntegrationService {
                                conflicts: conflicts, operations: operations)
     }
 
-    func planClaudeHooks(install: Bool = true) -> IntegrationPlan {
+    func planClaudeHooks(install: Bool = true, createProfile: Bool = false) -> IntegrationPlan {
         guard geteuid() != 0 else {
             return IntegrationPlan(kind: .hooks, steps: [],
                                    conflicts: ["Run Claude Code hook setup as the desktop user."], operations: [])
@@ -189,7 +159,7 @@ public extension IntegrationService {
                                    operations: [])
         }
         let profile = environment.claudeSettingsFile.deletingLastPathComponent()
-        if install, !FileManager.default.fileExists(atPath: profile.path),
+        if install, !createProfile, !FileManager.default.fileExists(atPath: profile.path),
            !IntegrationFilesystem.isDanglingSymbolicLink(profile) {
             return IntegrationPlan(kind: .hooks, steps: [],
                                    warnings: ["Claude Code's profile is missing at \(profile.path). Re-run after it exists."],
@@ -290,14 +260,14 @@ public extension IntegrationService {
     }
 }
 
-private extension IntegrationOperation {
+extension IntegrationOperation {
     var changesFilesystem: Bool {
         if case .validate = self { return false }
         return true
     }
 }
 
-private extension IntegrationService {
+extension IntegrationService {
     func emptyPlan(_ kind: IntegrationPlanKind) -> IntegrationPlan {
         IntegrationPlan(kind: kind, steps: [], operations: [])
     }
@@ -306,6 +276,43 @@ private extension IntegrationService {
         let fm = FileManager.default
         guard fm.fileExists(atPath: destination.path) else { return true }
         return IntegrationFilesystem.hookDirectoryIsManaged(source: source, destination: destination)
+    }
+
+    func appendHookAssets(source: URL, hooksCLI: URL, steps: inout [IntegrationPlanStep],
+                          conflicts: inout [String], operations: inout [IntegrationOperation]) -> Bool {
+        let displayDestination = environment.hooksDirectory
+        let destination = IntegrationFilesystem.resolvedDirectoryTarget(displayDestination)
+        let bakedCLI = hooksCLI.path
+
+        if !IntegrationFilesystem.isDanglingSymbolicLink(displayDestination),
+           hookDirectoryIsSafe(source: source, destination: destination) {
+            if !IntegrationFilesystem.directoryMatches(source: source, destination: destination,
+                                                       bakedCLI: bakedCLI) {
+                let exists = FileManager.default.fileExists(atPath: destination.path)
+                let action = exists ? "Replace" : "Install"
+                operations.append(.replaceDirectory(
+                    source: source.path,
+                    destination: destination.path,
+                    displayPath: displayDestination.path,
+                    expectedSource: IntegrationFilesystem.fingerprint(source),
+                    expectedDestination: IntegrationFilesystem.fingerprint(destination),
+                    expectedDisplayPath: IntegrationFilesystem.fingerprint(displayDestination),
+                    bakedCLI: bakedCLI
+                ))
+                var detail = "Copy the bundled lifecycle scripts from \(source.path)."
+                if displayDestination.path != destination.path {
+                    detail += " Preserve the symlink and update its target at \(destination.path)."
+                }
+                steps.append(IntegrationPlanStep(action: action, path: displayDestination.path,
+                                                 detail: detail))
+                steps.append(IntegrationPlanStep(action: "Configure", path: displayDestination.path,
+                                                 detail: "Use the durable agtermctl at \(bakedCLI)."))
+            }
+        } else {
+            conflicts.append("\(displayDestination.path) exists but is not an agterm-managed hooks directory.")
+            return false
+        }
+        return true
     }
 
     func appendClaudePlan(steps: inout [IntegrationPlanStep], conflicts: inout [String],
@@ -335,7 +342,7 @@ private extension IntegrationService {
             operations.append(.writeText(
                 path: path.path, target: target.path, contents: merged.json, backup: createBackup,
                 expectedPath: expectedPath, expectedTarget: expectedTarget,
-                expectedBackup: createBackup ? FileFingerprint(value: "missing") : nil, claudeSettings: true
+                expectedBackup: createBackup ? FileFingerprint(value: "missing") : nil, protectedWrite: true
             ))
             if createBackup {
                 steps.append(IntegrationPlanStep(action: "Backup", path: backup.path,
@@ -425,60 +432,73 @@ private extension IntegrationService {
     }
 
     func appendCodexPlan(steps: inout [IntegrationPlanStep], warnings: inout [String],
-                         conflicts: inout [String], operations: inout [IntegrationOperation]) {
-        let base = environment.homeDirectory.appendingPathComponent(".codex", isDirectory: true)
-        guard FileManager.default.fileExists(atPath: base.path) else {
-            warnings.append("No ~/.codex directory was detected; Codex hooks will be skipped.")
+                         conflicts: inout [String], operations: inout [IntegrationOperation],
+                         activationInstall: Bool? = nil) {
+        let path = environment.codexSettingsFile
+        if activationInstall == nil, !FileManager.default.fileExists(atPath: path.deletingLastPathComponent().path) {
+            warnings.append("No Codex profile was detected; Codex hooks will be skipped.")
             return
         }
-        let path = base.appendingPathComponent("config.toml")
         do {
-            let existing = try IntegrationFilesystem.read(path) ?? ""
-            switch AgentHooksInstall.mergeCodexConfig(existing: existing,
-                                                       scriptDir: environment.hooksDirectory.path) {
+            let target = IntegrationFilesystem.resolvedWriteTarget(path)
+            if activationInstall != nil { try checkHookFile(path: path, target: target) }
+            let expected = HookWriteTarget(path: path, target: target)
+            let existing = try IntegrationFilesystem.read(target)
+            let scriptDir = environment.hooksDirectory.path
+            let outcome = activationInstall.map {
+                AgentHooksInstall.configureCodexConfig(existing: existing ?? "", scriptDir: scriptDir, install: $0)
+            } ?? AgentHooksInstall.mergeCodexConfig(existing: existing ?? "", scriptDir: scriptDir)
+            switch outcome {
             case .merged(let contents):
-                let target = IntegrationFilesystem.resolvedWriteTarget(path)
-                operations.append(.writeText(
-                    path: path.path, target: target.path, contents: contents, backup: !existing.isEmpty,
-                    expectedPath: IntegrationFilesystem.fingerprint(path),
-                    expectedTarget: IntegrationFilesystem.fingerprint(target),
-                    expectedBackup: existing.isEmpty ? nil : backupFingerprint(for: target)
-                ))
-                if !existing.isEmpty {
-                    steps.append(IntegrationPlanStep(action: "Backup",
-                                                     path: AgentHooksInstall.backupPath(for: target.path),
-                                                     detail: "Save the existing Codex configuration."))
+                if let install = activationInstall {
+                    appendProtectedHookWrite(expected: expected, existing: existing, contents: contents,
+                                             steps: &steps, operations: &operations, install: install)
+                } else {
+                    let backup = existing?.isEmpty == false
+                    operations.append(.writeText(
+                        path: path.path, target: target.path, contents: contents, backup: backup,
+                        expectedPath: expected.pathFingerprint, expectedTarget: expected.targetFingerprint,
+                        expectedBackup: backup ? backupFingerprint(for: target) : nil
+                    ))
+                    if backup {
+                        steps.append(IntegrationPlanStep(action: "Backup",
+                                                         path: AgentHooksInstall.backupPath(for: target.path),
+                                                         detail: "Save the existing Codex configuration."))
+                    }
+                    steps.append(IntegrationPlanStep(action: existing == nil ? "Create" : "Merge", path: path.path,
+                                                     detail: "Configure Codex lifecycle hooks safely."))
                 }
-                steps.append(IntegrationPlanStep(action: existing.isEmpty ? "Create" : "Merge", path: path.path,
-                                                 detail: "Configure Codex lifecycle hooks safely."))
-                warnings.append("Review new or updated Codex hooks with /hooks before trusting them.")
+                if activationInstall != false {
+                    warnings.append("Review new or updated Codex hooks with /hooks before trusting them.")
+                }
             case .unchanged:
-                if !IntegrationManagedMarkers.codexBlockIsCurrent(
-                    existing: existing, scriptDir: environment.hooksDirectory.path
+                if activationInstall == nil, !IntegrationManagedMarkers.codexBlockIsCurrent(
+                    existing: existing ?? "", scriptDir: scriptDir
                 ) {
                     conflicts.append("\(path.path) contains an unrecognized agterm marker block.")
                 }
             case .hooksExist:
-                conflicts.append("\(path.path) already defines custom Codex hooks.")
+                conflicts.append("\(path.path) contains incompatible custom Codex hooks or a modified agterm block.")
             case .unparseable:
                 conflicts.append("\(path.path) is invalid TOML and will not be changed.")
             }
         } catch {
-            conflicts.append("\(path.path) could not be read and will not be changed.")
+            conflicts.append("\(path.path) could not be read or is not a regular hook file.")
         }
     }
 
     func appendPiPlan(source package: URL, steps: inout [IntegrationPlanStep],
                       warnings: inout [String], conflicts: inout [String],
-                      operations: inout [IntegrationOperation]) throws {
+                      operations: inout [IntegrationOperation], agentActivation: Bool = false) throws {
         let home = environment.homeDirectory.path
         let base = environment.homeDirectory.appendingPathComponent(".pi/agent", isDirectory: true)
         var isDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: base.path, isDirectory: &isDirectory) else {
+        let profileExists = FileManager.default.fileExists(atPath: base.path, isDirectory: &isDirectory)
+        if !agentActivation, !profileExists {
             warnings.append("No ~/.pi/agent directory was detected; the Pi extension will be skipped.")
             return
         }
-        guard isDirectory.boolValue else {
+        if profileExists, !isDirectory.boolValue {
             conflicts.append("\(base.path) exists but is not a directory.")
             return
         }
@@ -490,57 +510,32 @@ private extension IntegrationService {
             )
         }
         let path = URL(fileURLWithPath: AgentHooksInstall.piExtensionPath(home: home))
-        let pathFingerprint = IntegrationFilesystem.fingerprint(path)
-        let exists = pathFingerprint.value != "missing"
-        let existing: String?
-        do {
-            existing = try IntegrationFilesystem.read(path)
-        } catch {
-            conflicts.append("\(path.path) could not be read and will not be changed.")
-            return
+        let plugin = PluginInstall(source: source, contents: bundled, path: path, agentActivation: agentActivation,
+                                   mayOverwrite: AgentHooksInstall.mayOverwritePiExtension)
+        if appendPluginPlan(plugin, steps: &steps, conflicts: &conflicts, operations: &operations) {
+            warnings.append("Restart Pi or run /reload after installing or updating its extension.")
         }
-        guard AgentHooksInstall.mayOverwritePiExtension(
-            fileExists: exists, existingContents: existing
-        ) else {
-            conflicts.append("\(path.path) is user-owned and will not be changed.")
-            return
-        }
-        guard existing != bundled else { return }
-        let target = IntegrationFilesystem.resolvedWriteTarget(path)
-        operations.append(.copyFile(
-            source: source.path,
-            path: path.path,
-            target: target.path,
-            expectedSource: IntegrationFilesystem.fingerprint(source),
-            expectedPath: pathFingerprint,
-            expectedTarget: IntegrationFilesystem.fingerprint(target)
-        ))
-        steps.append(IntegrationPlanStep(
-            action: exists ? "Update" : "Install",
-            path: path.path,
-            detail: "Copy the managed Pi lifecycle extension without a backup."
-        ))
-        warnings.append("Restart Pi or run /reload after installing or updating its extension.")
     }
 
     func appendOpenCodePlan(
         source package: URL, steps: inout [IntegrationPlanStep],
         warnings: inout [String], conflicts: inout [String],
-        operations: inout [IntegrationOperation]
+        operations: inout [IntegrationOperation], activationDetection: OpenCodeDetection? = nil
     ) throws {
         if skipOpenCode { warnings.append("OpenCode plugin skipped by choice."); return }
-        let detection = resolveOpenCode()
+        let detection = activationDetection ?? resolveOpenCode()
         guard let base = detection.configurationDirectory else {
             warnings.append("OpenCode configuration directory is unavailable; its plugin will be skipped.")
             return
         }
         var isDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: base.path, isDirectory: &isDirectory) else {
+        let profileExists = FileManager.default.fileExists(atPath: base.path, isDirectory: &isDirectory)
+        if activationDetection == nil, !profileExists {
             warnings.append(
                 "No OpenCode configuration directory was detected at \(base.path); its plugin will be skipped.")
             return
         }
-        guard isDirectory.boolValue else {
+        if profileExists, !isDirectory.boolValue {
             conflicts.append("\(base.path) exists but is not a directory.")
             return
         }
@@ -556,41 +551,64 @@ private extension IntegrationService {
             )
         }
         let path = URL(fileURLWithPath: AgentHooksInstall.OpenCode.pluginPath(configurationDirectory: base.path, version: version))
-        let pathFingerprint = IntegrationFilesystem.fingerprint(path)
-        let exists = pathFingerprint.value != "missing"
-        let existing: String?
+        let plugin = PluginInstall(source: source, contents: bundled, path: path, agentActivation: activationDetection != nil) { exists, contents in
+            AgentHooksInstall.OpenCode.mayOverwrite(fileExists: exists, existingContents: contents, version: version)
+        }
+        if appendPluginPlan(plugin, steps: &steps, conflicts: &conflicts, operations: &operations) {
+            warnings.append("Restart OpenCode after installing or updating its lifecycle plugin.")
+        }
+    }
+
+    private func appendPluginPlan(_ plugin: PluginInstall, steps: inout [IntegrationPlanStep],
+                                  conflicts: inout [String], operations: inout [IntegrationOperation]) -> Bool {
+        let path = plugin.path
         do {
-            existing = try IntegrationFilesystem.read(path)
+            let target = IntegrationFilesystem.resolvedWriteTarget(path)
+            if plugin.agentActivation {
+                try checkHookFile(path: path, target: target)
+                if IntegrationFilesystem.itemType(path) == .typeSymbolicLink {
+                    conflicts.append("\(path.path) is a user-owned symbolic link.")
+                    return false
+                }
+            }
+            let expected = HookWriteTarget(path: path, target: target)
+            let existing = try IntegrationFilesystem.read(path)
+            let exists = expected.pathFingerprint.value != "missing"
+            guard plugin.mayOverwrite(exists, existing),
+                  !plugin.agentActivation || !exists || existing?.firstHookLine == plugin.contents.firstHookLine else {
+                conflicts.append("\(path.path) is user-owned and will not be changed.")
+                return false
+            }
+            guard existing != plugin.contents else { return false }
+            if plugin.agentActivation {
+                appendProtectedHookWrite(expected: expected, existing: existing, contents: plugin.contents,
+                                         steps: &steps, operations: &operations)
+            } else {
+                operations.append(.copyFile(
+                    source: plugin.source.path, path: path.path, target: target.path,
+                    expectedSource: IntegrationFilesystem.fingerprint(plugin.source),
+                    expectedPath: expected.pathFingerprint, expectedTarget: expected.targetFingerprint
+                ))
+                steps.append(IntegrationPlanStep(action: exists ? "Update" : "Install", path: path.path,
+                                                 detail: "Copy the managed lifecycle plugin."))
+            }
+            return true
         } catch {
-            conflicts.append("\(path.path) could not be read and will not be changed.")
-            return
+            conflicts.append("\(path.path) could not be read or is not a regular hook file.")
+            return false
         }
-        guard AgentHooksInstall.mayOverwriteOpenCodePlugin(
-            fileExists: exists, existingContents: existing, version: version
-        ) else {
-            conflicts.append("\(path.path) is user-owned and will not be changed.")
-            return
-        }
-        guard existing != bundled else { return }
-        let target = IntegrationFilesystem.resolvedWriteTarget(path)
-        operations.append(.copyFile(
-            source: source.path,
-            path: path.path,
-            target: target.path,
-            expectedSource: IntegrationFilesystem.fingerprint(source),
-            expectedPath: pathFingerprint,
-            expectedTarget: IntegrationFilesystem.fingerprint(target)
-        ))
-        steps.append(IntegrationPlanStep(
-            action: exists ? "Update" : "Install",
-            path: path.path,
-            detail: "Copy the managed OpenCode lifecycle plugin without a backup."
-        ))
-        warnings.append("Restart OpenCode after installing or updating its lifecycle plugin.")
     }
 
     func backupFingerprint(for target: URL) -> FileFingerprint {
         IntegrationFilesystem.fingerprint(
             URL(fileURLWithPath: AgentHooksInstall.backupPath(for: target.path)))
     }
+}
+
+private struct PluginInstall {
+    let source: URL
+    let contents: String
+    let path: URL
+    let agentActivation: Bool
+    let mayOverwrite: (Bool, String?) -> Bool
 }

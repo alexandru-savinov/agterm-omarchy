@@ -61,21 +61,25 @@ struct Integration: ParsableCommand {
         var socket: String?
 
         func run() throws {
-            let snapshot = IntegrationService().status()
+            let snapshot = IntegrationService().status(agentActivation: true)
             if json {
                 try printJSON(snapshot)
                 return
             }
             for item in snapshot.items {
                 let path = item.path.map { " (\($0))" } ?? ""
-                print("\(item.kind.title): \(item.state.label)\(path)")
-                print("  \(item.detail)")
+                let label: String
+                switch (item.agentInstalled, item.state) {
+                case (false?, _): label = "Not installed"
+                case (true?, .installed): label = "Installed, hooks current"
+                case (true?, .notInstalled): label = "Installed, hooks missing"
+                case (true?, _): label = "Installed, hooks \(item.state.label.lowercased())"
+                case (nil, _): label = item.state.label
+                }
+                print("\(item.kind.title): \(label)\(path)")
+                if !item.detail.isEmpty { print("  \(item.detail)") }
             }
         }
-    }
-
-    enum HookAgent: String, ExpressibleByArgument {
-        case claude
     }
 
     struct Install: ParsableCommand {
@@ -86,8 +90,8 @@ struct Integration: ParsableCommand {
         @Argument(help: "Integration to install: hooks or skill.")
         var integration: String
 
-        @Option(name: .long, help: "Install hooks for just this agent: claude.")
-        var only: HookAgent?
+        @Option(name: .long, help: "Install hooks for just this agent: claude, codex, pi, or opencode.")
+        var only: IntegrationHookAgent?
 
         @Option(name: .long, help: "Choose the OpenCode plugin major when detection is unavailable: v1, v2, or skip.")
         var opencodeVersion: String?
@@ -108,31 +112,30 @@ struct Integration: ParsableCommand {
             guard ["hooks", "skill"].contains(integration) else {
                 throw ValidationError("integration must be hooks or skill")
             }
-            if only != nil, integration != "hooks" || opencodeVersion != nil {
-                throw ValidationError("--only requires hooks and cannot be combined with --opencode-version")
+            if integration != "hooks", only != nil || opencodeVersion != nil {
+                throw ValidationError("--only and --opencode-version require hooks")
+            }
+            if opencodeVersion != nil, let only, only != .opencode {
+                throw ValidationError("--opencode-version requires OpenCode to be selected")
             }
         }
 
         func run() throws {
             let service = IntegrationService(openCodeVersion: opencodeVersion.flatMap(AgentHooksInstall.OpenCode.Version.init(rawValue:)),
                                              skipOpenCode: opencodeVersion == "skip")
-            let plan: IntegrationPlan
-            switch only {
-            case .claude: plan = service.planClaudeHooks()
-            case nil: plan = try integration == "hooks" ? service.planHooks() : service.planSkill()
-            }
+            let plan = try integration == "hooks" ? service.planAgentHooks(only: only) : service.planSkill()
             try runIntegrationPlan(plan, service: service, dryRun: dryRun, json: json)
         }
     }
 
     struct Uninstall: ParsableCommand {
-        static let configuration = CommandConfiguration(abstract: "Remove agterm-owned Claude Code hooks.")
+        static let configuration = CommandConfiguration(abstract: "Remove agterm-owned agent hooks.")
 
         @Argument(help: "Integration to uninstall: hooks.")
         var integration: String
 
-        @Option(name: .long, help: "Remove hooks for this agent: claude.")
-        var only: HookAgent
+        @Option(name: .long, help: "Remove hooks for this agent: claude, codex, pi, or opencode.")
+        var only: IntegrationHookAgent
 
         @Flag(name: .long, help: "Print the exact plan without changing files.")
         var dryRun = false
@@ -146,14 +149,13 @@ struct Integration: ParsableCommand {
 
         func run() throws {
             let service = IntegrationService()
-            switch only {
-            case .claude:
-                try runIntegrationPlan(service.planClaudeHooks(install: false),
-                                       service: service, dryRun: dryRun, json: json)
-            }
+            let plan = try service.planAgentHooks(only: only, install: false)
+            try runIntegrationPlan(plan, service: service, dryRun: dryRun, json: json)
         }
     }
 }
+
+extension IntegrationHookAgent: ExpressibleByArgument {}
 
 private func runIntegrationPlan(_ plan: IntegrationPlan, service: IntegrationService,
                                 dryRun: Bool, json: Bool) throws {
@@ -183,6 +185,7 @@ private func runIntegrationPlan(_ plan: IntegrationPlan, service: IntegrationSer
             print("\(operation.success ? "OK" : "FAILED") \(operation.action): \(operation.path)")
             print("  \(operation.message)")
         }
+        for warning in result.warnings { print("Warning: \(warning)") }
         for conflict in result.conflicts { print("SKIPPED conflict: \(conflict)") }
     }
     if !result.results.allSatisfy(\.success) { throw ExitCode(rawValue: 4) }

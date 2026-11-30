@@ -1,4 +1,5 @@
 import Foundation
+import agtermCore
 
 public struct IntegrationEnvironment: Sendable {
     public let homeDirectory: URL
@@ -70,6 +71,20 @@ public struct IntegrationEnvironment: Sendable {
 
     public var hooksDirectory: URL {
         homeDirectory.appendingPathComponent(".config/agterm/agent-status", isDirectory: true)
+    }
+
+    func hasAgentExecutable(_ agent: IntegrationHookAgent) -> Bool {
+        (pathDirectories + [userBinDirectory]).contains {
+            Self.isExecutableCommand($0.appendingPathComponent(agent.rawValue))
+        }
+    }
+
+    var codexSettingsFile: URL {
+        let profile = AgentHooksInstall.Codex.home(
+            codexHome: probeEnvironment["CODEX_HOME"], workingDirectory: FileManager.default.currentDirectoryPath
+        ).map { URL(fileURLWithPath: $0, isDirectory: true) }
+        return (profile ?? homeDirectory.appendingPathComponent(".codex", isDirectory: true))
+            .appendingPathComponent("config.toml")
     }
 
     var claudeSettingsFile: URL {

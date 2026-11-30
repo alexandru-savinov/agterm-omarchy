@@ -54,12 +54,17 @@ fi
 diff -r --no-dereference "$work/home-before" "$home"
 echo 'OK: pacman printed activation on install and upgrade, and the fixture HOME is untouched'
 
+fixture_bin="$work/replay/agent-bin"
+install -d "$fixture_bin"
+printf '#!/bin/sh\nexit 0\n' > "$fixture_bin/claude"
+chmod 0755 "$fixture_bin/claude"
+
 root_profile="$home/root-write-fixture"
 as_user mkdir "$root_profile"
 as_user bash -c 'umask 077; printf "{}\n" > "$1/settings.json"' _ "$root_profile"
 for action in install uninstall; do
     if [[ "$action" == uninstall ]]; then
-        as_user CLAUDE_CONFIG_DIR="$root_profile" /usr/bin/agtermctl integration install hooks --only claude
+        as_user PATH="$fixture_bin:/usr/bin:/bin" CLAUDE_CONFIG_DIR="$root_profile" /usr/bin/agtermctl integration install hooks --only claude
     fi
     cp -a "$root_profile" "$work/root-before-$action"
     if env -i PATH=/usr/bin:/bin HOME="$home" CLAUDE_CONFIG_DIR="$root_profile" \
@@ -85,7 +90,9 @@ curl --disable -fsSL --proto '=https' --proto-redir '=https' --retry 3 --retry-a
     -o "$work/agterm_bridge.py"
 (cd "$work" && printf '%s  agterm_bridge.py\n' "$bridge_sha" | sha256sum --check --strict)
 install -m644 "$work/agterm_bridge.py" "$work/replay/agterm_bridge.py"
-as_user dbus-run-session -- xvfb-run -a python3 -I "$suite/replay.py" installed "$work/replay"
+as_user python3 -B "$suite/agents.py"
+as_user PATH="$fixture_bin:/usr/bin:/bin" dbus-run-session -- xvfb-run -a \
+    python3 -I "$suite/replay.py" installed "$work/replay"
 
 cp -a "$home" "$work/home-before-removal"
 pacman -R --noconfirm agterm-omarchy-bin 2>&1 | tee "$work/remove.log"
