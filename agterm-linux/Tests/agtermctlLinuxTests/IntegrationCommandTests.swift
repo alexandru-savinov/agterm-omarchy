@@ -2,6 +2,7 @@ import ArgumentParser
 import Foundation
 import LinuxIntegrations
 import Testing
+import agtermCore
 @testable import agtermctlLinux
 
 @Suite("agtermctl integration command")
@@ -125,22 +126,28 @@ struct IntegrationCommandTests {
         #expect(try fm.destinationOfSymbolicLink(atPath: keymap.path) == link)
     }
 
-    @Test func omarchyKeymapAcceptsAnExistingLinuxDefaultConflict() throws {
+    @Test(arguments: ["command \"Mine\" ctrl+shift+t|alt+x echo hi\n", "map ctrl+shift+t toggle_flag\n"])
+    func omarchyKeymapAcceptsAnExistingLinuxDefaultConflict(original: String) throws {
         let fixture = try CLIFixture(copyResources: false)
         try fixture.copyKeymapProfile()
         let keymap = fixture.root.appendingPathComponent("state/config/keymap.conf")
-        let original = "command \"Mine\" ctrl+shift+t|alt+x echo hi\n"
         try fixture.write(original, to: keymap)
         let arguments = ["integration", "install", "keymap", "--profile", "omarchy"]
         let preview = try fixture.run(arguments + ["--dry-run"])
-        #expect(preview.status == 0, "\(preview.output) \(preview.error)")
-        #expect(try fixture.run(arguments).status == 0)
+        try #require(preview.status == 0, "\(preview.output) \(preview.error)")
+        try #require(fixture.run(arguments).status == 0)
         let merged = try String(contentsOf: keymap, encoding: .utf8)
         #expect(merged.hasSuffix(original))
-        for text in [original, merged] {
-            let loaded = parseLinuxKeymap(text)
-            #expect(loaded.keymap.commands.first(where: { $0.name == "Mine" })?.shortcut == "alt+x")
-            #expect(loaded.diagnostics.count == 1)
+        let baseline = parseLinuxKeymap(original)
+        let installed = parseLinuxKeymap(merged)
+        #expect(baseline.diagnostics.count == 1)
+        #expect(installed.diagnostics == baseline.diagnostics)
+        if original.hasPrefix("command") {
+            #expect(installed.keymap.commands.first(where: { $0.name == "Mine" })?.shortcut == "alt+x")
+        } else {
+            #expect(installed.keymap.builtinOverrides[.toggleFlag] == nil)
+            #expect(installed.keymap.builtinOverrides[.newSession] == BuiltinAction.newSession.linuxDefaultChord)
+            #expect(installed.keymap.builtinSequences[.newSession] == [try #require(parseKeybind("ctrl+space>c"))])
         }
     }
 

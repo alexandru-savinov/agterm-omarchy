@@ -25,9 +25,11 @@ private func resolveLinuxBuiltinOverrides(
 
         var loserAndKeeper: (BuiltinAction, BuiltinAction)?
         for owners in ownersByChord.values where owners.count > 1 {
-            let defaults = owners.filter { candidates[$0] == nil }
+            // An explicit map of a Linux default chord can add leader sequences. Its direct chord
+            // still takes default precedence, just as it did before the map line was added.
+            let defaults = owners.filter { candidates[$0] == nil || candidates[$0] == $0.linuxDefaultChord }
                 .sorted { $0.rawValue < $1.rawValue }
-            let overrides = owners.filter { candidates[$0] != nil }
+            let overrides = owners.filter { candidates[$0] != nil && candidates[$0] != $0.linuxDefaultChord }
                 .sorted { $0.rawValue < $1.rawValue }
             if let keeper = defaults.first, let loser = overrides.first {
                 loserAndKeeper = (loser, keeper)

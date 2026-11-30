@@ -123,8 +123,8 @@ public func parseKeymap(_ text: String) -> (keymap: Keymap, diagnostics: [Keymap
     parseKeymap(text, additionalMonitorDefaults: [:])
 }
 
-/// A host can supply additional implicit built-in chords for monitor shadowing. The shared grammar
-/// and its existing default collision rules still apply to the same configuration file.
+/// A host can supply additional built-in defaults for monitor shadowing. Direct overrides that match
+/// those defaults go through the host's built-in collision policy.
 public func parseKeymap(
     _ text: String, additionalMonitorDefaults: [BuiltinAction: Chord]
 ) -> (keymap: Keymap, diagnostics: [KeymapDiagnostic]) {
@@ -210,8 +210,12 @@ public func parseKeymap(
         }
         if !mapped, oldConfigUsesChord { compatibilityUnbound.insert(newAction) }
     }
-    let builtinOverrides = resolveBuiltinOverrides(resolved.overrides, unbound: compatibilityUnbound,
-                                                   alternatives: resolved.alternatives, diagnostics: &diagnostics)
+    let sharedOverrides = resolved.overrides.filter { additionalMonitorDefaults[$0.action] != $0.chord }
+    var builtinOverrides = resolveBuiltinOverrides(sharedOverrides, unbound: compatibilityUnbound,
+                                                    alternatives: resolved.alternatives, diagnostics: &diagnostics)
+    for override in resolved.overrides where additionalMonitorDefaults[override.action] == override.chord {
+        builtinOverrides[override.action] = override.chord
+    }
 
     // likewise final: a custom line parsed before a later keyless-built-in `map` must still be validated
     // against the override that `map` installs.
