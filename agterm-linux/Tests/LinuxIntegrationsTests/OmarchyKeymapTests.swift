@@ -10,6 +10,18 @@ import Darwin
 
 @Suite("Omarchy keymap integration")
 struct OmarchyKeymapTests {
+    @Test(arguments: [
+        "map ctrl+shift+t new_session\nmap cmd+n toggle_flag",
+        "map cmd+n toggle_flag\nmap ctrl+shift+t new_session",
+    ])
+    func omarchyKeymapExplicitLinuxDefaultFreesMacDefault(text: String) {
+        let (keymap, diagnostics) = parseLinuxKeymap(text)
+
+        #expect(diagnostics.isEmpty)
+        #expect(keymap.builtinOverrides[.newSession] == Chord(mods: [.control, .shift], key: "t"))
+        #expect(keymap.builtinOverrides[.toggleFlag] == Chord(mods: [.command], key: "n"))
+    }
+
     @Test(arguments: ["create", "replace", "remove"])
     func omarchyKeymapConcurrentSaveIsPreserved(action: String) throws {
         let fixture = try KeymapFixture()
@@ -70,18 +82,7 @@ struct OmarchyKeymapTests {
         }
         let new = Data(try #require(edit.contents).utf8)
         let previousEntries = Set(try fm.contentsOfDirectory(atPath: config.path))
-        _ = try await #require(processExitsWith: .signal(SIGKILL)) { [config = config as URL, install = install as Bool, stepName = step.rawValue as String] in
-            let service = KeymapFixture.makeService(root: config.deletingLastPathComponent())
-            let plan = try service.planOmarchyKeymap(install: install, configDirectory: config)
-            guard let operation = plan.operations.first else { return }
-            _ = try IntegrationFilesystem.apply(operation, keymapCheckpoint: { checkpoint in
-                if checkpoint.rawValue == stepName {
-                    // Never let a pending signal advance to the next filesystem operation.
-                    guard kill(getpid(), SIGKILL) == 0 else { _exit(1) }
-                    while true { _ = pause() }
-                }
-            })
-        }
+        try await killDuringKeymapEdit(config: config, install: install, step: step)
 
         try #require(fm.fileExists(atPath: path.path))
         let active = try Data(contentsOf: path)
@@ -95,6 +96,50 @@ struct OmarchyKeymapTests {
             try #require(backups.count == 1)
             let backup = config.appendingPathComponent(try #require(backups.first))
             #expect(try Data(contentsOf: backup) == old)
+        }
+    }
+
+    @Test(arguments: [KeymapWriteStep.beforePublish, .published])
+    func omarchyKeymapPristineRemovalSurvivesProcessDeath(step: KeymapWriteStep) async throws {
+        let fixture = try KeymapFixture()
+        try #require(fixture.service.apply(fixture.plan(install: true)).succeeded)
+        let path = ConfigPaths.keymapPath(configDirectory: fixture.config)
+        let original = try Data(contentsOf: path)
+        let plan = try fixture.plan(install: false)
+        guard case .editKeymap(let edit) = try #require(plan.operations.first) else {
+            Issue.record("Expected a keymap edit")
+            return
+        }
+        try #require(edit.contents == nil)
+
+        try await killDuringKeymapEdit(config: fixture.config, install: false, step: step)
+
+        let fm = FileManager.default
+        let entries = try fm.contentsOfDirectory(atPath: fixture.config.path)
+        if step == .beforePublish {
+            #expect(entries == [path.lastPathComponent])
+            #expect(try Data(contentsOf: path) == original)
+        } else {
+            #expect(!fm.fileExists(atPath: path.path))
+            try #require(entries.count == 1)
+            let backup = fixture.config.appendingPathComponent(try #require(entries.first))
+            #expect(backup.lastPathComponent.hasSuffix(".bak"))
+            #expect(try Data(contentsOf: backup) == original)
+        }
+    }
+
+    private func killDuringKeymapEdit(config: URL, install: Bool, step: KeymapWriteStep) async throws {
+        _ = try await #require(processExitsWith: .signal(SIGKILL)) { [config = config as URL, install = install as Bool, stepName = step.rawValue as String] in
+            let service = KeymapFixture.makeService(root: config.deletingLastPathComponent())
+            let plan = try service.planOmarchyKeymap(install: install, configDirectory: config)
+            guard let operation = plan.operations.first else { return }
+            _ = try IntegrationFilesystem.apply(operation, keymapCheckpoint: { checkpoint in
+                if checkpoint.rawValue == stepName {
+                    // Never let a pending signal advance to the next filesystem operation.
+                    guard kill(getpid(), SIGKILL) == 0 else { _exit(1) }
+                    while true { _ = pause() }
+                }
+            })
         }
     }
     #endif

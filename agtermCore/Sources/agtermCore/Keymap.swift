@@ -210,10 +210,13 @@ public func parseKeymap(
         }
         if !mapped, oldConfigUsesChord { compatibilityUnbound.insert(newAction) }
     }
+    let hostOverrides = resolved.overrides.filter { additionalMonitorDefaults[$0.action] == $0.chord }
     let sharedOverrides = resolved.overrides.filter { additionalMonitorDefaults[$0.action] != $0.chord }
-    var builtinOverrides = resolveBuiltinOverrides(sharedOverrides, unbound: compatibilityUnbound,
-                                                    alternatives: resolved.alternatives, diagnostics: &diagnostics)
-    for override in resolved.overrides where additionalMonitorDefaults[override.action] == override.chord {
+    // These overrides vacate the shared defaults while the host handles collisions on their new chords.
+    let sharedUnbound = compatibilityUnbound.union(hostOverrides.map(\.action))
+    var builtinOverrides = resolveBuiltinOverrides(sharedOverrides, unbound: sharedUnbound,
+                                                   alternatives: resolved.alternatives, diagnostics: &diagnostics)
+    for override in hostOverrides {
         builtinOverrides[override.action] = override.chord
     }
 
