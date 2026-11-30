@@ -76,18 +76,29 @@ extension IntegrationService {
         }
     }
 
-    func appendProtectedHookWrite(expected: HookWriteTarget, existing: String?, contents: String,
+    func appendProtectedHookWrite(expected: HookWriteTarget, contents: (existing: String?, updated: String),
                                   steps: inout [IntegrationPlanStep], operations: inout [IntegrationOperation],
-                                  install: Bool = true) {
-        let backup = hookBackup(path: expected.target, exists: existing != nil, steps: &steps)
+                                  validations: [IntegrationOperation], install: Bool = true) throws {
+        let backup = try hookBackup(path: expected.target, exists: contents.existing != nil, steps: &steps)
+        operations.append(contentsOf: validations)
         operations.append(.writeText(
-            path: expected.path.path, target: expected.target.path, contents: contents, backup: backup != nil,
+            path: expected.path.path, target: expected.target.path, contents: contents.updated, backup: backup != nil,
             expectedPath: expected.pathFingerprint,
             expectedTarget: expected.targetFingerprint,
             expectedBackup: backup, protectedWrite: true
         ))
-        let action = install ? (existing == nil ? "Create" : "Update") : "Remove hooks"
+        let action = install ? (contents.existing == nil ? "Create" : "Update") : "Remove hooks"
         steps.append(IntegrationPlanStep(action: action, path: expected.path.path, detail: "Write agterm lifecycle configuration."))
+    }
+
+    func hookBackup(path: URL, exists: Bool, steps: inout [IntegrationPlanStep],
+                    detail: String = "Save the existing hook configuration.") throws -> FileFingerprint? {
+        guard exists else { return nil }
+        let backup = IntegrationFilesystem.backupURL(forTarget: path.path)
+        let directory = try ProtectedHookDirectory(backup.deletingLastPathComponent())
+        guard try !directory.hasUsableBackup(backup.lastPathComponent) else { return nil }
+        steps.append(IntegrationPlanStep(action: "Backup", path: backup.path, detail: detail))
+        return FileFingerprint(value: "missing")
     }
 }
 
@@ -209,19 +220,14 @@ private extension IntegrationService {
                 conflicts.append("\(path) contains customized or unrecognized plugin code and will not be removed.")
                 return
             }
-            let backup = hookBackup(path: target, exists: true, steps: &steps)
+            let backup = try hookBackup(path: target, exists: true, steps: &steps)
             operations.append(.removeFile(path: path, target: target.path, expected: expected, expectedBackup: backup))
             steps.append(IntegrationPlanStep(action: "Remove", path: path, detail: "Remove the managed lifecycle plugin."))
+        } catch let error as IntegrationServiceError {
+            conflicts.append(error.description)
         } catch {
             conflicts.append("\(path) could not be read and will not be changed.")
         }
-    }
-
-    func hookBackup(path: URL, exists: Bool, steps: inout [IntegrationPlanStep]) -> FileFingerprint? {
-        let backup = IntegrationFilesystem.backupURL(forTarget: path.path)
-        guard exists, IntegrationFilesystem.itemType(backup) == nil else { return nil }
-        steps.append(IntegrationPlanStep(action: "Backup", path: backup.path, detail: "Save the existing hook configuration."))
-        return FileFingerprint(value: "missing")
     }
 }
 

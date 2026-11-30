@@ -338,21 +338,20 @@ extension IntegrationService {
             let original = !install && backupType == .typeRegular ? try? IntegrationFilesystem.read(backup) : nil
             let merged = try transform(existing, original)
             guard merged.changed else { return }
-            let createBackup = existing != nil && backupType == nil
+            let expectedBackup = try hookBackup(path: target, exists: existing != nil, steps: &steps,
+                                                detail: "Save the existing Claude Code settings.")
             operations.append(.writeText(
-                path: path.path, target: target.path, contents: merged.json, backup: createBackup,
+                path: path.path, target: target.path, contents: merged.json, backup: expectedBackup != nil,
                 expectedPath: expectedPath, expectedTarget: expectedTarget,
-                expectedBackup: createBackup ? FileFingerprint(value: "missing") : nil, protectedWrite: true
+                expectedBackup: expectedBackup, protectedWrite: true
             ))
-            if createBackup {
-                steps.append(IntegrationPlanStep(action: "Backup", path: backup.path,
-                                                 detail: "Save the existing Claude Code settings."))
-            }
             let action = install ? (existing == nil ? "Create" : "Merge") : "Remove hooks"
             let detail = install ? "Configure Claude Code lifecycle hooks safely." : "Remove agterm-owned Claude Code hooks."
             steps.append(IntegrationPlanStep(action: action, path: path.path, detail: detail))
         } catch AgentHooksInstall.MergeError.malformedExistingSettings {
             conflicts.append("\(path.path) is invalid JSON and will not be changed.")
+        } catch let error as IntegrationServiceError {
+            conflicts.append(error.description)
         } catch {
             conflicts.append("\(path.path) could not be read and will not be changed.")
         }
@@ -468,9 +467,9 @@ extension IntegrationService {
             switch outcome {
             case .merged(let contents):
                 if let install = activationInstall {
-                    operations.append(contentsOf: externalChecks)
-                    appendProtectedHookWrite(expected: expected, existing: existing, contents: contents,
-                                             steps: &steps, operations: &operations, install: install)
+                    try appendProtectedHookWrite(expected: expected, contents: (existing, contents),
+                                                 steps: &steps, operations: &operations,
+                                                 validations: externalChecks, install: install)
                 } else {
                     let backup = existing?.isEmpty == false
                     operations.append(.writeText(
@@ -500,6 +499,8 @@ extension IntegrationService {
             case .unparseable:
                 conflicts.append("\(path.path) is invalid TOML and will not be changed.")
             }
+        } catch let error as IntegrationServiceError {
+            conflicts.append(error.description)
         } catch {
             conflicts.append("\(path.path) could not be read or is not a regular hook file.")
         }
@@ -603,10 +604,14 @@ extension IntegrationService {
                 return false
             }
             if let existing, LifecyclePlugin.isCurrent(existing, bundled: plugin.contents) { return false }
-            operations.append(.validate(path: plugin.source.path, expected: IntegrationFilesystem.fingerprint(plugin.source)))
-            appendProtectedHookWrite(expected: expected, existing: existing, contents: LifecyclePlugin.seal(plugin.contents),
-                                     steps: &steps, operations: &operations)
+            let validation = IntegrationOperation.validate(path: plugin.source.path,
+                                                           expected: IntegrationFilesystem.fingerprint(plugin.source))
+            try appendProtectedHookWrite(expected: expected, contents: (existing, LifecyclePlugin.seal(plugin.contents)),
+                                         steps: &steps, operations: &operations, validations: [validation])
             return true
+        } catch let error as IntegrationServiceError {
+            conflicts.append(error.description)
+            return false
         } catch {
             conflicts.append("\(path.path) could not be read or is not a regular hook file.")
             return false

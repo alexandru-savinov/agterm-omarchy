@@ -94,6 +94,18 @@ final class ProtectedHookDirectory {
         guard (file?.fingerprint ?? FileFingerprint(value: "missing")) == expected else { throw stale(name) }
     }
 
+    func hasUsableBackup(_ name: String) throws -> Bool {
+        do {
+            return try read(name) != nil
+        } catch {
+            throw backupConflict(name)
+        }
+    }
+
+    func requireUsableBackup(_ name: String) throws {
+        guard try hasUsableBackup(name) else { throw backupConflict(name) }
+    }
+
     func write(_ data: Data, to name: String, preserving file: File?, backup: Bool = false,
                checkpoint: HookFilesystemCheckpoint, beforePublish: () throws -> Void = {}) throws {
         let staged = ".agterm-hooks-\(UUID().uuidString)"
@@ -119,7 +131,7 @@ final class ProtectedHookDirectory {
         try syncPublication(backup: backup, checkpoint: checkpoint)
     }
 
-    func remove(_ name: String, expected: File, checkpoint: HookFilesystemCheckpoint,
+    func remove(_ name: String, expected: File, backupName: String, checkpoint: HookFilesystemCheckpoint,
                 beforeVerification: () throws -> Void) throws {
         let trash = ".agterm-hooks-removed-\(UUID().uuidString)"
         try checkpoint(.beforeRemovalVerification)
@@ -127,8 +139,21 @@ final class ProtectedHookDirectory {
         try checkLocation()
         guard try read(name)?.matches(expected) == true else { throw stale(name) }
         try checkpoint(.removalVerified)
+        try requireUsableBackup(backupName)
         try rename(name, to: trash, mode: .exclusive)
         try syncPublication(checkpoint: checkpoint)
+        // An editor may have saved between verification and the move. Check the actual item moved.
+        guard (try? read(trash)?.matches(expected)) == true else {
+            do {
+                try rename(trash, to: name, mode: .exclusive)
+            } catch {
+                throw IntegrationServiceError.conflicts([
+                    "\(path(name)) changed during removal. The moved item was kept at \(path(trash))."
+                ])
+            }
+            try synchronize()
+            throw stale(name)
+        }
         guard unlinkat(directory, trash, 0) == 0 else { throw Self.posixError() }
         try synchronize()
         try checkpoint(.discarded)
@@ -184,6 +209,10 @@ final class ProtectedHookDirectory {
     private func path(_ name: String) -> String { url.appendingPathComponent(name).path }
 
     private func stale(_ name: String) -> IntegrationServiceError { .stalePlan(path(name)) }
+
+    private func backupConflict(_ name: String) -> IntegrationServiceError {
+        .conflicts(["\(path(name)) must be a readable regular backup owned by the desktop user."])
+    }
 
     static func posixError() -> POSIXError { POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
 }

@@ -44,6 +44,24 @@ struct HookFilesystemTests {
                           .replacementStaged, .beforePublish, .published, .publicationSynced])
     }
 
+    @Test(arguments: [false, true], [false, true])
+    func backupMustStillExistAtPublication(remove: Bool, alreadyPresent: Bool) throws {
+        let fixture = try Fixture()
+        let path = fixture.root.appendingPathComponent("plugin.js")
+        try fixture.write("old", to: path)
+        let backup = IntegrationFilesystem.backupURL(forTarget: path.path)
+        if alreadyPresent { try fixture.write("first backup", to: backup) }
+        let operation = Self.pluginOperation(path, remove: remove, backup: !alreadyPresent)
+        let checkpoint: HookFilesystemStep = remove ? .beforeRemovalVerification : .beforePublish
+        #expect(throws: IntegrationServiceError.self) {
+            try IntegrationFilesystem.apply(operation, hookCheckpoint: {
+                if $0 == checkpoint { try FileManager.default.removeItem(at: backup) }
+            })
+        }
+        #expect((try? String(contentsOf: path, encoding: .utf8)) == "old")
+        #expect(!FileManager.default.fileExists(atPath: backup.path))
+    }
+
     #if compiler(>=6.3)
     @Test(arguments: [HookFilesystemStep.backupStaged, .backupPublished, .backupSynced,
                       .beforeRemovalVerification, .removalVerified, .published, .publicationSynced, .discarded])

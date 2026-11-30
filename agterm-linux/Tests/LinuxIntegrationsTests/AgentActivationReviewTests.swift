@@ -46,6 +46,7 @@ struct AgentActivationReviewTests {
         let fixture = try Fixture()
         let plugin = fixture.home.appendingPathComponent("plugin.js").resolvingSymlinksInPath()
         try fixture.write("// installed", to: plugin)
+        try fixture.write("// first backup", to: IntegrationFilesystem.backupURL(forTarget: plugin.path))
         let operation = IntegrationOperation.removeFile(
             path: plugin.path, target: plugin.path, expected: IntegrationFilesystem.fingerprint(plugin), expectedBackup: nil
         )
@@ -58,11 +59,168 @@ struct AgentActivationReviewTests {
         #expect((try? String(contentsOf: plugin, encoding: .utf8)) == "// concurrent edit")
     }
 
+    @Test(arguments: [false, true])
+    func pluginEditAfterRemovalVerificationSurvives(liveNameReused: Bool) throws {
+        let fixture = try Fixture()
+        let plugin = fixture.home.appendingPathComponent("plugin.js")
+        try fixture.write("// installed", to: plugin)
+        let target = IntegrationFilesystem.resolvedWriteTarget(plugin)
+        let operation = IntegrationOperation.removeFile(
+            path: plugin.path, target: target.path, expected: IntegrationFilesystem.fingerprint(plugin),
+            expectedBackup: FileFingerprint(value: "missing")
+        )
+        var conflict: String?
+        do {
+            _ = try IntegrationFilesystem.apply(operation, hookCheckpoint: { step in
+                if step == .removalVerified { try fixture.write("// concurrent edit", to: plugin) }
+                if step == .published, liveNameReused { try fixture.write("// second save", to: plugin) }
+            })
+        } catch let error as IntegrationServiceError {
+            conflict = error.localizedDescription
+        }
+        #expect(conflict != nil)
+        let siblings = try FileManager.default.contentsOfDirectory(atPath: fixture.home.path)
+            .filter { $0.hasPrefix(".agterm-hooks-removed-") }
+        if liveNameReused {
+            #expect((try? String(contentsOf: plugin, encoding: .utf8)) == "// second save")
+            let sibling = fixture.home.appendingPathComponent(try #require(siblings.first))
+            #expect(try String(contentsOf: sibling, encoding: .utf8) == "// concurrent edit")
+            #expect(conflict?.contains(sibling.lastPathComponent) == true)
+        } else {
+            #expect((try? String(contentsOf: plugin, encoding: .utf8)) == "// concurrent edit")
+            #expect(siblings.isEmpty)
+        }
+        #expect(try String(contentsOfFile: target.path + ".bak", encoding: .utf8) == "// installed")
+    }
+
+    @Test func codexRefreshKeepsAliasedPiUninstalled() throws {
+        let fixture = try Fixture()
+        try fixture.makeHookResources()
+        try fixture.write("#!/bin/sh\n", to: fixture.bin.appendingPathComponent("codex"), mode: 0o755)
+        let service = serviceFor(fixture)
+        let assets = service.environment.hooksDirectory
+        let bundled = fixture.resources.appendingPathComponent("agent-status")
+        let bundledPi = bundled.appendingPathComponent(AgentHooksInstall.piExtensionRelativePath)
+        let piContents = try String(contentsOf: bundledPi, encoding: .utf8)
+        try fixture.write(piContents + "// agterm-agent-status\n", to: bundledPi, mode: 0o640)
+        try FileManager.default.createDirectory(at: assets.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try IntegrationFilesystem.installCopy(from: bundled, to: assets)
+        let plugin = service.environment.piExtensionFile
+        let extensions = plugin.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: extensions.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: extensions, withDestinationURL: assets.appendingPathComponent("pi"))
+        let original = try Data(contentsOf: plugin)
+        let backup = URL(fileURLWithPath: plugin.path + ".bak")
+
+        try #require(service.apply(service.planAgentHooks(only: .pi, install: false)).succeeded)
+        #expect(try Data(contentsOf: backup) == original)
+        #expect(!FileManager.default.fileExists(atPath: plugin.path))
+
+        let codex = try service.planAgentHooks(only: .codex)
+        #expect(codex.steps.contains { $0.action == "Replace" && $0.path == assets.path })
+        #expect(try service.apply(codex).succeeded)
+        #expect((try? Data(contentsOf: backup)) == original)
+        #expect(AgentHooksInstall.posixMode(ofFile: backup.path) == 0o640)
+        #expect(!FileManager.default.fileExists(atPath: plugin.path))
+        #expect(IntegrationFilesystem.itemType(extensions) == .typeSymbolicLink)
+        #expect(try !service.planAgentHooks(only: .codex).canApply)
+
+        try fixture.write("#!/bin/sh\n", to: fixture.bin.appendingPathComponent("pi"), mode: 0o755)
+        #expect(try service.apply(service.planAgentHooks(only: .pi)).succeeded)
+        #expect(FileManager.default.fileExists(atPath: plugin.path))
+        #expect((try? Data(contentsOf: backup)) == original)
+        #expect(try !service.planAgentHooks(only: .pi).canApply)
+    }
+
+    @Test func strayBackupWithPackageMarkerBlocksAssetRefresh() throws {
+        let fixture = try Fixture()
+        try fixture.makeHookResources()
+        try fixture.write("#!/bin/sh\n", to: fixture.bin.appendingPathComponent("codex"), mode: 0o755)
+        let service = serviceFor(fixture)
+        let backup = service.environment.hooksDirectory.appendingPathComponent("retired-script.sh.bak")
+        try fixture.write("# agterm-agent-status\n", to: backup)
+        let plan = try service.planAgentHooks(only: .codex)
+        #expect(!plan.canApply)
+        #expect(!plan.conflicts.isEmpty)
+        #expect(throws: IntegrationServiceError.self) { try service.apply(plan) }
+        #expect((try? String(contentsOf: backup, encoding: .utf8)) == "# agterm-agent-status\n")
+    }
+
+    @Test func sharedAssetExchangeKeepsBackupWrittenToDisplacedDirectory() throws {
+        let fixture = try Fixture()
+        try fixture.makeHookResources()
+        try fixture.write("#!/bin/sh\n", to: fixture.bin.appendingPathComponent("codex"), mode: 0o755)
+        let service = serviceFor(fixture)
+        let assets = service.environment.hooksDirectory
+        try fixture.write("#!/bin/sh\n# agterm old wrapper\n", to: assets.appendingPathComponent("agterm-agent-status.sh"))
+        let plan = try service.planAgentHooks(only: .codex)
+        let refresh = try #require(plan.operations.first { $0.changesFilesystem })
+        let parent = assets.deletingLastPathComponent()
+        var backup: URL?
+        #expect(throws: IntegrationServiceError.self) {
+            try IntegrationFilesystem.apply(refresh, hookCheckpoint: { step in
+                guard step == .published else { return }
+                let siblings = try FileManager.default.contentsOfDirectory(atPath: parent.path)
+                let oldTree = try #require(siblings.first { $0.hasPrefix(".agent-status.agterm-new-") })
+                let path = parent.appendingPathComponent(oldTree).appendingPathComponent("pi/agterm-status.ts.bak")
+                try fixture.write("late backup", to: path)
+                backup = path
+            })
+        }
+        let path = try #require(backup)
+        #expect((try? String(contentsOf: path, encoding: .utf8)) == "late backup")
+    }
+
+    @Test(arguments: [false, true])
+    func occupiedBackupBlocksCodexActivation(danglingSymlink: Bool) throws {
+        let fixture = try Fixture()
+        try fixture.makeHookResources()
+        try fixture.write("#!/bin/sh\n", to: fixture.bin.appendingPathComponent("codex"), mode: 0o755)
+        let service = serviceFor(fixture)
+        let config = service.environment.codexSettingsFile
+        let original = "model = \"test\"\n"
+        try fixture.write(original, to: config)
+        let backup = URL(fileURLWithPath: config.path + ".bak")
+        let missingTarget = config.deletingLastPathComponent().appendingPathComponent("missing")
+        if danglingSymlink {
+            try FileManager.default.createSymbolicLink(at: backup, withDestinationURL: missingTarget)
+        } else {
+            try FileManager.default.createDirectory(at: backup, withIntermediateDirectories: false)
+        }
+        let plan = try service.planAgentHooks(only: .codex)
+        #expect(plan.conflicts.contains { $0.contains(backup.lastPathComponent) })
+        #expect(!plan.canApply)
+        #expect(throws: IntegrationServiceError.self) { try service.apply(plan) }
+        #expect(try String(contentsOf: config, encoding: .utf8) == original)
+        #expect(!FileManager.default.fileExists(atPath: service.environment.hooksDirectory.path))
+        #expect(IntegrationFilesystem.itemType(backup) == (danglingSymlink ? .typeSymbolicLink : .typeDirectory))
+    }
+
+    @Test func backupDeletedAfterPreviewBlocksCodexActivation() throws {
+        let fixture = try Fixture()
+        try fixture.makeHookResources()
+        try fixture.write("#!/bin/sh\n", to: fixture.bin.appendingPathComponent("codex"), mode: 0o755)
+        let service = serviceFor(fixture)
+        let config = service.environment.codexSettingsFile
+        let original = "model = \"test\"\n"
+        try fixture.write(original, to: config)
+        let backup = URL(fileURLWithPath: config.path + ".bak")
+        try fixture.write("first backup", to: backup)
+        let plan = try service.planAgentHooks(only: .codex)
+        try #require(plan.canApply)
+        try FileManager.default.removeItem(at: backup)
+
+        #expect(throws: IntegrationServiceError.self) { try service.apply(plan) }
+        #expect(try String(contentsOf: config, encoding: .utf8) == original)
+        #expect(!FileManager.default.fileExists(atPath: service.environment.hooksDirectory.path))
+    }
+
     @Test func pluginEditAtReplacementSurvives() throws {
         let fixture = try Fixture()
         let plugin = fixture.home.appendingPathComponent("plugin.js")
         try fixture.write("// installed", to: plugin)
         let target = IntegrationFilesystem.resolvedWriteTarget(plugin)
+        try fixture.write("// first backup", to: IntegrationFilesystem.backupURL(forTarget: target.path))
         let operation = IntegrationOperation.writeText(
             path: plugin.path, target: target.path, contents: "// bundled update", backup: false,
             expectedPath: IntegrationFilesystem.fingerprint(plugin), expectedTarget: IntegrationFilesystem.fingerprint(target),
