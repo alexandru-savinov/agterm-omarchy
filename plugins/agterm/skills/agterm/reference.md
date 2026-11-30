@@ -1626,7 +1626,9 @@ socket. They work when the app is stopped, ignore `--socket`, and operate separa
 - `integration install keymap --profile omarchy [--config-dir DIR] [--dry-run] [--json]` — add the opt-in
   Omarchy leader and navigation bindings to `keymap.conf` with a backup of any existing keymap.
 - `integration uninstall keymap --profile omarchy [--config-dir DIR] [--dry-run] [--json]` — remove the
-  managed profile block while keeping user mappings. Reload the keymap after either operation.
+  managed profile block with a backup of the keymap and preserve user mappings.
+  A keymap symlink stays in place, with edits and backups applied to its target.
+  Reload the keymap after either operation.
 
 Install JSON contains `kind`, `steps`, `warnings`, `conflicts`, and `canApply`; applied output also
 contains structured per-operation results and protected targets skipped while independent safe targets were applied.

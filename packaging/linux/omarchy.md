@@ -200,11 +200,12 @@ agtermctl integration install keymap --profile omarchy
 agtermctl integration uninstall keymap --profile omarchy
 ```
 
-The commands work offline and use agterm's configured keymap directory. Use `--config-dir DIR` on both
-commands to target a specific directory. They preserve user mappings outside the managed block and
-write a `keymap.conf.omarchy-*.bak` before replacing an existing keymap. Your own `map` lines take
-precedence for the same action. The installer reports shortcut conflicts detected by the keymap parser
-before writing. Use **Settings ▸ Key Mapping ▸ Reload** after enabling or removing the profile.
+The commands work offline and use the configured keymap directory for the CLI's build configuration,
+including Debug settings when applicable. Use `--config-dir DIR` on both commands to target a specific directory.
+They preserve user mappings outside the managed block and keep a sibling `*.omarchy-*.bak` when changing
+or removing an existing keymap. If the keymap is a symlink, they update and back up its regular file target.
+Your own `map` lines take precedence for the same action. The installer reports new Linux shortcut
+conflicts before writing. Use **Settings ▸ Key Mapping ▸ Reload** after enabling or removing the profile.
 Keep the matching release's `agtermctl` on the desktop session's `PATH` for shortcuts backed by control commands.
 
 Press **Ctrl+Space**, release it, then press the second key shown as `Leader, …`.
