@@ -8,6 +8,7 @@ import Darwin
 
 enum IntegrationFilesystem {
     private static let legacyCodexNotifier = "codex-notify.sh"
+    private static let hookArchiveName = ".agterm-previous"
     private static let hookPluginPaths = [AgentHooksInstall.piExtensionRelativePath]
         + AgentHooksInstall.OpenCode.Version.allCases.map { AgentHooksInstall.OpenCode.relativePath(version: $0) }
     private static let hookPluginEntries = Set(hookPluginPaths.flatMap { [$0, AgentHooksInstall.backupPath(for: $0)] })
@@ -133,10 +134,10 @@ enum IntegrationFilesystem {
               var destinationEntries = try? fm.subpathsOfDirectory(atPath: destination.path).sorted() else { return false }
         if bakedCLI != nil {
             sourceEntries.removeAll(where: hookPluginEntries.contains)
-            destinationEntries.removeAll(where: hookPluginEntries.contains)
-        }
-        if bakedCLI != nil, !sourceEntries.contains(legacyCodexNotifier), managedLegacyCodexNotifier(in: destination) != nil {
-            destinationEntries.removeAll { $0 == legacyCodexNotifier }
+            // The safety check already accepted any carried entries. Only active bundled assets
+            // determine whether the shared tree needs an upgrade.
+            let activeEntries = Set(sourceEntries)
+            destinationEntries = destinationEntries.filter(activeEntries.contains)
         }
         guard sourceEntries == destinationEntries else { return false }
 
@@ -172,27 +173,31 @@ enum IntegrationFilesystem {
         let allowed = Set(sourceEntries)
         for relative in destinationEntries {
             let item = destination.appendingPathComponent(relative)
+            let type = itemType(item)
             if hookPluginEntries.contains(relative) {
                 // The agent installer owns these files. Refresh can carry any regular file here unchanged.
-                guard itemType(item) == .typeRegular else { return false }
+                guard type == .typeRegular else { return false }
+                continue
+            }
+            if relative == hookArchiveName {
+                guard type == .typeDirectory else { return false }
+                continue
+            }
+            if relative.hasPrefix(hookArchiveName + "/") {
+                guard type == .typeRegular || type == .typeDirectory else { return false }
                 continue
             }
             if relative.hasSuffix(".bak") {
                 return false
             }
+            if type == .typeDirectory { continue }
+            guard type == .typeRegular, let text = try? String(contentsOf: item, encoding: .utf8) else { return false }
             if !allowed.contains(relative) {
-                // A marker in a profile file does not make it a retired script. Also recognize the
-                // legacy Codex filename so its existing preservation rule still applies.
-                guard itemType(item) == .typeRegular,
-                      let text = try? String(contentsOf: item, encoding: .utf8),
-                      relative == legacyCodexNotifier || text.hasPrefix("#!"),
+                guard relative == legacyCodexNotifier || text.hasPrefix("#!"),
                       text.localizedCaseInsensitiveContains("agterm-agent-status") else { return false }
-                continue
+            } else if !text.localizedCaseInsensitiveContains("agterm") {
+                return false
             }
-            if itemType(item) == .typeDirectory { continue }
-            guard itemType(item) == .typeRegular,
-                  let text = try? String(contentsOf: item, encoding: .utf8),
-                  text.localizedCaseInsensitiveContains("agterm") else { return false }
         }
         return true
     }
@@ -207,29 +212,65 @@ enum IntegrationFilesystem {
         return nil
     }
 
-    private static func carryPluginState(from current: URL, to staged: URL) throws {
+    private static func carryHookState(from current: URL, to staged: URL, archive: String) throws {
         let fm = FileManager.default
+        guard itemType(staged.appendingPathComponent(hookArchiveName)) == nil else {
+            throw IntegrationServiceError.invalidResource("The hook bundle contains the reserved directory \(hookArchiveName).")
+        }
         // Profile aliases can point to these paths, including an absent plugin awaiting installation.
         for relative in hookPluginEntries.sorted() {
             let stagedFile = staged.appendingPathComponent(relative)
             if itemType(stagedFile) != nil {
-                guard itemType(stagedFile) == .typeRegular else { throw IntegrationServiceError.stalePlan(stagedFile.path) }
+                guard itemType(stagedFile) == .typeRegular, resolvedWriteTarget(stagedFile).path == stagedFile.path else {
+                    throw IntegrationServiceError.invalidResource("The bundled plugin is not a regular staged file: \(stagedFile.path)")
+                }
                 try fm.removeItem(at: stagedFile)
             }
-            let currentFile = current.appendingPathComponent(relative)
-            if itemType(currentFile) != nil {
-                guard itemType(currentFile) == .typeRegular else { throw IntegrationServiceError.stalePlan(currentFile.path) }
-                try fm.createDirectory(at: stagedFile.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try fm.copyItem(at: currentFile, to: stagedFile)
+        }
+        guard itemType(current) == .typeDirectory else { return }
+
+        let previous = staged.appendingPathComponent(archive, isDirectory: true)
+        for relative in try fm.subpathsOfDirectory(atPath: current.path).sorted() {
+            let original = current.appendingPathComponent(relative)
+            let updated = staged.appendingPathComponent(relative)
+            switch (itemType(original), itemType(updated)) {
+            case (.typeDirectory, .typeDirectory):
+                continue
+            case (.typeDirectory, nil), (.typeRegular, nil):
+                // Keep retired files at their original names for aliases from any profile.
+                try installCopy(from: original, to: updated)
+            case (.typeRegular, .typeRegular):
+                guard try Data(contentsOf: original) != Data(contentsOf: updated) else { continue }
+                if itemType(previous) == nil {
+                    try fm.createDirectory(at: previous, withIntermediateDirectories: true,
+                                           attributes: [.posixPermissions: 0o700])
+                }
+                let saved = previous.appendingPathComponent(relative)
+                try fm.createDirectory(at: saved.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try fm.copyItem(at: original, to: saved)
+            default:
+                throw IntegrationServiceError.conflicts(["Cannot carry \(original.path) into the refreshed hook directory."])
             }
         }
     }
 
-    private static func managedLegacyCodexNotifier(in directory: URL) -> URL? {
-        let script = directory.appendingPathComponent(legacyCodexNotifier)
-        guard itemType(script) == .typeRegular,
-              let text = try? read(script), text.localizedCaseInsensitiveContains("agterm-agent-status") else { return nil }
-        return script
+    private static func hookTreeWasCarried(from displaced: URL, into live: URL, archive: String) throws -> Bool {
+        guard itemType(displaced) == .typeDirectory, itemType(live) == .typeDirectory else { return false }
+        for relative in try FileManager.default.subpathsOfDirectory(atPath: displaced.path).sorted() {
+            let original = displaced.appendingPathComponent(relative)
+            let current = live.appendingPathComponent(relative)
+            let type = itemType(original)
+            guard type == itemType(current) else { return false }
+            if type == .typeDirectory { continue }
+            guard type == .typeRegular else { return false }
+
+            let bytes = try Data(contentsOf: original)
+            if try Data(contentsOf: current) == bytes { continue }
+            let saved = live.appendingPathComponent(archive).appendingPathComponent(relative)
+            guard itemType(saved) == .typeRegular, resolvedWriteTarget(saved).path == saved.path,
+                  try Data(contentsOf: saved) == bytes else { return false }
+        }
+        return true
     }
 
     static func read(_ url: URL) throws -> String? {
@@ -307,19 +348,15 @@ enum IntegrationFilesystem {
             if bakedCLI != nil, expected.value != "missing", !hookDirectoryIsManaged(source: source, destination: destination) {
                 throw IntegrationServiceError.stalePlan(destination.path)
             }
+            let archive = bakedCLI.map { _ in "\(hookArchiveName)/\(UUID().uuidString)" }
             // Legacy installations are real, nonempty directories. Exchange both names in one
             // operation so aliases into the installed tree have a complete tree throughout.
             try publishItem(for: operation, at: destination, mode: expected.value == "missing" ? .exclusive : .exchange,
-                            checkpoint: hookCheckpoint) { staged in
+                            hookArchive: archive, checkpoint: hookCheckpoint) { staged in
                 try copyTree(source, staged)
-                if let bakedCLI {
+                if let bakedCLI, let archive {
                     try bakeCLIPath(bakedCLI, in: staged)
-                    try carryPluginState(from: destination, to: staged)
-                    let stagedNotify = staged.appendingPathComponent(legacyCodexNotifier)
-                    // Codex profiles and running sessions can outlive this activation's environment.
-                    if itemType(stagedNotify) == nil, let liveNotify = managedLegacyCodexNotifier(in: destination) {
-                        try FileManager.default.copyItem(at: liveNotify, to: stagedNotify)
-                    }
+                    try carryHookState(from: destination, to: staged, archive: archive)
                 }
             }
             return IntegrationOperationResult(action: "Copy", path: destinationPath, success: true,
@@ -413,7 +450,7 @@ enum IntegrationFilesystem {
 
     private static func publishItem(
         for operation: IntegrationOperation, at destination: URL, mode: ProtectedHookDirectory.RenameMode,
-        checkpoint: HookFilesystemCheckpoint, stage: (URL) throws -> Void
+        hookArchive: String? = nil, checkpoint: HookFilesystemCheckpoint, stage: (URL) throws -> Void
     ) throws {
         let parent = resolvedDirectoryTarget(destination.deletingLastPathComponent())
         let directory = try ProtectedHookDirectory(parent, create: true, checkpoint: checkpoint)
@@ -435,11 +472,13 @@ enum IntegrationFilesystem {
         published = true
         try directory.syncPublication(checkpoint: checkpoint)
         if mode == .exchange {
-            if case .replaceDirectory(_, _, _, _, let expected, _, .some, _) = operation,
-               fingerprint(staged) != expected {
-                throw IntegrationServiceError.conflicts([
-                    "\(destination.path) changed during refresh. The displaced directory was kept at \(staged.path)."
-                ])
+            if let hookArchive, case .replaceDirectory(_, _, _, _, let expected, _, _, _) = operation {
+                guard fingerprint(staged) == expected,
+                      (try? hookTreeWasCarried(from: staged, into: destination, archive: hookArchive)) == true else {
+                    throw IntegrationServiceError.conflicts([
+                        "Could not verify all files after refreshing \(destination.path). The displaced directory was kept at \(staged.path)."
+                    ])
+                }
             }
             try fm.removeItem(at: staged)
             try directory.synchronize()
@@ -519,6 +558,9 @@ enum IntegrationFilesystem {
     private static func bakeCLIPath(_ tool: String, in destination: URL) throws {
         for name in [AgentHooksInstall.wrapperName, AgentHooksInstall.codexWrapperName] {
             let url = destination.appendingPathComponent(name)
+            guard itemType(url) == .typeRegular else {
+                throw IntegrationServiceError.invalidResource("The bundled wrapper is not a regular file: \(url.path)")
+            }
             let text = try String(contentsOf: url, encoding: .utf8)
             try AgentHooksInstall.writeFile(bakedCLIContents(tool, text: text), toPath: url.path,
                                             posixMode: AgentHooksInstall.posixMode(ofFile: url.path))

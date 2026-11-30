@@ -392,21 +392,21 @@ struct IntegrationServiceTests {
         #expect(plan.steps.contains { $0.path.contains("agent-status") })
     }
 
-    @Test("retired agterm-managed hook scripts do not block upgrades")
+    @Test("upgrades preserve retired hook scripts at their original paths")
     func retiredManagedHookScript() throws {
         let fixture = try Fixture()
         try fixture.makeHookResources()
         let destination = fixture.home.appendingPathComponent(".config/agterm/agent-status")
-        try fixture.write(
-            "#!/bin/sh\n# agterm-agent-status — retired helper\n",
-            to: destination.appendingPathComponent("retired-helper.sh"), mode: 0o755
-        )
+        let retired = destination.appendingPathComponent("retired-helper.sh")
+        let original = "#!/bin/sh\n# agterm-agent-status — retired helper\n"
+        try fixture.write(original, to: retired, mode: 0o755)
 
         let service = fixture.service(path: [])
         let plan = try service.planHooks()
         #expect(plan.canApply)
         #expect(try service.apply(plan).succeeded)
-        #expect(!FileManager.default.fileExists(atPath: destination.appendingPathComponent("retired-helper.sh").path))
+        #expect(try String(contentsOf: retired, encoding: .utf8) == original)
+        #expect(FileManager.default.isExecutableFile(atPath: retired.path))
         #expect(service.status()[.claudeHooks]?.state == .installed)
     }
 

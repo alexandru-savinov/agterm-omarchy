@@ -99,6 +99,106 @@ struct SharedHookAssetTests {
         #expect(IntegrationFilesystem.itemType(config) == .typeSymbolicLink)
     }
 
+    @Test func sharedRefreshPreservesDefaultCodexConfigWithAnotherProfileSelected() throws {
+        let fixture = try Fixture()
+        try fixture.makeHookResources()
+        try fixture.write("#!/bin/sh\n", to: fixture.bin.appendingPathComponent("codex"), mode: 0o755)
+        let selectedProfile = fixture.root.appendingPathComponent("selected-codex")
+        let service = IntegrationService(environment: IntegrationEnvironment(
+            homeDirectory: fixture.home,
+            executableURL: fixture.bin.appendingPathComponent("agterm-linux"),
+            pathDirectories: [fixture.bin],
+            resourceRoot: fixture.resources,
+            probeEnvironment: ["HOME": fixture.home.path, "CODEX_HOME": selectedProfile.path]
+        ))
+        try fixture.write("model = \"selected\"\n", to: service.environment.codexSettingsFile)
+        let config = fixture.home.appendingPathComponent(".codex/config.toml")
+        let target = service.environment.hooksDirectory.appendingPathComponent("retired-notifier.sh")
+        let original = "#!/bin/sh\n# agterm-agent-status\nmodel = \"default\"\n"
+        try fixture.write(original, to: target, mode: 0o640)
+        try FileManager.default.createSymbolicLink(at: config, withDestinationURL: target)
+
+        let plan = try service.planAgentHooks(only: .codex)
+        try #require(plan.steps.contains { $0.action == "Replace" && $0.path == service.environment.hooksDirectory.path })
+        try #require(service.apply(plan).succeeded)
+
+        #expect(try FileManager.default.destinationOfSymbolicLink(atPath: config.path) == target.path)
+        #expect((try? Data(contentsOf: config)) == Data(original.utf8))
+        #expect(AgentHooksInstall.posixMode(ofFile: target.path) == 0o640)
+        #expect(try !service.planAgentHooks(only: .codex).canApply)
+    }
+
+    @Test func sharedRefreshPreservesEveryPreexistingRegularFile() throws {
+        let fixture = try Fixture()
+        try fixture.makeHookResources()
+        try fixture.write("#!/bin/sh\n", to: fixture.bin.appendingPathComponent("codex"), mode: 0o755)
+        let service = fixture.service(path: [fixture.bin])
+        let source = fixture.resources.appendingPathComponent("agent-status")
+        let live = service.environment.hooksDirectory
+        try FileManager.default.createDirectory(at: live.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try IntegrationFilesystem.installCopy(from: source, to: live)
+        try fixture.write("#!/bin/sh\n# agterm old wrapper\n", to: live.appendingPathComponent(AgentHooksInstall.wrapperName))
+        try fixture.write("# agterm old shell integration", to: live.appendingPathComponent("shell/integration.sh"))
+        try fixture.write("#!/bin/sh\n# agterm-agent-status retired helper\n", to: live.appendingPathComponent("retired.sh"))
+        try fixture.write("# agterm-agent-status old notifier\n", to: live.appendingPathComponent("codex-notify.sh"))
+        let plugin = live.appendingPathComponent(AgentHooksInstall.piExtensionRelativePath)
+        try Data([0x00, 0xFF, 0x01]).write(to: IntegrationFilesystem.backupURL(forTarget: plugin.path), options: .atomic)
+
+        func regularFiles(in directory: URL) throws -> [String: Data] {
+            var result: [String: Data] = [:]
+            for relative in try FileManager.default.subpathsOfDirectory(atPath: directory.path) {
+                let item = directory.appendingPathComponent(relative)
+                if IntegrationFilesystem.itemType(item) == .typeRegular {
+                    result[relative] = try Data(contentsOf: item)
+                }
+            }
+            return result
+        }
+
+        for revision in 1...2 {
+            let before = try regularFiles(in: live)
+            let updatedShell = "# agterm shell revision \(revision)"
+            try fixture.write(updatedShell, to: source.appendingPathComponent("shell/integration.sh"))
+            let plan = try service.planAgentHooks(only: .codex)
+            try #require(plan.steps.contains { $0.action == "Replace" && $0.path == live.path })
+            try #require(service.apply(plan).succeeded)
+
+            let after = try regularFiles(in: live)
+            for (path, data) in before.sorted(by: { $0.key < $1.key }) {
+                #expect(after.values.contains(data), "Refresh \(revision) lost the original bytes of \(path)")
+            }
+            #expect(after["shell/integration.sh"] == Data(updatedShell.utf8))
+            #expect(try !service.planAgentHooks(only: .codex).canApply)
+        }
+    }
+
+    @Test func sharedRefreshKeepsDisplacedTreeIfACarriedFileDisappears() throws {
+        let fixture = try Fixture()
+        try fixture.makeHookResources()
+        try fixture.write("#!/bin/sh\n", to: fixture.bin.appendingPathComponent("codex"), mode: 0o755)
+        let service = fixture.service(path: [fixture.bin])
+        let live = service.environment.hooksDirectory
+        let retired = live.appendingPathComponent("retired.sh")
+        let original = "#!/bin/sh\n# agterm-agent-status retired helper\n"
+        try fixture.write(original, to: retired)
+        let plan = try service.planAgentHooks(only: .codex)
+        let refresh = try #require(plan.operations.first { $0.changesFilesystem })
+        let fm = FileManager.default
+        let parent = live.deletingLastPathComponent()
+        var displaced: URL?
+        #expect(throws: IntegrationServiceError.self) {
+            try IntegrationFilesystem.apply(refresh, hookCheckpoint: { step in
+                guard step == .published else { return }
+                let entries = try fm.contentsOfDirectory(atPath: parent.path)
+                let oldName = try #require(entries.first { $0.hasPrefix(".agent-status.agterm-new-") })
+                displaced = parent.appendingPathComponent(oldName).appendingPathComponent(retired.lastPathComponent)
+                if fm.fileExists(atPath: retired.path) { try fm.removeItem(at: retired) }
+            })
+        }
+        let saved = try #require(displaced)
+        #expect((try? Data(contentsOf: saved)) == Data(original.utf8))
+    }
+
     @Test func markerDoesNotMakeAnUnseenProfileARetiredScript() throws {
         let fixture = try Fixture()
         try fixture.makeHookResources()
