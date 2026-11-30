@@ -55,6 +55,7 @@ def check(ctl, root):
         "AGTERM_STATE_DIR": str(root / "state"),
         "CLAUDE_CONFIG_DIR": str(home / "Claude Profile"),
         "CODEX_HOME": str(home / "Codex Profile"),
+        "PI_CODING_AGENT_DIR": str(home / "Pi Profile"),
         "OPENCODE_CONFIG_DIR": str(home / "OpenCode Profile"),
     }
     if "AGTERM_RESOURCE_ROOT" in os.environ:
@@ -69,6 +70,19 @@ def check(ctl, root):
 
     install = ("install", "hooks")
     uninstall = ("uninstall", "hooks")
+    startup_probe = write(root / "startup-probe", '#!/bin/sh\ntouch "$HOME/startup-ran"\nexit 1\n', 0o755)
+    temporary = root / "probe-temp"
+    temporary.mkdir()
+    before_temp = temporary.stat().st_mtime_ns
+    preview_env = dict(env, SHELL=str(startup_probe), TMPDIR=str(temporary))
+    run(str(ctl), "integration", *install, "--only", "opencode", "--dry-run", env=preview_env)
+    assert not (home / "startup-ran").exists(), "dry-run executed shell startup"
+    assert temporary.stat().st_mtime_ns == before_temp, "dry-run wrote a temporary file"
+    preview_agent = write(bin_dir / "opencode", '#!/bin/sh\ntouch "$HOME/probe-ran"\necho 2.1.0\n', 0o755)
+    run(str(ctl), "integration", *install, "--only", "opencode", "--dry-run", "--opencode-version", "v2", env=preview_env)
+    assert not (home / "probe-ran").exists(), "dry-run executed the agent version probe"
+    assert not (home / "startup-ran").exists() and temporary.stat().st_mtime_ns == before_temp
+    preview_agent.unlink()
     for agent in ("codex", "pi", "opencode", "claude"):
         assert f"{agent}: skipped: not installed" in cli(*install, "--only", agent)
     skipped = cli(*install)
@@ -91,25 +105,28 @@ def check(ctl, root):
     expected_paths = {
         "claude": Path(env["CLAUDE_CONFIG_DIR"]) / "settings.json",
         "codex": Path(env["CODEX_HOME"]) / "config.toml",
-        "pi": home / ".pi/agent/extensions/agterm-status.ts",
+        "pi": Path(env["PI_CODING_AGENT_DIR"]) / "extensions/agterm-status.ts",
         "opencode": Path(env["OPENCODE_CONFIG_DIR"]) / "plugins/agterm-v2/tui.js",
     }
+    installed_plugins = {}
     for agent, path in expected_paths.items():
         output = cli(*install, "--only", agent)
         assert path.is_file(), (agent, path, output)
         installed = snapshot(home)
         cli(*install, "--only", agent)
         assert snapshot(home) == installed, f"{agent} reinstall changed HOME"
+        if agent in ("pi", "opencode"):
+            installed_plugins[agent] = path.read_text()
         cli(*uninstall, "--only", agent)
     assert not any(path.exists() for path in [home / ".bashrc", home / ".zshrc", home / ".codex",
-                                              home / ".claude", home / ".config/opencode"])
+                                              home / ".claude", home / ".pi", home / ".config/opencode"])
 
     settings, codex, pi, opencode = expected_paths.values()
     claude_original = '{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"herdr hook claude stop"}]}]}}\n'
     codex_original = ('# keep my layout\nmodel = "fixture"\n\n[[hooks.Stop]]\n'
                       '[[hooks.Stop.hooks]]\ntype = "command"\ncommand = "fixture-audit"\n')
-    pi_original = "// agterm-pi-status-extension\n// previous agterm version\n"
-    opencode_original = "// agterm-opencode-v2-status-plugin\n// previous agterm version\n"
+    pi_original = installed_plugins["pi"]
+    opencode_original = installed_plugins["opencode"]
     originals = dict(zip(expected_paths.values(), (claude_original, codex_original, pi_original, opencode_original)))
     for path, contents in originals.items():
         write(path, contents)
@@ -130,6 +147,9 @@ def check(ctl, root):
         assert current[kind]["state"] == "installed", (agent, current[kind])
     for path, contents in originals.items():
         backup = path.with_name(path.name + ".bak")
+        if path in (pi, opencode):
+            assert not backup.exists(), backup
+            continue
         assert backup.read_text() == contents, backup
         assert backup.stat().st_mode & 0o777 == 0o600, backup
     hooks = tomllib.loads(codex.read_text())["hooks"]
@@ -189,6 +209,16 @@ def check(ctl, root):
     assert result.returncode == 2, result
     cli(*uninstall, "--only", "pi")
     assert pi.read_text() == user_extension
+    for path, original in ((pi, pi_original), (opencode, opencode_original)):
+        agent = "pi" if path == pi else "opencode"
+        edited = original + "\n// keep this custom code\n"
+        write(path, edited)
+        before = snapshot(home)
+        for command in (install, uninstall):
+            result = subprocess.run([str(ctl), "integration", *command, "--only", agent],
+                                    env=env, text=True, capture_output=True, timeout=15)
+            assert result.returncode == 2, result
+            assert snapshot(home) == before
     print("OK: all four agents, lazy profiles, scoped commands, backups, coexistence and both OpenCode versions, and installed Codex SessionStart")
 
 

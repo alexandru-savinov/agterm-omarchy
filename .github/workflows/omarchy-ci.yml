@@ -518,7 +518,7 @@ jobs:
           echo 'Native Hyprland/Wayland validation remains a separate Omarchy VM check.' >> "$GITHUB_STEP_SUMMARY"
 
   claude-hook-replay:
-    name: Installed agent hooks and Claude replay (Arch x86_64)
+    name: Installed Claude hook replay (Arch x86_64)
     needs: build-linux
     runs-on: ubuntu-24.04
     timeout-minutes: 20

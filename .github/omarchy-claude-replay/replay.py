@@ -5,9 +5,11 @@ import json
 import os
 from pathlib import Path
 import socket
+import stat
 import subprocess
 import time
 from contextlib import contextmanager
+from typing import NamedTuple
 
 
 CTL = "/usr/bin/agtermctl"
@@ -32,9 +34,31 @@ def run(*args, timeout=15, **kwargs):
     return result
 
 
+class Entry(NamedTuple):
+    mode: int
+    device: int
+    inode: int
+    mtime_ns: int | None
+    ctime_ns: int | None
+    contents: bytes | str | None
+
+
 def snapshot(home):
-    return {path.relative_to(home): (path.read_bytes() if path.is_file() else None)
-            for path in home.rglob("*")}
+    entries = {}
+    for path in home.rglob("*"):
+        info = path.lstat()
+        directory = stat.S_ISDIR(info.st_mode)
+        contents = None
+        if stat.S_ISREG(info.st_mode):
+            contents = path.read_bytes()
+        elif stat.S_ISLNK(info.st_mode):
+            contents = os.readlink(path)
+        # Adding or updating an expected file also changes its parent's timestamps.
+        entries[path.relative_to(home)] = Entry(
+            info.st_mode, info.st_dev, info.st_ino, None if directory else info.st_mtime_ns,
+            None if directory else info.st_ctime_ns, contents,
+        )
+    return entries
 
 
 def configured_commands(settings):
@@ -68,29 +92,29 @@ def prepare(home, settings):
     after = snapshot(home)
     path = settings.relative_to(home)
     backup = path.with_suffix(".json.bak")
-    assert after[path] != before[path] and after[backup] == before[path]
+    assert after[path].contents != before[path].contents and after[backup].contents == before[path].contents
     assert {k: v for k, v in after.items() if k not in (path, backup)} == {
         k: v for k, v in before.items() if k != path
     }
-    configured = json.loads(after[path])
+    configured = json.loads(after[path].contents)
     for event, groups in ORIGINAL["hooks"].items():
         assert all(group in configured["hooks"][event] for group in groups), configured
     assert configured["customSetting"] == ORIGINAL["customSetting"], configured
     run(*install)
-    assert snapshot(home) == after, "second activation changed HOME bytes"
+    assert snapshot(home) == after, "second activation changed HOME files"
 
     uninstall = (CTL, "integration", "uninstall", "hooks", "--only", "claude")
     run(*uninstall)
     disabled = snapshot(home)
-    assert json.loads(disabled[path]) == ORIGINAL, "disable changed herdr, custom hooks, or settings"
-    assert disabled[backup] == before[path]
+    assert json.loads(disabled[path].contents) == ORIGINAL, "disable changed herdr, custom hooks, or settings"
+    assert disabled[backup] == after[backup]
     assert {k: v for k, v in disabled.items() if k not in (path, backup)} == {
         k: v for k, v in before.items() if k != path
     }
     run(*uninstall)
-    assert snapshot(home) == disabled, "second disable changed HOME bytes"
+    assert snapshot(home) == disabled, "second disable changed HOME files"
     run(*install)
-    assert snapshot(home)[backup] == before[path]
+    assert snapshot(home)[backup] == after[backup]
     print("OK: late profile, isolation, backups, idempotence and clean disable", flush=True)
 
 
