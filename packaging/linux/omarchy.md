@@ -202,8 +202,12 @@ agtermctl integration uninstall keymap --profile omarchy
 
 The commands work offline and use the configured keymap directory for the CLI's build configuration,
 including Debug settings when applicable. Use `--config-dir DIR` on both commands to target a specific directory.
-They preserve user mappings outside the managed block and keep a sibling `*.omarchy-*.bak` when changing
-or removing an existing keymap. If the keymap is a symlink, they update and back up its regular file target.
+They preserve user mappings outside the managed block.
+Before replacing an existing keymap, they make an independent byte copy in a sibling `*.omarchy-*.bak`.
+If uninstalling a pristine keymap created by the installer, they rename it to the backup path.
+If the keymap is a symlink, they update and back up its regular file target.
+Replacements are atomic. The commands check for changes to the keymap and re-resolve its directory immediately before renaming.
+An editor save or a symlink change between that check and the rename can still race with the command.
 Your own `map` lines take precedence for the same action. The installer reports new Linux shortcut
 conflicts before writing. Use **Settings ▸ Key Mapping ▸ Reload** after enabling or removing the profile.
 Keep the matching release's `agtermctl` on the desktop session's `PATH` for shortcuts backed by control commands.

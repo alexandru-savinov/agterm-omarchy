@@ -1628,6 +1628,8 @@ socket. They work when the app is stopped, ignore `--socket`, and operate separa
 - `integration uninstall keymap --profile omarchy [--config-dir DIR] [--dry-run] [--json]` — remove the
   managed profile block with a backup of the keymap and preserve user mappings.
   A keymap symlink stays in place, with edits and backups applied to its target.
+  Replacements are atomic and save an independent byte copy first. Uninstall renames a pristine installer-created keymap to its backup path.
+  The CLI checks the keymap and resolves its directory immediately before renaming. A simultaneous editor save or symlink retarget can still race with the rename.
   Reload the keymap after either operation.
 
 Install JSON contains `kind`, `steps`, `warnings`, `conflicts`, and `canApply`; applied output also
