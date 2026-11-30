@@ -450,6 +450,9 @@ class PayloadStageTests(unittest.TestCase):
         shutil.copy2(ROOT / 'scripts/linux-notices.py', self.repo / 'scripts/linux-notices.py')
         shutil.copytree(ROOT / 'packaging/linux/notices', self.repo / 'packaging/linux/notices')
         shutil.copytree(ROOT / 'packaging/linux/licenses', self.repo / 'packaging/linux/licenses')
+        profile = self.repo / 'packaging/linux/keymaps/omarchy.conf'
+        profile.parent.mkdir()
+        profile.write_text('# inert package fixture\n')
         (self.repo / 'linux').mkdir()
         for name in ('ghostty-resources.env', 'egl-compat.c'):
             shutil.copy2(ROOT / 'linux' / name, self.repo / 'linux' / name)
@@ -583,6 +586,14 @@ with socket.socket(socket.AF_UNIX) as peer:
         result = self.stage()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('no agterm-linux resource bundle', result.stderr)
+
+    def test_stages_omarchy_keymap_as_an_inert_resource(self):
+        result = self.stage()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        profile = self.destination / 'share/agterm/keymaps/omarchy.conf'
+        self.assertEqual(profile.read_bytes(),
+                         (self.repo / 'packaging/linux/keymaps/omarchy.conf').read_bytes())
+        self.assertFalse((self.destination / 'keymap.conf').exists())
 
     def test_bundles_compatibility_library(self):
         result = self.stage()

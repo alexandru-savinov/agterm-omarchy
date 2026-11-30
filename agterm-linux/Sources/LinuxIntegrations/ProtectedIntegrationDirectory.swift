@@ -15,7 +15,7 @@ enum HookFilesystemStep: String, Sendable {
 typealias HookFilesystemCheckpoint = (HookFilesystemStep) throws -> Void
 
 /// Keeps protected writes anchored to one open directory across validation and publication.
-final class ProtectedHookDirectory {
+final class ProtectedIntegrationDirectory {
     enum RenameMode { case exclusive, replace, exchange }
 
     struct File {
@@ -85,7 +85,7 @@ final class ProtectedHookDirectory {
         var metadata = stat()
         guard fstat(fd, &metadata) == 0 else { throw Self.posixError() }
         guard metadata.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG), metadata.st_uid == geteuid() else {
-            throw IntegrationServiceError.conflicts(["\(path(name)) must be a regular hook file owned by the desktop user."])
+            throw IntegrationServiceError.conflicts(["\(path(name)) must be a regular file owned by the desktop user."])
         }
         return File(data: try handle.readToEnd() ?? Data(), metadata: metadata)
     }
@@ -133,30 +133,35 @@ final class ProtectedHookDirectory {
 
     func remove(_ name: String, expected: File, backupName: String, checkpoint: HookFilesystemCheckpoint,
                 beforeVerification: () throws -> Void) throws {
-        let trash = ".agterm-hooks-removed-\(UUID().uuidString)"
         try checkpoint(.beforeRemovalVerification)
         try beforeVerification()
         try checkLocation()
         guard try read(name)?.matches(expected) == true else { throw stale(name) }
         try checkpoint(.removalVerified)
         try requireUsableBackup(backupName)
-        try rename(name, to: trash, mode: .exclusive)
+        let trash = ".agterm-hooks-removed-\(UUID().uuidString)"
+        try moveVerified(name, to: trash, expected: expected, checkpoint: checkpoint)
+        guard unlinkat(directory, trash, 0) == 0 else { throw Self.posixError() }
+        try synchronize()
+        try checkpoint(.discarded)
+    }
+
+    func moveVerified(_ name: String, to destination: String, expected: File,
+                      checkpoint: HookFilesystemCheckpoint) throws {
+        try rename(name, to: destination, mode: .exclusive)
         try syncPublication(checkpoint: checkpoint)
         // An editor may have saved between verification and the move. Check the actual item moved.
-        guard (try? read(trash)?.matches(expected)) == true else {
+        guard (try? read(destination)?.matches(expected)) == true else {
             do {
-                try rename(trash, to: name, mode: .exclusive)
+                try rename(destination, to: name, mode: .exclusive)
             } catch {
                 throw IntegrationServiceError.conflicts([
-                    "\(path(name)) changed during removal. The moved item was kept at \(path(trash))."
+                    "\(path(name)) changed during removal. The moved item was kept at \(path(destination))."
                 ])
             }
             try synchronize()
             throw stale(name)
         }
-        guard unlinkat(directory, trash, 0) == 0 else { throw Self.posixError() }
-        try synchronize()
-        try checkpoint(.discarded)
     }
 
     func checkLocation() throws {

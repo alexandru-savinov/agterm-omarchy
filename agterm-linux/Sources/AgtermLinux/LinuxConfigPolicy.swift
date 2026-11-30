@@ -1,4 +1,5 @@
 import Foundation
+import LinuxIntegrations
 import agtermCore
 
 extension ConfigPaths {

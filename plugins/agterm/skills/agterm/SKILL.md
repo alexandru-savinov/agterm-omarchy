@@ -1226,6 +1226,8 @@ agtermctl integration install hooks [--dry-run] [--json]
 agtermctl integration install hooks --only claude|codex|pi|opencode [--dry-run] [--json]
 agtermctl integration uninstall hooks --only claude|codex|pi|opencode [--dry-run] [--json]
 agtermctl integration install skill [--dry-run] [--json]
+agtermctl integration install keymap --profile omarchy [--dry-run] [--json]
+agtermctl integration uninstall keymap --profile omarchy [--dry-run] [--json]
 ```
 
 Use `--dry-run` before a mutation and show the user the plan when acting on their environment.

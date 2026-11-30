@@ -95,7 +95,7 @@ extension IntegrationService {
                     detail: String = "Save the existing hook configuration.") throws -> FileFingerprint? {
         guard exists else { return nil }
         let backup = IntegrationFilesystem.backupURL(forTarget: path.path)
-        let directory = try ProtectedHookDirectory(backup.deletingLastPathComponent())
+        let directory = try ProtectedIntegrationDirectory(backup.deletingLastPathComponent())
         guard try !directory.hasUsableBackup(backup.lastPathComponent) else { return nil }
         steps.append(IntegrationPlanStep(action: "Backup", path: backup.path, detail: detail))
         return FileFingerprint(value: "missing")

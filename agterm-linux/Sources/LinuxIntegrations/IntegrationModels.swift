@@ -88,6 +88,7 @@ public enum IntegrationPlanKind: String, Codable, Sendable {
     case commandLineTool = "cli"
     case hooks
     case skill
+    case keymap
 }
 
 public struct IntegrationPlanStep: Codable, Hashable, Sendable {
@@ -193,6 +194,7 @@ enum IntegrationOperation: Sendable {
                    expectedPath: FileFingerprint, expectedTarget: FileFingerprint,
                    expectedBackup: FileFingerprint?, protectedWrite: Bool = false)
     case removeFile(path: String, target: String, expected: FileFingerprint, expectedBackup: FileFingerprint?)
+    case editKeymap(KeymapFileEdit)
     case copyFile(source: String, path: String, target: String,
                   expectedSource: FileFingerprint, expectedPath: FileFingerprint,
                   expectedTarget: FileFingerprint)
@@ -205,6 +207,17 @@ struct HookAssetPath: Sendable {
     var pluginRelativePath: String?
 }
 
+struct KeymapFileEdit: Sendable {
+    let path: URL
+    let target: URL
+    let directoryTarget: URL
+    let expectedPath: FileFingerprint
+    let expectedTarget: FileFingerprint
+    let backup: URL
+    let contents: String?
+}
+
 struct FileFingerprint: Equatable, Sendable {
+    static let missing = Self(value: "missing")
     let value: String
 }

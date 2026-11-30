@@ -6,6 +6,10 @@ import Glibc
 import Darwin
 #endif
 
+enum KeymapWriteStep: String, CaseIterable {
+    case backupStaged, backupPublished, beforePublish, published
+}
+
 enum IntegrationFilesystem {
     private static let hookArchiveName = ".agterm-previous"
     private static let hookWrappers = [AgentHooksInstall.wrapperName, AgentHooksInstall.codexWrapperName]
@@ -20,6 +24,8 @@ enum IntegrationFilesystem {
         switch operation {
         case .validate(let path, let expected):
             try check(URL(fileURLWithPath: path), expected: expected)
+        case .editKeymap(let edit):
+            try validateKeymapEdit(edit)
         case .replaceDirectory(let source, let destination, let displayPath, let expectedSource,
                                let expectedDestination, let expectedDisplayPath, _, let hookPaths):
             try check(URL(fileURLWithPath: source, isDirectory: true), expected: expectedSource)
@@ -45,10 +51,10 @@ enum IntegrationFilesystem {
         }
     }
 
-    static func fingerprint(_ url: URL) -> FileFingerprint {
+    static func fingerprint(_ url: URL, contents: Data? = nil) -> FileFingerprint {
         let fm = FileManager.default
         guard let attrs = try? fm.attributesOfItem(atPath: url.path) else {
-            return FileFingerprint(value: "missing")
+            return .missing
         }
         let type = attrs[.type] as? FileAttributeType
         let mode = (attrs[.posixPermissions] as? NSNumber)?.intValue ?? 0
@@ -69,7 +75,7 @@ enum IntegrationFilesystem {
         guard type == .typeRegular else {
             return FileFingerprint(value: "item:\(type?.rawValue ?? "unknown"):\(mode)")
         }
-        guard let data = try? Data(contentsOf: url) else {
+        guard let data = contents ?? (try? Data(contentsOf: url)) else {
             return FileFingerprint(value: "unreadable")
         }
         return regularFingerprint(mode: mode, data: data)
@@ -352,6 +358,7 @@ enum IntegrationFilesystem {
         copyTree: (URL, URL) throws -> Void = { source, destination in
             try IntegrationFilesystem.installCopy(from: source, to: destination)
         },
+        keymapCheckpoint: (KeymapWriteStep) throws -> Void = { _ in },
         hookCheckpoint: HookFilesystemCheckpoint = { _ in }
     ) throws -> IntegrationOperationResult {
         switch operation {
@@ -380,6 +387,15 @@ enum IntegrationFilesystem {
             return IntegrationOperationResult(action: "Copy", path: destinationPath, success: true,
                                               message: "installed bundled resources")
 
+        case .editKeymap(let edit):
+            try applyKeymapEdit(edit, checkpoint: keymapCheckpoint)
+            if edit.contents == nil {
+                return IntegrationOperationResult(action: "Remove", path: edit.path.path, success: true,
+                                                  message: "removed profile-only keymap with backup")
+            }
+            return IntegrationOperationResult(action: "Write", path: edit.path.path, success: true,
+                                              message: edit.expectedTarget == .missing ? "updated" : "updated with backup")
+
         case .writeText(let path, let target, let contents, let backup,
                         let expectedPath, let expectedTarget, let expectedBackup, let protectedWrite):
             let url = URL(fileURLWithPath: target)
@@ -388,8 +404,8 @@ enum IntegrationFilesystem {
             let backupPath = backupURL(forTarget: target)
             var backedUp = false
             if protectedWrite {
-                let directory = try ProtectedHookDirectory(url.deletingLastPathComponent(), create: true,
-                                                           checkpoint: hookCheckpoint)
+                let directory = try ProtectedIntegrationDirectory(url.deletingLastPathComponent(), create: true,
+                                                                  checkpoint: hookCheckpoint)
                 let name = url.lastPathComponent
                 let existing = try directory.read(name)
                 try directory.check(existing, expected: expectedTarget, name: name)
@@ -422,7 +438,7 @@ enum IntegrationFilesystem {
         case .removeFile(let path, let target, let expected, let expectedBackup):
             try validate(operation)
             let url = URL(fileURLWithPath: target)
-            let directory = try ProtectedHookDirectory(url.deletingLastPathComponent())
+            let directory = try ProtectedIntegrationDirectory(url.deletingLastPathComponent())
             let name = url.lastPathComponent
             let backupName = backupURL(forTarget: target).lastPathComponent
             guard let existing = try directory.read(name) else { throw IntegrationServiceError.stalePlan(path) }
@@ -467,11 +483,11 @@ enum IntegrationFilesystem {
     }
 
     private static func publishItem(
-        for operation: IntegrationOperation, at destination: URL, mode: ProtectedHookDirectory.RenameMode,
+        for operation: IntegrationOperation, at destination: URL, mode: ProtectedIntegrationDirectory.RenameMode,
         hookArchive: String? = nil, checkpoint: HookFilesystemCheckpoint, stage: (URL) throws -> Void
     ) throws {
         let parent = resolvedDirectoryTarget(destination.deletingLastPathComponent())
-        let directory = try ProtectedHookDirectory(parent, create: true, checkpoint: checkpoint)
+        let directory = try ProtectedIntegrationDirectory(parent, create: true, checkpoint: checkpoint)
         let name = destination.lastPathComponent
         let staged = parent.appendingPathComponent(".\(name).agterm-new-\(UUID().uuidString)")
         let fm = FileManager.default
@@ -517,9 +533,9 @@ enum IntegrationFilesystem {
         }
         let directoryFlag = type == .typeDirectory ? O_DIRECTORY : 0
         let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | directoryFlag)
-        guard fd >= 0 else { throw ProtectedHookDirectory.posixError() }
+        guard fd >= 0 else { throw ProtectedIntegrationDirectory.posixError() }
         defer { close(fd) }
-        try ProtectedHookDirectory.synchronize(fd)
+        try ProtectedIntegrationDirectory.synchronize(fd)
     }
 
     private static func check(_ url: URL, expected: FileFingerprint) throws {
@@ -535,7 +551,7 @@ enum IntegrationFilesystem {
         if let expectedBackup {
             try check(backup, expected: expectedBackup)
         } else if protectedWrite, target.fingerprint.value != "missing" {
-            let directory = try ProtectedHookDirectory(backup.deletingLastPathComponent())
+            let directory = try ProtectedIntegrationDirectory(backup.deletingLastPathComponent())
             try directory.requireUsableBackup(backup.lastPathComponent)
         }
     }
@@ -554,6 +570,60 @@ enum IntegrationFilesystem {
 
     static func backupURL(forTarget target: String) -> URL {
         URL(fileURLWithPath: AgentHooksInstall.backupPath(for: target))
+    }
+
+    private static func validateKeymapSource(_ edit: KeymapFileEdit) throws {
+        if edit.path.path != edit.target.path { try check(edit.path, expected: edit.expectedPath) }
+        try check(edit.target, expected: edit.expectedTarget)
+        guard resolvedDirectoryTarget(edit.path.deletingLastPathComponent()).path == edit.directoryTarget.path,
+              resolvedWriteTarget(edit.path).path == edit.target.path else {
+            throw IntegrationServiceError.stalePlan(edit.path.path)
+        }
+    }
+
+    private static func validateKeymapEdit(_ edit: KeymapFileEdit) throws {
+        if edit.expectedTarget != .missing { try check(edit.backup, expected: .missing) }
+        try validateKeymapSource(edit)
+    }
+
+    private static func applyKeymapEdit(_ edit: KeymapFileEdit, checkpoint: (KeymapWriteStep) throws -> Void) throws {
+        try validateKeymapEdit(edit)
+        let parent = edit.target.deletingLastPathComponent()
+        let directory = try ProtectedIntegrationDirectory(parent, create: edit.expectedTarget == .missing)
+        let name = edit.target.lastPathComponent
+        let backupName = edit.backup.lastPathComponent
+        let existing = try directory.read(name)
+        try directory.check(existing, expected: edit.expectedTarget, name: name)
+
+        func publication(_ step: HookFilesystemStep) throws {
+            if let keymapStep = KeymapWriteStep(rawValue: step.rawValue) { try checkpoint(keymapStep) }
+        }
+        guard let contents = edit.contents else {
+            guard let existing else { throw IntegrationServiceError.stalePlan(edit.path.path) }
+            try checkpoint(.beforePublish)
+            try validateKeymapEdit(edit)
+            try directory.checkLocation()
+            guard try directory.read(name)?.matches(existing) == true else {
+                throw IntegrationServiceError.stalePlan(edit.path.path)
+            }
+            try directory.moveVerified(name, to: backupName, expected: existing, checkpoint: publication)
+            return
+        }
+
+        if let existing {
+            try directory.write(existing.data, to: backupName, preserving: existing, backup: true, checkpoint: publication) {
+                try validateKeymapEdit(edit)
+            }
+        }
+        try directory.write(Data(contents.utf8), to: name, preserving: existing, checkpoint: publication) {
+            try validateKeymapSource(edit)
+            if let existing {
+                guard let backup = try? directory.read(backupName), backup.data == existing.data,
+                      backup.mode == existing.mode, !backup.sameInode(as: existing) else {
+                    throw IntegrationServiceError.stalePlan(edit.backup.path)
+                }
+            }
+        }
     }
 
     static func itemType(_ url: URL) -> FileAttributeType? {

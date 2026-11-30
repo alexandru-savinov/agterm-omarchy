@@ -1,5 +1,6 @@
 import CGtk
 import Foundation
+import LinuxIntegrations
 import agtermCore
 
 @MainActor

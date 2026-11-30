@@ -19,7 +19,8 @@ This repository adds:
 - automatic releases that publish only after native gates pass on both architectures:
   Hyprland in an Arch Linux container with Omarchy's desktop packages;
 - Omarchy-specific fixes, such as the EGL retry for Mesa 26.3.1 ([Rendering](packaging/linux/omarchy.md#rendering))
-  and the HTML overlay paste fix.
+  and the HTML overlay paste fix;
+- an [opt-in Omarchy keymap](packaging/linux/omarchy.md#opt-in-omarchy-keymap) based on Omarchy's tmux and Herdr shortcuts.
 
 Each `omarchy-v*` release carries GitHub build-provenance attestations; see [Releases and verification](#releases-and-verification).
 
