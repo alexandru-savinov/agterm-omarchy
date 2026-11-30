@@ -397,8 +397,8 @@ struct IntegrationServiceTests {
         let fixture = try Fixture()
         try fixture.makeHookResources()
         let destination = fixture.home.appendingPathComponent(".config/agterm/agent-status")
-        let retired = destination.appendingPathComponent("retired-helper.sh")
-        let original = "#!/bin/sh\n# agterm-agent-status — retired helper\n"
+        let retired = destination.appendingPathComponent("codex-notify.sh")
+        let original = try sharedHookFixture("codex-notify-v0.3.1.sh")
         try fixture.write(original, to: retired, mode: 0o755)
 
         let service = fixture.service(path: [])
@@ -501,7 +501,7 @@ struct IntegrationServiceTests {
         let service = fixture.service(path: [])
         #expect(service.status()[.claudeHooks]?.state == .conflict)
         let plan = try service.planHooks()
-        #expect(plan.conflicts.contains { $0.contains("not an agterm-managed") })
+        #expect(plan.conflicts.contains { $0.contains("does not match a shipped hook asset") })
         #expect(!plan.canApply)
         #expect(plan.steps.isEmpty)
         #expect(throws: IntegrationServiceError.self) { try service.apply(plan) }

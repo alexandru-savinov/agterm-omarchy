@@ -82,9 +82,13 @@ public struct IntegrationEnvironment: Sendable {
             .first(where: Self.isExecutableCommand)
     }
 
+    var defaultPiAgentDirectory: URL {
+        homeDirectory.appendingPathComponent(".pi/agent", isDirectory: true)
+    }
+
     var piAgentDirectory: URL {
         guard let value = probeEnvironment["PI_CODING_AGENT_DIR"], !value.isEmpty else {
-            return homeDirectory.appendingPathComponent(".pi/agent", isDirectory: true)
+            return defaultPiAgentDirectory
         }
         if value == "~" { return homeDirectory }
         if value.hasPrefix("~/") {
@@ -101,18 +105,21 @@ public struct IntegrationEnvironment: Sendable {
         piAgentDirectory.appendingPathComponent("extensions/agterm-status.ts")
     }
 
+    var defaultCodexProfile: URL { homeDirectory.appendingPathComponent(".codex", isDirectory: true) }
+
     var codexSettingsFile: URL {
         let profile = AgentHooksInstall.Codex.home(
             codexHome: probeEnvironment["CODEX_HOME"], workingDirectory: FileManager.default.currentDirectoryPath
         ).map { URL(fileURLWithPath: $0, isDirectory: true) }
-        return (profile ?? homeDirectory.appendingPathComponent(".codex", isDirectory: true))
-            .appendingPathComponent("config.toml")
+        return (profile ?? defaultCodexProfile).appendingPathComponent("config.toml")
     }
+
+    var defaultClaudeProfile: URL { homeDirectory.appendingPathComponent(".claude", isDirectory: true) }
 
     var claudeSettingsFile: URL {
         let profile = probeEnvironment["CLAUDE_CONFIG_DIR"].flatMap { $0.isEmpty ? nil : $0 }
             .map { URL(fileURLWithPath: $0, isDirectory: true) }
-            ?? homeDirectory.appendingPathComponent(".claude", isDirectory: true)
+            ?? defaultClaudeProfile
         return profile.appendingPathComponent("settings.json")
     }
 

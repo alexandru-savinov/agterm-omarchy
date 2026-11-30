@@ -370,11 +370,11 @@ private extension IntegrationService {
             return HookComponentStatus(state: .notInstalled,
                                        detail: "Hook scripts are not installed at \(displayDestination.path).")
         }
-        guard IntegrationFilesystem.hookDirectoryIsManaged(source: source, destination: destination) else {
-            return HookComponentStatus(state: .conflict,
-                                       detail: "\(displayDestination.path) is not an agterm-managed directory.")
-        }
         let bakedCLI = hooksCLI.path
+        if let conflict = IntegrationFilesystem.hookAssetAliasConflict(destination: destination.path, paths: hookAssetPaths(hooksCLI: hooksCLI))
+            ?? IntegrationFilesystem.hookAssetContentConflict(source: source, destination: destination, bakedCLI: bakedCLI) {
+            return HookComponentStatus(state: .conflict, detail: conflict)
+        }
         if IntegrationFilesystem.directoryMatches(source: source, destination: destination,
                                                   bakedCLI: bakedCLI) {
             return HookComponentStatus(state: .installed,

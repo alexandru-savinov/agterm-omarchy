@@ -113,10 +113,11 @@ agtermctl integration uninstall hooks --only opencode
 ```
 
 Removal preserves other hooks, backups, and the shared agterm scripts that other installed agents may use.
-A shared asset refresh keeps retired files, Pi and OpenCode plugins, and their backups at their existing paths.
-When a bundled asset changes, refresh saves its previous bytes under `.agterm-previous` in the shared hook directory.
+A shared asset refresh replaces a script only when its bytes match a shipped version, including the wrapper generated for the selected `agtermctl` path.
+The refresh reports the path of a customized script and leaves it in place.
+It saves recognized older bytes under `.agterm-previous` and keeps retired shipped scripts, Pi and OpenCode plugins, and their backups at their existing paths.
 Only the agent installer creates or updates those plugins, including when an agent's plugin directory points into the shared tree.
-If another profile file, shell startup file, or the CLI resolves inside the shared tree, refresh reports a conflict with the path to move.
+The refresh checks both default and selected agent profiles and reports any configuration file, shell startup file, or CLI that resolves inside the shared tree.
 If a plugin changes just before removal, agterm restores the moved file or reports the sibling path where it was saved.
 OpenCode removal also checks the global v1 plugin directory because OpenCode v1 loads it alongside an override.
 Customized Pi and OpenCode plugins are kept and reported as conflicts.

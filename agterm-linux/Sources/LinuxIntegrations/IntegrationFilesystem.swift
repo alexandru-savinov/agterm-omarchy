@@ -7,8 +7,8 @@ import Darwin
 #endif
 
 enum IntegrationFilesystem {
-    private static let legacyCodexNotifier = "codex-notify.sh"
     private static let hookArchiveName = ".agterm-previous"
+    private static let hookWrappers = [AgentHooksInstall.wrapperName, AgentHooksInstall.codexWrapperName]
     private static let hookPluginPaths = [AgentHooksInstall.piExtensionRelativePath]
         + AgentHooksInstall.OpenCode.Version.allCases.map { AgentHooksInstall.OpenCode.relativePath(version: $0) }
     private static let hookPluginEntries = Set(hookPluginPaths.flatMap { [$0, AgentHooksInstall.backupPath(for: $0)] })
@@ -162,54 +162,66 @@ enum IntegrationFilesystem {
         return true
     }
 
-    static func hookDirectoryIsManaged(source: URL, destination: URL) -> Bool {
+    static func hookAssetContentConflict(source: URL, destination: URL, bakedCLI: String) -> String? {
         let fm = FileManager.default
+        guard itemType(destination) != nil else { return nil }
         guard itemType(destination) == .typeDirectory,
-              let sourceEntries = try? fm.subpathsOfDirectory(atPath: source.path),
               let destinationEntries = try? fm.subpathsOfDirectory(atPath: destination.path) else {
-            return false
+            return "Cannot inspect the shared hooks directory at \(destination.path)."
         }
-        if destinationEntries.isEmpty { return true }
-        let allowed = Set(sourceEntries)
-        for relative in destinationEntries {
+        for relative in destinationEntries.sorted() {
             let item = destination.appendingPathComponent(relative)
-            let type = itemType(item)
-            if hookPluginEntries.contains(relative) {
-                // The agent installer owns these files. Refresh can carry any regular file here unchanged.
-                guard type == .typeRegular else { return false }
-                continue
-            }
-            if relative == hookArchiveName {
-                guard type == .typeDirectory else { return false }
-                continue
-            }
-            if relative.hasPrefix(hookArchiveName + "/") {
-                guard type == .typeRegular || type == .typeDirectory else { return false }
-                continue
-            }
-            if relative.hasSuffix(".bak") {
-                return false
-            }
-            if type == .typeDirectory { continue }
-            guard type == .typeRegular, let text = try? String(contentsOf: item, encoding: .utf8) else { return false }
-            if !allowed.contains(relative) {
-                guard relative == legacyCodexNotifier || text.hasPrefix("#!"),
-                      text.localizedCaseInsensitiveContains("agterm-agent-status") else { return false }
-            } else if !text.localizedCaseInsensitiveContains("agterm") {
-                return false
+            let bundled = source.appendingPathComponent(relative)
+            guard mayCarryOrReplaceHookAsset(item, bundled: bundled, relative: relative, bakedCLI: bakedCLI) else {
+                return "\(item.path) does not match a shipped hook asset or a supported backup. Move it before refreshing hooks."
             }
         }
-        return true
+        return nil
+    }
+
+    private static func mayCarryOrReplaceHookAsset(_ item: URL, bundled: URL, relative: String, bakedCLI: String) -> Bool {
+        let type = itemType(item)
+        if hookPluginEntries.contains(relative) {
+            // The agent installer owns these files. The shared refresh only carries them.
+            return type == .typeRegular
+        }
+        if relative == hookArchiveName { return type == .typeDirectory }
+        if relative.hasPrefix(hookArchiveName + "/") { return type == .typeRegular || type == .typeDirectory }
+        let bundledType = itemType(bundled)
+        if type == .typeDirectory { return bundledType == nil || bundledType == type }
+        guard type == .typeRegular, !relative.hasSuffix(".bak"), bundledType == nil || bundledType == type,
+              let bytes = try? Data(contentsOf: item) else { return false }
+        let current = bundledType == .typeRegular ? try? Data(contentsOf: bundled) : nil
+        if bytes == current { return true }
+        let original = hookWrappers.contains(relative) ? unbakedWrapper(bytes, tool: bakedCLI) : bytes
+        return original == current || SharedHookAssetHistory.contains(original, at: relative)
     }
 
     static func hookAssetAliasConflict(destination: String, paths: [HookAssetPath]) -> String? {
         for path in paths {
-            let target = resolvedWriteTarget(path.url).path
+            let target = resolvedHookAlias(path.url).path
             guard target == destination || target.hasPrefix(destination + "/") else { continue }
             if let plugin = path.pluginRelativePath, target == destination + "/" + plugin { continue }
             return "\(path.url.path) resolves to \(target) inside the shared hooks directory. Move it or change its alias before refreshing hooks."
         }
         return nil
+    }
+
+    private static func resolvedHookAlias(_ url: URL) -> URL {
+        var target = resolvedWriteTarget(url)
+        var seen: Set<String> = []
+        // A dangling link can start resolving as soon as this refresh supplies a missing asset.
+        while seen.insert(target.path).inserted {
+            let anchor = nearestExistingAncestor(of: target)
+            guard isDanglingSymbolicLink(anchor),
+                  let link = try? FileManager.default.destinationOfSymbolicLink(atPath: anchor.path) else { break }
+            var resolved = URL(fileURLWithPath: link, relativeTo: anchor.deletingLastPathComponent())
+            for component in target.pathComponents.dropFirst(anchor.pathComponents.count) {
+                resolved.appendPathComponent(component)
+            }
+            target = resolvedWriteTarget(resolved)
+        }
+        return target
     }
 
     private static func carryHookState(from current: URL, to staged: URL, archive: String) throws {
@@ -345,8 +357,8 @@ enum IntegrationFilesystem {
             let source = URL(fileURLWithPath: sourcePath, isDirectory: true)
             let destination = URL(fileURLWithPath: destinationPath, isDirectory: true)
             try validate(operation)
-            if bakedCLI != nil, expected.value != "missing", !hookDirectoryIsManaged(source: source, destination: destination) {
-                throw IntegrationServiceError.stalePlan(destination.path)
+            if let bakedCLI, let conflict = hookAssetContentConflict(source: source, destination: destination, bakedCLI: bakedCLI) {
+                throw IntegrationServiceError.conflicts([conflict])
             }
             let archive = bakedCLI.map { _ in "\(hookArchiveName)/\(UUID().uuidString)" }
             // Legacy installations are real, nonempty directories. Exchange both names in one
@@ -549,14 +561,13 @@ enum IntegrationFilesystem {
 
     private static func preparedData(at url: URL, relative: String, bakedCLI: String?) -> Data? {
         guard let data = try? Data(contentsOf: url) else { return nil }
-        let wrappers = [AgentHooksInstall.wrapperName, AgentHooksInstall.codexWrapperName]
-        guard wrappers.contains(relative), let bakedCLI,
+        guard hookWrappers.contains(relative), let bakedCLI,
               let text = String(data: data, encoding: .utf8) else { return data }
         return Data(bakedCLIContents(bakedCLI, text: text).utf8)
     }
 
     private static func bakeCLIPath(_ tool: String, in destination: URL) throws {
-        for name in [AgentHooksInstall.wrapperName, AgentHooksInstall.codexWrapperName] {
+        for name in hookWrappers {
             let url = destination.appendingPathComponent(name)
             guard itemType(url) == .typeRegular else {
                 throw IntegrationServiceError.invalidResource("The bundled wrapper is not a regular file: \(url.path)")
@@ -567,16 +578,29 @@ enum IntegrationFilesystem {
         }
     }
 
+    private static func bakedCLIBlock(_ tool: String) -> [String] {
+        ["# >>> agterm agtermctl path (installer-baked) >>>",
+         "[ -n \"${AGTERMCTL:-}\" ] || AGTERMCTL=\(AgentHooksInstall.shellQuote(tool))"]
+    }
+
+    private static func unbakedWrapper(_ bytes: Data, tool: String) -> Data {
+        let block = Data((bakedCLIBlock(tool).joined(separator: "\n") + "\n").utf8)
+        let start = bytes.starts(with: [0x23, 0x21]) ? bytes.firstIndex(of: 0x0A).map { $0 + 1 } : bytes.startIndex
+        guard let start, bytes[start...].starts(with: block) else { return bytes }
+        var original = bytes
+        original.removeSubrange(start..<(start + block.count))
+        return original
+    }
+
     private static func bakedCLIContents(_ tool: String, text: String) -> String {
-        let marker = "# >>> agterm agtermctl path (installer-baked) >>>"
+        let block = bakedCLIBlock(tool)
         var lines = text.components(separatedBy: "\n")
-        if let index = lines.firstIndex(of: marker) {
+        if let index = lines.firstIndex(of: block[0]) {
             lines.remove(at: index)
             if index < lines.count { lines.remove(at: index) }
         }
         let index = lines.first?.hasPrefix("#!") == true ? 1 : 0
-        lines.insert("[ -n \"${AGTERMCTL:-}\" ] || AGTERMCTL=\(AgentHooksInstall.shellQuote(tool))", at: index)
-        lines.insert(marker, at: index)
+        lines.insert(contentsOf: block, at: index)
         return lines.joined(separator: "\n")
     }
 }

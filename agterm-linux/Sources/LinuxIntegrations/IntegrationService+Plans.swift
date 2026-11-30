@@ -272,32 +272,50 @@ extension IntegrationService {
         IntegrationPlan(kind: kind, steps: [], operations: [])
     }
 
-    func hookDirectoryIsSafe(source: URL, destination: URL) -> Bool {
-        let fm = FileManager.default
-        guard fm.fileExists(atPath: destination.path) else { return true }
-        return IntegrationFilesystem.hookDirectoryIsManaged(source: source, destination: destination)
-    }
-
     private var agentHookPaths: [HookAssetPath] {
-        let claude = environment.claudeSettingsFile
-        let codex = environment.codexSettingsFile
-        let shellPaths = [".zshrc", ".bashrc", ".config/fish/config.fish"].map { environment.homeDirectory.appendingPathComponent($0) }
-        let codexProfile = codex.deletingLastPathComponent()
-        let settings = [claude, codex, codexProfile.appendingPathComponent("hooks.json")]
-        let profiles = [claude.deletingLastPathComponent(), codexProfile, environment.piAgentDirectory]
-        var paths = (settings + profiles + shellPaths).map { HookAssetPath(url: $0) }
-        paths.append(HookAssetPath(url: environment.piExtensionFile, pluginRelativePath: AgentHooksInstall.piExtensionRelativePath))
-        let directories = [openCodeActivationDirectory, globalOpenCodeDirectory,
-                           environment.homeDirectory.appendingPathComponent(".config/opencode")].compactMap { $0 }
-        for directory in Set(directories.map(\.path)).sorted() {
-            paths.append(HookAssetPath(url: URL(fileURLWithPath: directory)))
+        let home = environment.homeDirectory
+        var paths = [".zshrc", ".bashrc", ".config/fish/config.fish", ".claude.json"].map {
+            HookAssetPath(url: home.appendingPathComponent($0))
+        }
+        let codexProfiles = [environment.defaultCodexProfile, environment.codexSettingsFile.deletingLastPathComponent()]
+        let claudeProfiles = [environment.defaultClaudeProfile, environment.claudeSettingsFile.deletingLastPathComponent()]
+        let piProfiles = [environment.defaultPiAgentDirectory, environment.piAgentDirectory]
+        let openCodeProfiles = [home.appendingPathComponent(".config/opencode"), globalOpenCodeDirectory,
+                                openCodeActivationDirectory].compactMap { $0 }
+        let profiles = [
+            (codexProfiles, ["config.toml", "hooks.json"]),
+            (claudeProfiles, ["settings.json", "settings.local.json"]),
+            (piProfiles, ["settings.json", "models.json", "keybindings.json"]),
+            (openCodeProfiles, ["config.json", "opencode.json", "opencode.jsonc", "tui.json", "tui.jsonc"]),
+        ]
+        for (directories, files) in profiles {
+            for directory in Set(directories.map(\.path)).sorted() {
+                let url = URL(fileURLWithPath: directory, isDirectory: true)
+                paths.append(HookAssetPath(url: url))
+                paths.append(contentsOf: files.map { HookAssetPath(url: url.appendingPathComponent($0)) })
+            }
+        }
+        for directory in Set(piProfiles.map(\.path)).sorted() {
+            let url = URL(fileURLWithPath: directory).appendingPathComponent("extensions/agterm-status.ts")
+            paths.append(HookAssetPath(url: url, pluginRelativePath: AgentHooksInstall.piExtensionRelativePath))
+        }
+        for directory in Set(openCodeProfiles.map(\.path)).sorted() {
             for version in AgentHooksInstall.OpenCode.Version.allCases {
                 let path = AgentHooksInstall.OpenCode.pluginPath(configurationDirectory: directory, version: version)
                 paths.append(HookAssetPath(url: URL(fileURLWithPath: path),
                                            pluginRelativePath: AgentHooksInstall.OpenCode.relativePath(version: version)))
             }
         }
+        for key in ["OPENCODE_CONFIG", "OPENCODE_TUI_CONFIG"] {
+            if let file = environment.probeEnvironment[key], !file.isEmpty {
+                paths.append(HookAssetPath(url: URL(fileURLWithPath: file)))
+            }
+        }
         return paths
+    }
+
+    func hookAssetPaths(hooksCLI: URL) -> [HookAssetPath] {
+        agentHookPaths + [HookAssetPath(url: hooksCLI)]
     }
 
     func appendHookAssets(source: URL, hooksCLI: URL, steps: inout [IntegrationPlanStep],
@@ -305,41 +323,36 @@ extension IntegrationService {
         let displayDestination = environment.hooksDirectory
         let destination = IntegrationFilesystem.resolvedDirectoryTarget(displayDestination)
         let bakedCLI = hooksCLI.path
-
-        if !IntegrationFilesystem.isDanglingSymbolicLink(displayDestination),
-           hookDirectoryIsSafe(source: source, destination: destination) {
-            if !IntegrationFilesystem.directoryMatches(source: source, destination: destination,
-                                                       bakedCLI: bakedCLI) {
-                let paths = agentHookPaths + [HookAssetPath(url: hooksCLI)]
-                if let conflict = IntegrationFilesystem.hookAssetAliasConflict(destination: destination.path, paths: paths) {
-                    conflicts.append(conflict)
-                    return false
-                }
-                let exists = FileManager.default.fileExists(atPath: destination.path)
-                let action = exists ? "Replace" : "Install"
-                operations.append(.replaceDirectory(
-                    source: source.path,
-                    destination: destination.path,
-                    displayPath: displayDestination.path,
-                    expectedSource: IntegrationFilesystem.fingerprint(source),
-                    expectedDestination: IntegrationFilesystem.fingerprint(destination),
-                    expectedDisplayPath: IntegrationFilesystem.fingerprint(displayDestination),
-                    bakedCLI: bakedCLI,
-                    hookPaths: paths
-                ))
-                var detail = "Copy the bundled lifecycle scripts from \(source.path)."
-                if displayDestination.path != destination.path {
-                    detail += " Preserve the symlink and update its target at \(destination.path)."
-                }
-                steps.append(IntegrationPlanStep(action: action, path: displayDestination.path,
-                                                 detail: detail))
-                steps.append(IntegrationPlanStep(action: "Configure", path: displayDestination.path,
-                                                 detail: "Use the durable agtermctl at \(bakedCLI)."))
-            }
-        } else {
-            conflicts.append("\(displayDestination.path) exists but is not an agterm-managed hooks directory.")
+        if IntegrationFilesystem.isDanglingSymbolicLink(displayDestination) {
+            conflicts.append("\(displayDestination.path) is a dangling symlink.")
             return false
         }
+        let paths = hookAssetPaths(hooksCLI: hooksCLI)
+        if let conflict = IntegrationFilesystem.hookAssetAliasConflict(destination: destination.path, paths: paths)
+            ?? IntegrationFilesystem.hookAssetContentConflict(source: source, destination: destination, bakedCLI: bakedCLI) {
+            conflicts.append(conflict)
+            return false
+        }
+        if IntegrationFilesystem.directoryMatches(source: source, destination: destination, bakedCLI: bakedCLI) { return true }
+
+        let exists = FileManager.default.fileExists(atPath: destination.path)
+        operations.append(.replaceDirectory(
+            source: source.path,
+            destination: destination.path,
+            displayPath: displayDestination.path,
+            expectedSource: IntegrationFilesystem.fingerprint(source),
+            expectedDestination: IntegrationFilesystem.fingerprint(destination),
+            expectedDisplayPath: IntegrationFilesystem.fingerprint(displayDestination),
+            bakedCLI: bakedCLI,
+            hookPaths: paths
+        ))
+        var detail = "Copy the bundled lifecycle scripts from \(source.path)."
+        if displayDestination.path != destination.path {
+            detail += " Preserve the symlink and update its target at \(destination.path)."
+        }
+        steps.append(IntegrationPlanStep(action: exists ? "Replace" : "Install", path: displayDestination.path, detail: detail))
+        steps.append(IntegrationPlanStep(action: "Configure", path: displayDestination.path,
+                                         detail: "Use the durable agtermctl at \(bakedCLI)."))
         return true
     }
 

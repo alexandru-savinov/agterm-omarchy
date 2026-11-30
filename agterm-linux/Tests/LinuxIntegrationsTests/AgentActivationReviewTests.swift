@@ -13,7 +13,7 @@ struct AgentActivationReviewTests {
         try fixture.write("#!/bin/sh\n", to: fixture.bin.appendingPathComponent(agent.rawValue), mode: 0o755)
         let service = serviceFor(fixture)
         let legacy = service.environment.hooksDirectory.appendingPathComponent("codex-notify.sh")
-        let script = "#!/bin/sh\n# agterm-agent-status — legacy Codex notify\n"
+        let script = try sharedHookFixture("codex-notify-v0.3.1.sh")
         try fixture.write(script, to: legacy, mode: 0o755)
         // Pi may be activated from a shell that cannot see another running agent's CODEX_HOME.
         let config = agent == .pi ? fixture.root.appendingPathComponent("alternate-codex/config.toml")
@@ -152,7 +152,10 @@ struct AgentActivationReviewTests {
         try fixture.write("#!/bin/sh\n", to: fixture.bin.appendingPathComponent("codex"), mode: 0o755)
         let service = serviceFor(fixture)
         let assets = service.environment.hooksDirectory
-        try fixture.write("#!/bin/sh\n# agterm old wrapper\n", to: assets.appendingPathComponent("agterm-agent-status.sh"))
+        let bundled = fixture.resources.appendingPathComponent("agent-status/\(AgentHooksInstall.wrapperName)")
+        let wrapper = assets.appendingPathComponent(AgentHooksInstall.wrapperName)
+        try FileManager.default.createDirectory(at: assets, withIntermediateDirectories: true)
+        try FileManager.default.copyItem(at: bundled, to: wrapper)
         let plan = try service.planAgentHooks(only: .codex)
         let refresh = try #require(plan.operations.first { $0.changesFilesystem })
         let parent = assets.deletingLastPathComponent()
