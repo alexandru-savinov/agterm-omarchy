@@ -12,7 +12,8 @@ struct AgentActivationReviewTests {
             path: plugin.path, target: plugin.path, expected: IntegrationFilesystem.fingerprint(plugin), expectedBackup: nil
         )
         #expect(throws: IntegrationServiceError.self) {
-            try IntegrationFilesystem.apply(operation, beforeHookPublish: {
+            try IntegrationFilesystem.apply(operation, hookCheckpoint: { step in
+                guard step == .beforeRemovalVerification else { return }
                 try fixture.write("// concurrent edit", to: plugin)
             })
         }
@@ -30,7 +31,8 @@ struct AgentActivationReviewTests {
             expectedBackup: nil, protectedWrite: true
         )
         #expect(throws: IntegrationServiceError.self) {
-            try IntegrationFilesystem.apply(operation, beforeHookPublish: {
+            try IntegrationFilesystem.apply(operation, hookCheckpoint: { step in
+                guard step == .beforePublish else { return }
                 try fixture.write("// concurrent edit", to: plugin)
             })
         }

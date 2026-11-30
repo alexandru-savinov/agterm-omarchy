@@ -230,72 +230,28 @@ enum IntegrationFilesystem {
         try applyMode(mode, destination.path)
     }
 
-    /// `copyTree` is the injectable staging-copy seam, mirroring `moveItem`; the default routes both
-    /// staging copies through `installCopy` so neither arm can preserve source ownership. Both seams are
-    /// defaulted closures of the same type, so pass either one as a *labeled* argument — an unlabeled
-    /// trailing closure binds by declaration order, and the compiler warns about neither choice.
     static func apply(
         _ operation: IntegrationOperation,
-        moveItem: (URL, URL) throws -> Void = { source, destination in
-            try FileManager.default.moveItem(at: source, to: destination)
-        },
         copyTree: (URL, URL) throws -> Void = { source, destination in
             try IntegrationFilesystem.installCopy(from: source, to: destination)
         },
-        beforeHookPublish: () throws -> Void = {}
+        hookCheckpoint: HookFilesystemCheckpoint = { _ in }
     ) throws -> IntegrationOperationResult {
         switch operation {
         case .validate(let path, let expected):
             try check(URL(fileURLWithPath: path), expected: expected)
             return IntegrationOperationResult(action: "Verify", path: path, success: true,
                                               message: "previewed path is unchanged")
-        case .replaceDirectory(let sourcePath, let destinationPath, let displayPath, let expectedSource,
-                               let expectedDestination, let expectedDisplayPath, let bakedCLI):
+        case .replaceDirectory(let sourcePath, let destinationPath, _, _, let expected, _, let bakedCLI):
             let source = URL(fileURLWithPath: sourcePath, isDirectory: true)
             let destination = URL(fileURLWithPath: destinationPath, isDirectory: true)
-            try check(source, expected: expectedSource)
-            try check(destination, expected: expectedDestination)
-            try check(URL(fileURLWithPath: displayPath, isDirectory: true), expected: expectedDisplayPath)
-            let fm = FileManager.default
-            let parent = destination.deletingLastPathComponent()
-            try fm.createDirectory(at: parent, withIntermediateDirectories: true)
-            let token = UUID().uuidString
-            let staged = parent.appendingPathComponent(".\(destination.lastPathComponent).agterm-new-\(token)")
-            let previous = parent.appendingPathComponent(".\(destination.lastPathComponent).agterm-old-\(token)")
-            var preservePrevious = false
-            defer {
-                if itemExists(staged) { try? fm.removeItem(at: staged) }
-                if !preservePrevious, itemExists(previous) { try? fm.removeItem(at: previous) }
-            }
-            try copyTree(source, staged)
-            if let bakedCLI { try bakeCLIPath(bakedCLI, in: staged) }
             try validate(operation)
-            let hadPrevious = itemExists(destination)
-            if hadPrevious { try moveItem(destination, previous) }
-            do {
-                if hadPrevious { try check(previous, expected: expectedDestination) }
-                try moveItem(staged, destination)
-            } catch let installError {
-                if hadPrevious {
-                    do {
-                        try moveItem(previous, destination)
-                    } catch let rollbackError {
-                        preservePrevious = true
-                        throw IntegrationServiceError.rollbackFailed(
-                            destination: destination.path,
-                            backup: previous.path,
-                            detail: "install failed: \(installError.localizedDescription); "
-                                + "rollback failed: \(rollbackError.localizedDescription)"
-                        )
-                    }
-                }
-                throw installError
-            }
-            if hadPrevious, fingerprint(previous) != expectedDestination {
-                preservePrevious = true
-                throw IntegrationServiceError.rollbackFailed(
-                    destination: destination.path, backup: previous.path, detail: "the prior directory changed during publication"
-                )
+            // Legacy installations are real, nonempty directories. Exchange both names in one
+            // operation so aliases into the installed tree have a complete tree throughout.
+            try publishItem(for: operation, at: destination, mode: expected.value == "missing" ? .exclusive : .exchange,
+                            checkpoint: hookCheckpoint) { staged in
+                try copyTree(source, staged)
+                if let bakedCLI { try bakeCLIPath(bakedCLI, in: staged) }
             }
             return IntegrationOperationResult(action: "Copy", path: destinationPath, success: true,
                                               message: "installed bundled resources")
@@ -308,17 +264,21 @@ enum IntegrationFilesystem {
             let backupPath = backupURL(forTarget: target)
             var backedUp = false
             if protectedWrite {
-                let directory = try ProtectedHookDirectory(url.deletingLastPathComponent(), create: true)
+                let directory = try ProtectedHookDirectory(url.deletingLastPathComponent(), create: true,
+                                                           checkpoint: hookCheckpoint)
                 let name = url.lastPathComponent
                 let existing = try directory.read(name)
                 try directory.check(existing, expected: expectedTarget, name: name)
                 if backup, let existing {
-                    try directory.write(existing.data, to: backupPath.lastPathComponent, preserving: existing)
+                    try directory.write(existing.data, to: backupPath.lastPathComponent, preserving: existing,
+                                        backup: true, checkpoint: hookCheckpoint)
                     backedUp = true
+                } else if existing != nil {
+                    // A first backup left by a stopped invocation may still need its name synced.
+                    try directory.synchronize()
                 }
-                try directory.write(Data(contents.utf8), to: name, preserving: existing, replacing: existing) {
+                try directory.write(Data(contents.utf8), to: name, preserving: existing, checkpoint: hookCheckpoint) {
                     try validateWrite((path, expectedPath), (target, expectedTarget), nil, protectedWrite: true)
-                    try beforeHookPublish()
                 }
             } else {
                 let existing = try read(url)
@@ -342,72 +302,90 @@ enum IntegrationFilesystem {
             guard let existing = try directory.read(name) else { throw IntegrationServiceError.stalePlan(path) }
             try directory.check(existing, expected: expected, name: name)
             if expectedBackup != nil {
-                try directory.write(existing.data, to: backupURL(forTarget: target).lastPathComponent, preserving: existing)
+                try directory.write(existing.data, to: backupURL(forTarget: target).lastPathComponent,
+                                    preserving: existing, backup: true, checkpoint: hookCheckpoint)
+            } else {
+                try directory.synchronize()
             }
-            try validateWrite((path, expected), (target, expected), nil, protectedWrite: true)
-            try directory.remove(name, expected: existing, beforeMove: beforeHookPublish)
+            try directory.remove(name, expected: existing, checkpoint: hookCheckpoint) {
+                try validateWrite((path, expected), (target, expected), nil, protectedWrite: true)
+            }
             return IntegrationOperationResult(action: "Remove", path: path, success: true, message: "removed agterm hooks")
 
-        case .copyFile(let sourcePath, let path, let targetPath, let expectedSource,
-                       let expectedPath, let expectedTarget):
+        case .copyFile(let sourcePath, let path, let targetPath, _, _, let expected):
             let source = URL(fileURLWithPath: sourcePath)
-            let displayURL = URL(fileURLWithPath: path)
             let target = URL(fileURLWithPath: targetPath)
-            try check(source, expected: expectedSource)
-            try check(displayURL, expected: expectedPath)
-            try check(target, expected: expectedTarget)
+            try validate(operation)
             guard itemType(source) == .typeRegular else {
                 throw IntegrationServiceError.invalidResource(
                     "The bundled Pi extension is not a regular file: \(source.path)"
                 )
             }
-            let fm = FileManager.default
-            let parent = target.deletingLastPathComponent()
-            try fm.createDirectory(at: parent, withIntermediateDirectories: true)
-            let token = UUID().uuidString
-            let staged = parent.appendingPathComponent(".\(target.lastPathComponent).agterm-new-\(token)")
-            let previous = parent.appendingPathComponent(".\(target.lastPathComponent).agterm-old-\(token)")
-            var preservePrevious = false
-            defer {
-                if itemExists(staged) { try? fm.removeItem(at: staged) }
-                if !preservePrevious, itemExists(previous) { try? fm.removeItem(at: previous) }
+            try publishItem(for: operation, at: target, mode: expected.value == "missing" ? .exclusive : .replace,
+                            checkpoint: hookCheckpoint) { staged in
+                try copyTree(source, staged)
             }
-            try copyTree(source, staged)
-            let hadPrevious = itemExists(target)
-            if hadPrevious { try moveItem(target, previous) }
-            do {
-                try moveItem(staged, target)
-            } catch let installError {
-                if hadPrevious {
-                    do {
-                        try moveItem(previous, target)
-                    } catch let rollbackError {
-                        preservePrevious = true
-                        throw IntegrationServiceError.rollbackFailed(
-                            destination: path,
-                            backup: previous.path,
-                            detail: "install failed: \(installError.localizedDescription); "
-                                + "rollback failed: \(rollbackError.localizedDescription)"
-                        )
-                    }
-                }
-                throw installError
-            }
-            if hadPrevious { try? fm.removeItem(at: previous) }
             return IntegrationOperationResult(action: "Copy", path: path, success: true,
                                               message: "installed bundled Pi extension")
 
-        case .symlink(let path, let target, let expectedPath, let expectedTarget):
+        case .symlink(let path, let target, let expected, _):
             let url = URL(fileURLWithPath: path)
-            try check(url, expected: expectedPath)
-            try check(URL(fileURLWithPath: target), expected: expectedTarget)
-            let fm = FileManager.default
-            try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            if itemExists(url) { try fm.removeItem(at: url) }
-            try fm.createSymbolicLink(atPath: url.path, withDestinationPath: target)
+            try validate(operation)
+            try publishItem(for: operation, at: url, mode: expected.value == "missing" ? .exclusive : .replace,
+                            checkpoint: hookCheckpoint) { staged in
+                try FileManager.default.createSymbolicLink(atPath: staged.path, withDestinationPath: target)
+            }
             return IntegrationOperationResult(action: "Link", path: path, success: true,
                                               message: "linked to \(target)")
         }
+    }
+
+    private static func publishItem(
+        for operation: IntegrationOperation, at destination: URL, mode: ProtectedHookDirectory.RenameMode,
+        checkpoint: HookFilesystemCheckpoint, stage: (URL) throws -> Void
+    ) throws {
+        let parent = resolvedDirectoryTarget(destination.deletingLastPathComponent())
+        let directory = try ProtectedHookDirectory(parent, create: true, checkpoint: checkpoint)
+        let name = destination.lastPathComponent
+        let staged = parent.appendingPathComponent(".\(name).agterm-new-\(UUID().uuidString)")
+        let fm = FileManager.default
+        var published = false
+        defer {
+            if !published { try? fm.removeItem(at: staged) }
+        }
+
+        try stage(staged)
+        try synchronizeTree(at: staged)
+        try checkpoint(.replacementStaged)
+        try checkpoint(.beforePublish)
+        try validate(operation)
+        try directory.checkLocation()
+        try directory.rename(staged.lastPathComponent, to: name, mode: mode)
+        published = true
+        try directory.syncPublication(checkpoint: checkpoint)
+        if mode == .exchange {
+            try fm.removeItem(at: staged)
+            try directory.synchronize()
+            try checkpoint(.discarded)
+        }
+    }
+
+    /// Flush prepared file data and directory entries from the leaves up before the exchange.
+    private static func synchronizeTree(at url: URL) throws {
+        let type = itemType(url)
+        if type == .typeSymbolicLink { return }
+        if type == .typeDirectory {
+            for child in try FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil) {
+                try synchronizeTree(at: child)
+            }
+        } else if type != .typeRegular {
+            throw IntegrationServiceError.invalidResource("Cannot sync the staged resource at \(url.path).")
+        }
+        let directoryFlag = type == .typeDirectory ? O_DIRECTORY : 0
+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | directoryFlag)
+        guard fd >= 0 else { throw ProtectedHookDirectory.posixError() }
+        defer { close(fd) }
+        try ProtectedHookDirectory.synchronize(fd)
     }
 
     private static func check(_ url: URL, expected: FileFingerprint) throws {
@@ -431,10 +409,6 @@ enum IntegrationFilesystem {
 
     static func backupURL(forTarget target: String) -> URL {
         URL(fileURLWithPath: AgentHooksInstall.backupPath(for: target))
-    }
-
-    private static func itemExists(_ url: URL) -> Bool {
-        (try? FileManager.default.attributesOfItem(atPath: url.path)) != nil
     }
 
     static func itemType(_ url: URL) -> FileAttributeType? {

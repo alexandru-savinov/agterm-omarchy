@@ -5,8 +5,19 @@ import Glibc
 import Darwin
 #endif
 
+enum HookFilesystemStep: String, Sendable {
+    case parentCreated, parentSynced
+    case backupStaged, backupPublished, backupSynced
+    case replacementStaged, beforePublish, beforeRemovalVerification, removalVerified
+    case published, publicationSynced, discarded
+}
+
+typealias HookFilesystemCheckpoint = (HookFilesystemStep) throws -> Void
+
 /// Keeps protected writes anchored to one open directory across validation and publication.
 final class ProtectedHookDirectory {
+    enum RenameMode { case exclusive, replace, exchange }
+
     struct File {
         let data: Data
         let metadata: stat
@@ -26,7 +37,7 @@ final class ProtectedHookDirectory {
     private let url: URL
     private let directory: Int32
 
-    init(_ url: URL, create: Bool = false) throws {
+    init(_ url: URL, create: Bool = false, checkpoint: HookFilesystemCheckpoint = { _ in }) throws {
         self.url = url
         let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
         var fd = open("/", flags)
@@ -41,13 +52,20 @@ final class ProtectedHookDirectory {
             #endif
             for component in components {
                 var next = openat(fd, component, flags)
+                var created = false
                 if next < 0, errno == ENOENT, create {
-                    guard mkdirat(fd, component, 0o777) == 0 || errno == EEXIST else { throw Self.posixError() }
+                    created = mkdirat(fd, component, 0o777) == 0
+                    guard created || errno == EEXIST else { throw Self.posixError() }
+                    if created { try checkpoint(.parentCreated) }
                     next = openat(fd, component, flags)
                 }
                 guard next >= 0 else { throw Self.posixError() }
-                close(fd)
+                let parent = fd
                 fd = next
+                defer { close(parent) }
+                // An existing component can also be the result of an interrupted mkdir.
+                if create { try Self.synchronize(parent) }
+                if created { try checkpoint(.parentSynced) }
             }
             directory = fd
         } catch {
@@ -76,65 +94,47 @@ final class ProtectedHookDirectory {
         guard (file?.fingerprint ?? FileFingerprint(value: "missing")) == expected else { throw stale(name) }
     }
 
-    func write(_ data: Data, to name: String, preserving file: File?, replacing original: File? = nil,
-               beforePublish: () throws -> Void = {}) throws {
+    func write(_ data: Data, to name: String, preserving file: File?, backup: Bool = false,
+               checkpoint: HookFilesystemCheckpoint, beforePublish: () throws -> Void = {}) throws {
         let staged = ".agterm-hooks-\(UUID().uuidString)"
         let fd = openat(directory, staged, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw Self.posixError() }
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-        var preserve = false
         defer {
             try? handle.close()
-            if !preserve { _ = unlinkat(directory, staged, 0) }
+            _ = unlinkat(directory, staged, 0)
         }
         try handle.write(contentsOf: data)
         if let file, fchown(fd, uid_t.max, file.metadata.st_gid) != 0 { throw Self.posixError() }
         guard fchmod(fd, file?.mode ?? 0o600) == 0 else { throw Self.posixError() }
-        try handle.synchronize()
+        try Self.synchronize(fd)
+        try checkpoint(backup ? .backupStaged : .replacementStaged)
+        if !backup { try checkpoint(.beforePublish) }
         try beforePublish()
         try checkLocation()
-        guard let original else {
-            try link(staged, to: name)
-            return
+        if !backup, let file, try read(name)?.matches(file) != true {
+            throw stale(name)
         }
-        guard let incoming = try read(staged) else { throw stale(staged) }
-        try exchange(staged, name)
-        do {
-            guard try read(staged)?.matches(original) == true else { throw stale(name) }
-        } catch {
-            preserve = true
-            do {
-                guard try read(name)?.sameInode(as: incoming) == true else { throw stale(name) }
-                try exchange(staged, name)
-                guard try read(staged)?.matches(incoming) == true else { throw stale(staged) }
-                preserve = false
-            } catch let restoreError {
-                throw recovery(name, staged, detail: restoreError.localizedDescription)
-            }
-            throw error
-        }
+        try rename(staged, to: name, mode: backup || file == nil ? .exclusive : .replace)
+        try syncPublication(backup: backup, checkpoint: checkpoint)
     }
 
-    func remove(_ name: String, expected: File, beforeMove: () throws -> Void) throws {
-        let displaced = ".agterm-hooks-\(UUID().uuidString)"
+    func remove(_ name: String, expected: File, checkpoint: HookFilesystemCheckpoint,
+                beforeVerification: () throws -> Void) throws {
+        let trash = ".agterm-hooks-removed-\(UUID().uuidString)"
+        try checkpoint(.beforeRemovalVerification)
+        try beforeVerification()
         try checkLocation()
-        try beforeMove()
-        guard renameat(directory, name, directory, displaced) == 0 else { throw Self.posixError() }
-        do {
-            guard try read(displaced)?.matches(expected) == true else { throw stale(name) }
-        } catch {
-            do {
-                try link(displaced, to: name)
-            } catch let restoreError {
-                throw recovery(name, displaced, detail: restoreError.localizedDescription)
-            }
-            guard unlinkat(directory, displaced, 0) == 0 else { throw Self.posixError() }
-            throw error
-        }
-        guard unlinkat(directory, displaced, 0) == 0 else { throw Self.posixError() }
+        guard try read(name)?.matches(expected) == true else { throw stale(name) }
+        try checkpoint(.removalVerified)
+        try rename(name, to: trash, mode: .exclusive)
+        try syncPublication(checkpoint: checkpoint)
+        guard unlinkat(directory, trash, 0) == 0 else { throw Self.posixError() }
+        try synchronize()
+        try checkpoint(.discarded)
     }
 
-    private func checkLocation() throws {
+    func checkLocation() throws {
         var opened = stat()
         var current = stat()
         guard fstat(directory, &opened) == 0, lstat(url.path, &current) == 0,
@@ -143,33 +143,47 @@ final class ProtectedHookDirectory {
         }
     }
 
-    private func link(_ source: String, to destination: String) throws {
-        guard linkat(directory, source, directory, destination, 0) == 0 else { throw Self.posixError() }
+    func syncPublication(backup: Bool = false, checkpoint: HookFilesystemCheckpoint) throws {
+        try checkpoint(backup ? .backupPublished : .published)
+        try synchronize()
+        try checkpoint(backup ? .backupSynced : .publicationSynced)
     }
 
-    private func exchange(_ source: String, _ destination: String) throws {
+    func synchronize() throws { try Self.synchronize(directory) }
+
+    static func synchronize(_ fd: Int32) throws {
+        while fsync(fd) != 0 {
+            if errno != EINTR { throw posixError() }
+        }
+    }
+
+    func rename(_ source: String, to destination: String, mode: RenameMode) throws {
+        if mode == .replace {
+            guard renameat(directory, source, directory, destination) == 0 else { throw Self.posixError() }
+            return
+        }
         #if canImport(Glibc)
-        // glibc exposes the atomic Linux exchange, but Swift's Glibc module omits GNU extensions.
+        // Swift's Glibc module omits the GNU renameat2 extension.
         typealias RenameAt2 = @convention(c) (Int32, UnsafePointer<CChar>, Int32, UnsafePointer<CChar>, UInt32) -> Int32
         guard let symbol = dlsym(nil, "renameat2") else { throw POSIXError(.ENOSYS) }
         let renameAt2 = unsafeBitCast(symbol, to: RenameAt2.self)
-        let renameExchange: UInt32 = 2
+        let flags: UInt32 = mode == .exchange ? 2 : 1 // RENAME_EXCHANGE or RENAME_NOREPLACE
         let result = source.withCString { from in
-            destination.withCString { to in renameAt2(directory, from, directory, to, renameExchange) }
+            destination.withCString { to in renameAt2(directory, from, directory, to, flags) }
         }
         #else
-        let result = renameatx_np(directory, source, directory, destination, UInt32(RENAME_SWAP))
+        let flags = UInt32(mode == .exchange ? RENAME_SWAP : RENAME_EXCL)
+        let result = renameatx_np(directory, source, directory, destination, flags)
         #endif
-        guard result == 0 else { throw Self.posixError() }
+        if result != 0 {
+            if errno == EEXIST { throw stale(destination) }
+            throw Self.posixError()
+        }
     }
 
     private func path(_ name: String) -> String { url.appendingPathComponent(name).path }
 
     private func stale(_ name: String) -> IntegrationServiceError { .stalePlan(path(name)) }
 
-    private func recovery(_ name: String, _ saved: String, detail: String) -> IntegrationServiceError {
-        .rollbackFailed(destination: path(name), backup: path(saved), detail: detail)
-    }
-
-    private static func posixError() -> POSIXError { POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+    static func posixError() -> POSIXError { POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
 }

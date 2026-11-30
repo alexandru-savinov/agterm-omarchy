@@ -163,9 +163,9 @@ struct PiIntegrationTests {
         #expect(FileManager.default.fileExists(atPath: fixture.home.appendingPathComponent(".zshrc").path))
     }
 
-    @Test("an interrupted Pi replacement rolls the prior managed file back")
-    func replacementRollback() throws {
-        struct MoveFailure: Error {}
+    @Test("an interrupted Pi replacement leaves the prior managed file live")
+    func interruptedReplacement() throws {
+        struct PublicationFailure: Error {}
 
         let fixture = try piFixture()
         let source = piSource(fixture)
@@ -180,13 +180,9 @@ struct PiIntegrationTests {
             expectedPath: IntegrationFilesystem.fingerprint(destination),
             expectedTarget: IntegrationFilesystem.fingerprint(destination)
         )
-        var moveCount = 0
-
-        #expect(throws: MoveFailure.self) {
-            try IntegrationFilesystem.apply(operation, moveItem: { from, to in
-                moveCount += 1
-                if moveCount == 2 { throw MoveFailure() }
-                try FileManager.default.moveItem(at: from, to: to)
+        #expect(throws: PublicationFailure.self) {
+            try IntegrationFilesystem.apply(operation, hookCheckpoint: { step in
+                if step == .beforePublish { throw PublicationFailure() }
             })
         }
 

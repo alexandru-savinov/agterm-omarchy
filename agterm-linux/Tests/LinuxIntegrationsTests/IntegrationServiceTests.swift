@@ -646,9 +646,9 @@ struct IntegrationServiceTests {
         #expect(!FileManager.default.fileExists(atPath: third.path))
     }
 
-    @Test("failed directory rollback preserves the prior installation as a recovery backup")
-    func failedDirectoryRollbackPreservesBackup() throws {
-        struct MoveFailure: Error {}
+    @Test("an interrupted directory publication leaves the prior installation live")
+    func failedDirectoryPublicationLeavesPriorInstallationLive() throws {
+        struct PublicationFailure: Error {}
 
         let fixture = try Fixture()
         let source = fixture.root.appendingPathComponent("source", isDirectory: true)
@@ -664,21 +664,17 @@ struct IntegrationServiceTests {
             expectedDisplayPath: IntegrationFilesystem.fingerprint(destination),
             bakedCLI: nil
         )
-        var moveCount = 0
-
-        #expect(throws: IntegrationServiceError.self) {
-            try IntegrationFilesystem.apply(operation, moveItem: { from, to in
-                moveCount += 1
-                if moveCount >= 2 { throw MoveFailure() }
-                try FileManager.default.moveItem(at: from, to: to)
+        #expect(throws: PublicationFailure.self) {
+            try IntegrationFilesystem.apply(operation, hookCheckpoint: { step in
+                if step == .beforePublish { throw PublicationFailure() }
             })
         }
 
-        let recovery = try FileManager.default.contentsOfDirectory(
+        let staged = try FileManager.default.contentsOfDirectory(
             at: fixture.root, includingPropertiesForKeys: nil
-        ).first { $0.lastPathComponent.hasPrefix(".destination.agterm-old-") }
-        let recoveryURL = try #require(recovery)
-        #expect(try String(contentsOf: recoveryURL.appendingPathComponent("value"), encoding: .utf8) == "old")
+        ).filter { $0.lastPathComponent.hasPrefix(".destination.agterm-") }
+        #expect(staged.isEmpty)
+        #expect(try String(contentsOf: destination.appendingPathComponent("value"), encoding: .utf8) == "old")
     }
 
     @Test("a missing write path cannot become a symlink after preview")
