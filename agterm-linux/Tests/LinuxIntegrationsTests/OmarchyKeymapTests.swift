@@ -37,6 +37,34 @@ struct OmarchyKeymapTests {
         #expect(mac.keymap.equivalent(for: .newSession) == chord)
     }
 
+    @Test(arguments: [
+        "map cmd+n>ctrl+, toggle_flag",
+        "map ctrl+, new_session\nmap ctrl+shift+t>g toggle_flag",
+        "map cmd+n>ctrl+, toggle_flag\nmap ctrl+shift+g toggle_split",
+    ])
+    func omarchyKeymapRejectedAlternativesKeepDefaults(text: String) {
+        let (keymap, diagnostics) = parseLinuxKeymap(text)
+
+        #expect(BuiltinAction.toggleFlag.linuxDefaultChord == Chord(mods: [.control, .shift], key: "g"))
+        #expect(keymap.builtinOverrides[.toggleFlag] == nil)
+        #expect(!keymap.builtinUnbound.contains(.toggleFlag))
+        #expect(keymap.builtinSequences[.toggleFlag]?.isEmpty != false)
+        #expect(keymap.builtinOverrides[.toggleSplit] == nil)
+        #expect(diagnostics.count == text.split(separator: "\n").count)
+    }
+
+    @Test(arguments: ["cmd+n>ctrl+,", "ctrl+,"])
+    func omarchyKeymapKeepsValidSiblingOfReservedAlternative(reserved: String) throws {
+        let (keymap, diagnostics) = parseLinuxKeymap("map \(reserved)|ctrl+space>g --repeat toggle_flag")
+        let sequence = try #require(parseKeybind("ctrl+space>g"))
+
+        #expect(keymap.builtinOverrides[.toggleFlag] == nil)
+        #expect(keymap.builtinUnbound.contains(.toggleFlag))
+        #expect(keymap.builtinSequences[.toggleFlag] == [sequence])
+        #expect(keymap.builtinRepeating.contains(.toggleFlag))
+        #expect(diagnostics.count == 1)
+    }
+
     @Test func omarchyKeymapUninstallKeepsUserShortcutActive() throws {
         let fixture = try KeymapFixture()
         let path = ConfigPaths.keymapPath(configDirectory: fixture.config)

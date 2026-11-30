@@ -129,10 +129,14 @@ private let defaultKeymapChords = Dictionary(uniqueKeysWithValues: BuiltinAction
 
 /// A host can supply its complete built-in default table. Omitted actions are keyless.
 /// Explicit maps of a host-supplied default keep that chord's default precedence.
+/// Hosts can also reserve additional chords at any position in a map or command shortcut.
 public func parseKeymap(
-    _ text: String, platformDefaults: [BuiltinAction: Chord]?
+    _ text: String, platformDefaults: [BuiltinAction: Chord]?, additionalReservedChords: Set<Chord> = []
 ) -> (keymap: Keymap, diagnostics: [KeymapDiagnostic]) {
     let defaults = platformDefaults ?? defaultKeymapChords
+    let isReservedChord: (Chord) -> Bool = {
+        isReservedMonitorChord($0) || additionalReservedChords.contains($0)
+    }
     // collected in file order, NOT folded into a dict yet, so repeated actions can settle last-wins
     // before collision checks run against the fully resolved chord set.
     var mapLines: [ParsedMapLine] = []
@@ -157,7 +161,8 @@ public func parseKeymap(
 
         switch verb {
         case "map":
-            parseMapLine(rest, line: lineNumber, mapLines: &mapLines, diagnostics: &diagnostics)
+            parseMapLine(rest, line: lineNumber, isReservedChord: isReservedChord,
+                         mapLines: &mapLines, diagnostics: &diagnostics)
         case "command":
             parseCommandLine(rest, line: lineNumber, commandLines: &commandLines, diagnostics: &diagnostics)
         case "global-hotkey":
@@ -239,6 +244,7 @@ public func parseKeymap(
                                                          mapAlternatives: resolved.alternatives),
                                      menuOwners: menuOwners,
                                      revertedDefaults: rejectedOverrideActions,
+                                     isReservedChord: isReservedChord,
                                      diagnostics: &diagnostics)
 
     let sequences = survivingAlternatives(survivors)
@@ -522,9 +528,11 @@ private func monitorAlternatives(commandLines: [ParsedCommandLine],
 /// alternatives — and a custom command that loses every one of them stays, palette-only.
 private func validateBindings(_ alternatives: [MonitorAlternative], menuOwners: [Chord: BuiltinAction],
                               revertedDefaults: Set<BuiltinAction>,
+                              isReservedChord: (Chord) -> Bool,
                               diagnostics: inout [KeymapDiagnostic]) -> [MonitorAlternative] {
     let unshadowed = dropShadowedAlternatives(alternatives, menuOwners: menuOwners,
                                               revertedDefaults: revertedDefaults,
+                                              isReservedChord: isReservedChord,
                                               diagnostics: &diagnostics)
     return dropConflictingAlternatives(unshadowed, diagnostics: &diagnostics)
 }
@@ -541,6 +549,7 @@ private func validateBindings(_ alternatives: [MonitorAlternative], menuOwners: 
 private func dropShadowedAlternatives(_ alternatives: [MonitorAlternative],
                                       menuOwners: [Chord: BuiltinAction],
                                       revertedDefaults: Set<BuiltinAction>,
+                                      isReservedChord: (Chord) -> Bool,
                                       diagnostics: inout [KeymapDiagnostic]) -> [MonitorAlternative] {
     var kept: [MonitorAlternative] = []
     for alternative in alternatives {
@@ -548,7 +557,7 @@ private func dropShadowedAlternatives(_ alternatives: [MonitorAlternative],
         if let first = alternative.keybind.first, let owner = menuOwners[first] {
             let namesOwner = revertedDefaults.contains(owner) && alternative.target != .builtin(owner)
             conflictKind = namesOwner ? "built-in '\(owner.rawValue)'" : "a built-in"
-        } else if alternative.keybind.contains(where: isReservedMonitorChord) {
+        } else if alternative.keybind.contains(where: isReservedChord) {
             conflictKind = "a reserved shortcut"
         } else {
             conflictKind = nil
@@ -705,7 +714,7 @@ private func stripComment(_ line: String) -> String {
 /// Parse a `map` line's remainder, `<chord> [--repeat] <action>`: on success appends a `ParsedMapLine` in file
 /// order, on any failure a diagnostic, leaving `mapLines` untouched. Cross-builtin duplicate detection is
 /// deferred to `resolveBuiltinOverrides`.
-private func parseMapLine(_ rest: String, line: Int, mapLines: inout [ParsedMapLine],
+private func parseMapLine(_ rest: String, line: Int, isReservedChord: (Chord) -> Bool, mapLines: inout [ParsedMapLine],
                           diagnostics: inout [KeymapDiagnostic]) {
     // split on the first run of general whitespace (space OR tab) so a tab-separated `map` line works.
     let chordText = String(rest.prefix(while: { !$0.isWhitespace }))
@@ -723,7 +732,7 @@ private func parseMapLine(_ rest: String, line: Int, mapLines: inout [ParsedMapL
         return
     }
 
-    let split = splitMapAlternatives(parsed, line: line, diagnostics: &diagnostics)
+    let split = splitMapAlternatives(parsed, line: line, isReservedChord: isReservedChord, diagnostics: &diagnostics)
     // nothing survived: report no action diagnostic on top of the per-alternative ones, as before.
     guard split.chord != nil || !split.alternatives.isEmpty else { return }
     guard let action = BuiltinAction(rawValue: actionName) else {
@@ -741,7 +750,7 @@ private func parseMapLine(_ rest: String, line: Int, mapLines: inout [ParsedMapL
 /// An alternative breaking its path's rule is diagnosed and dropped alone, leaving its siblings; the caller
 /// treats a line that kept nothing as having bound nothing. (A MALFORMED alternative never reaches here —
 /// `alternativeKeybinds` already killed the line, so a typo cannot hide behind a line that half worked.)
-private func splitMapAlternatives(_ parsed: Alternatives, line: Int,
+private func splitMapAlternatives(_ parsed: Alternatives, line: Int, isReservedChord: (Chord) -> Bool,
                                   diagnostics: inout [KeymapDiagnostic]) -> (chord: Chord?,
                                                                              alternatives: Alternatives) {
     let scope = DropScope(hasSiblings: parsed.count > 1)
@@ -750,7 +759,7 @@ private func splitMapAlternatives(_ parsed: Alternatives, line: Int,
     for alternative in parsed {
         // a chord owned by an always-on NSEvent monitor can't be a menu key-equivalent without dead-racing
         // the monitor, and is just as dead deeper in a sequence, so reject it at any position.
-        guard !alternative.keybind.contains(where: isReservedMonitorChord) else {
+        guard !alternative.keybind.contains(where: isReservedChord) else {
             diagnostics.append(KeymapDiagnostic(
                 line: line,
                 message: "chord '\(alternative.raw)' is a reserved shortcut; \(scope.mapSkipped)"))

@@ -31,7 +31,7 @@ struct LinuxKeymapTests {
         let projected = projectLinuxKeymap(loaded.keymap, diagnostics: [], path: "/config/keymap.conf")
         #expect(projected.openers?.first?.selectors == ["*.txt"])
     }
-    @Test("dropping a reserved override does not restore a shadowed Linux default")
+    @Test("dropping a reserved override restores the Linux default before resolving other overrides")
     func reservedOverrideRestoresDefault() throws {
         let loaded = try loadKeymap("""
         map ctrl+, new_session
@@ -40,8 +40,10 @@ struct LinuxKeymapTests {
 
         #expect(loaded.keymap.builtinOverrides[.newSession] == nil)
         #expect(loaded.keymap.builtinOverrides[.toggleSplit] == nil)
-        #expect(loaded.diagnostics.contains { $0.message.contains("new_session map skipped") })
-        #expect(loaded.diagnostics.contains { $0.message.contains("toggle_split map skipped") })
+        #expect(loaded.diagnostics == [
+            KeymapDiagnostic(line: 1, message: "chord 'ctrl+,' is a reserved shortcut; map skipped"),
+            KeymapDiagnostic(line: 2, message: "chord conflicts with built-in 'new_session'; map skipped"),
+        ])
     }
 
     @Test("restoring Open Directory cannot collide with another Linux default")
@@ -52,7 +54,9 @@ struct LinuxKeymapTests {
         #expect(loaded.keymap.builtinOverrides[.openDirectory] == nil)
         #expect(BuiltinAction.openDirectory.linuxDefaultChord == openDirectory)
         #expect(BuiltinAction.customCommandPalette.linuxDefaultChord == nil)
-        #expect(loaded.diagnostics.contains { $0.message.contains("open_directory map skipped") })
+        #expect(loaded.diagnostics == [
+            KeymapDiagnostic(line: 1, message: "chord 'ctrl+,' is a reserved shortcut; map skipped"),
+        ])
         let activeDefaults = BuiltinAction.allCases.compactMap(\.linuxDefaultChord)
         #expect(Set(activeDefaults).count == activeDefaults.count)
     }
