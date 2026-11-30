@@ -86,8 +86,11 @@ The package leaves activation to you.
 The installer creates missing profiles for detected agent executables and reports skipped agents.
 It keeps existing settings and other integrations such as herdr, saves the first version of each changed configuration file as `.bak`, and can be rerun safely.
 Same-named user-owned plugins and incompatible Codex TOML are reported as conflicts.
-Updates publish complete files and shared assets atomically. First backups are independent copies synced before a change.
-The CLI checks for edits before publishing. A save made between that check and the rename can race with the command.
+Updates publish complete files and shared assets atomically.
+First backups are independent copies synced before a change.
+An unusable backup path blocks the affected update or removal.
+The CLI checks for edits before replacing a file.
+An editor save made between that check and the replacement rename can be lost.
 
 Use `--only claude`, `--only codex`, `--only pi`, or `--only opencode` to activate an individual agent.
 Claude Code honors `CLAUDE_CONFIG_DIR`, Codex honors `CODEX_HOME`, Pi honors `PI_CODING_AGENT_DIR`, and OpenCode honors `OPENCODE_CONFIG_DIR` and `XDG_CONFIG_HOME`.
@@ -110,6 +113,8 @@ agtermctl integration uninstall hooks --only opencode
 ```
 
 Removal preserves other hooks, backups, and the shared agterm scripts that other installed agents may use.
+A shared asset refresh preserves backups inside the shared tree and keeps the corresponding plugins in their current installed or removed state.
+If a plugin changes just before removal, agterm restores the moved file or reports the sibling path where it was saved.
 OpenCode removal also checks the global v1 plugin directory because OpenCode v1 loads it alongside an override.
 Customized Pi and OpenCode plugins are kept and reported as conflicts.
 If agterm has already been removed, reinstall it to run the uninstall command or remove the entries by hand.
