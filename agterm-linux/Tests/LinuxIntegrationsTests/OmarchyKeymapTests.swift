@@ -2,6 +2,11 @@ import Foundation
 import Testing
 import agtermCore
 @testable import LinuxIntegrations
+#if canImport(Glibc)
+import Glibc
+#else
+import Darwin
+#endif
 
 @Suite("Omarchy keymap integration")
 struct OmarchyKeymapTests {
@@ -20,12 +25,79 @@ struct OmarchyKeymapTests {
         let edit = "# saved by the editor\n"
 
         #expect(throws: IntegrationServiceError.self) {
-            try IntegrationFilesystem.apply(operation, beforeMutation: {
+            try IntegrationFilesystem.apply(operation, keymapCheckpoint: { step in
+                guard step == .beforePublish else { return }
                 try edit.write(to: path, atomically: true, encoding: .utf8)
             })
         }
         #expect(try String(contentsOf: path, encoding: .utf8) == edit)
     }
+
+    @Test func omarchyKeymapBackupHasIndependentBytes() throws {
+        let fixture = try KeymapFixture()
+        let path = ConfigPaths.keymapPath(configDirectory: fixture.config)
+        let original = Data("# original\r\n# no trailing newline".utf8)
+        try FileManager.default.createDirectory(at: fixture.config, withIntermediateDirectories: false)
+        try original.write(to: path)
+        let editor = try FileHandle(forWritingTo: path)
+        defer { try? editor.close() }
+
+        let plan = try fixture.plan(install: true)
+        let backup = URL(fileURLWithPath: try #require(plan.steps.first?.path))
+        try #require(fixture.service.apply(plan).succeeded)
+        try editor.truncate(atOffset: 0)
+        try editor.write(contentsOf: Data("# editor save\n".utf8))
+
+        #expect(try Data(contentsOf: backup) == original)
+        #expect(try Data(contentsOf: path).suffix(original.count) == original)
+    }
+
+    #if compiler(>=6.3)
+    @Test(arguments: [true, false], KeymapWriteStep.allCases)
+    func omarchyKeymapRewriteSurvivesProcessDeath(install: Bool, step: KeymapWriteStep) async throws {
+        let fixture = try KeymapFixture()
+        let config = fixture.config
+        let path = ConfigPaths.keymapPath(configDirectory: config)
+        let fm = FileManager.default
+        try fm.createDirectory(at: config, withIntermediateDirectories: false)
+        try Data("# user keymap\r\nmap ctrl+shift+e new_session".utf8).write(to: path)
+        if !install { try #require(fixture.service.apply(fixture.plan(install: true)).succeeded) }
+        let old = try Data(contentsOf: path)
+        let plan = try fixture.plan(install: install)
+        guard case .editKeymap(let edit) = try #require(plan.operations.first) else {
+            Issue.record("Expected a keymap edit")
+            return
+        }
+        let new = Data(try #require(edit.contents).utf8)
+        let previousEntries = Set(try fm.contentsOfDirectory(atPath: config.path))
+        _ = try await #require(processExitsWith: .signal(SIGKILL)) { [config = config as URL, install = install as Bool, stepName = step.rawValue as String] in
+            let service = KeymapFixture.makeService(root: config.deletingLastPathComponent())
+            let plan = try service.planOmarchyKeymap(install: install, configDirectory: config)
+            guard let operation = plan.operations.first else { return }
+            _ = try IntegrationFilesystem.apply(operation, keymapCheckpoint: { checkpoint in
+                if checkpoint.rawValue == stepName {
+                    // Never let a pending signal advance to the next filesystem operation.
+                    guard kill(getpid(), SIGKILL) == 0 else { _exit(1) }
+                    while true { _ = pause() }
+                }
+            })
+        }
+
+        try #require(fm.fileExists(atPath: path.path))
+        let active = try Data(contentsOf: path)
+        #expect(active == (step == .published ? new : old))
+        let backups = try fm.contentsOfDirectory(atPath: config.path).filter {
+            $0.hasSuffix(".bak") && !previousEntries.contains($0)
+        }
+        if step == .backupStaged {
+            #expect(backups.isEmpty)
+        } else {
+            try #require(backups.count == 1)
+            let backup = config.appendingPathComponent(try #require(backups.first))
+            #expect(try Data(contentsOf: backup) == old)
+        }
+    }
+    #endif
 
     @Test func omarchyKeymapLegacyHeaderCanRemoveOnlyTheManagedBlock() throws {
         let fixture = try KeymapFixture()
@@ -93,6 +165,42 @@ struct OmarchyKeymapTests {
         #expect(!FileManager.default.fileExists(atPath: liveConfig.path))
         #expect(!FileManager.default.fileExists(atPath: debugConfig.path))
     }
+
+    @Test(arguments: [true, false])
+    func omarchyKeymapRetargetedDirectoryDuringApplyIsRefused(sharedTarget: Bool) throws {
+        let fixture = try KeymapFixture()
+        let first = fixture.root.appendingPathComponent("first")
+        let second = fixture.root.appendingPathComponent("second")
+        let fm = FileManager.default
+        for directory in [first, second] {
+            try fm.createDirectory(at: directory, withIntermediateDirectories: false)
+        }
+        try fm.createSymbolicLink(at: fixture.config, withDestinationURL: first)
+        let firstKeymap = ConfigPaths.keymapPath(configDirectory: first)
+        let secondKeymap = ConfigPaths.keymapPath(configDirectory: second)
+        let original = Data("# identical keymaps\n".utf8)
+        if sharedTarget {
+            let target = fixture.root.appendingPathComponent("shared-keymap.conf")
+            try original.write(to: target)
+            for keymap in [firstKeymap, secondKeymap] {
+                try fm.createSymbolicLink(at: keymap, withDestinationURL: target)
+            }
+        } else {
+            for keymap in [firstKeymap, secondKeymap] { try original.write(to: keymap) }
+        }
+        let plan = try fixture.plan(install: true)
+        let operation = try #require(plan.operations.first)
+
+        #expect(throws: IntegrationServiceError.self) {
+            try IntegrationFilesystem.apply(operation, keymapCheckpoint: { step in
+                guard step == .backupPublished else { return }
+                try fm.removeItem(at: fixture.config)
+                try fm.createSymbolicLink(at: fixture.config, withDestinationURL: second)
+            })
+        }
+        #expect(try Data(contentsOf: firstKeymap) == original)
+        #expect(try Data(contentsOf: secondKeymap) == original)
+    }
 }
 
 private final class KeymapFixture {
@@ -103,15 +211,19 @@ private final class KeymapFixture {
     init() throws {
         root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         config = root.appendingPathComponent("config", isDirectory: true)
+        service = Self.makeService(root: root)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+    }
+
+    static func makeService(root: URL) -> IntegrationService {
         let checkout = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
-        service = IntegrationService(environment: IntegrationEnvironment(
+        return IntegrationService(environment: IntegrationEnvironment(
             homeDirectory: root,
             executableURL: root.appendingPathComponent("agtermctl-linux"),
             pathDirectories: [],
             resourceRoot: checkout.appendingPathComponent("packaging/linux")
         ))
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
     }
 
     deinit { try? FileManager.default.removeItem(at: root) }

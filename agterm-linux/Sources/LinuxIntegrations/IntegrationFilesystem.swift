@@ -6,6 +6,10 @@ import Glibc
 import Darwin
 #endif
 
+enum KeymapWriteStep: String, CaseIterable {
+    case backupStaged, backupPublished, beforePublish, published
+}
+
 enum IntegrationFilesystem {
     static func validate(_ operation: IntegrationOperation) throws {
         switch operation {
@@ -227,7 +231,7 @@ enum IntegrationFilesystem {
     /// staging copies through `installCopy` so neither arm can preserve source ownership. Both seams are
     /// defaulted closures of the same type, so pass either one as a *labeled* argument — an unlabeled
     /// trailing closure binds by declaration order, and the compiler warns about neither choice.
-    /// `beforeMutation` lets keymap tests save after the last content check.
+    /// `keymapCheckpoint` lets tests interrupt a keymap edit between filesystem operations.
     static func apply(
         _ operation: IntegrationOperation,
         moveItem: (URL, URL) throws -> Void = { source, destination in
@@ -236,7 +240,7 @@ enum IntegrationFilesystem {
         copyTree: (URL, URL) throws -> Void = { source, destination in
             try IntegrationFilesystem.installCopy(from: source, to: destination)
         },
-        beforeMutation: () throws -> Void = {}
+        keymapCheckpoint: (KeymapWriteStep) throws -> Void = { _ in }
     ) throws -> IntegrationOperationResult {
         switch operation {
         case .validate(let path, let expected):
@@ -288,7 +292,7 @@ enum IntegrationFilesystem {
                                               message: "installed bundled resources")
 
         case .editKeymap(let edit):
-            try applyKeymapEdit(edit, beforeMutation: beforeMutation)
+            try applyKeymapEdit(edit, checkpoint: keymapCheckpoint)
             if edit.contents == nil {
                 return IntegrationOperationResult(action: "Remove", path: edit.path.path, success: true,
                                                   message: "removed profile-only keymap with backup")
@@ -377,92 +381,96 @@ enum IntegrationFilesystem {
         guard fingerprint(url) == expected else { throw IntegrationServiceError.stalePlan(url.path) }
     }
 
-    // The C3 write guard checks resolution as well as content, so aliases with identical leaf
-    // fingerprints still invalidate a plan when they point somewhere else.
-    private static func validateKeymapTarget(_ edit: KeymapFileEdit) throws {
-        guard resolvedWriteTarget(edit.path).path == edit.target.path else {
+    private static func validateKeymapSource(_ edit: KeymapFileEdit) throws {
+        if edit.path.path != edit.target.path { try check(edit.path, expected: edit.expectedPath) }
+        try check(edit.target, expected: edit.expectedTarget)
+        guard resolvedDirectoryTarget(edit.path.deletingLastPathComponent()).path == edit.directoryTarget.path,
+              resolvedWriteTarget(edit.path).path == edit.target.path else {
             throw IntegrationServiceError.stalePlan(edit.path.path)
         }
     }
 
     private static func validateKeymapEdit(_ edit: KeymapFileEdit) throws {
-        try validateKeymapTarget(edit)
-        try check(edit.path, expected: edit.expectedPath)
-        try check(edit.target, expected: edit.expectedTarget)
         if edit.expectedTarget != .missing { try check(edit.backup, expected: .missing) }
+        try validateKeymapSource(edit)
     }
 
-    private static func applyKeymapEdit(_ edit: KeymapFileEdit, beforeMutation: () throws -> Void) throws {
+    private static func applyKeymapEdit(_ edit: KeymapFileEdit, checkpoint: (KeymapWriteStep) throws -> Void) throws {
         let fm = FileManager.default
         let target = edit.target
         try validateKeymapEdit(edit)
-        let fresh = edit.expectedTarget == .missing
-        let attributes = fresh ? nil : try fm.attributesOfItem(atPath: target.path)
         let parent = target.deletingLastPathComponent()
-        try fm.createDirectory(at: parent, withIntermediateDirectories: true)
-        let staging = parent.appendingPathComponent(".agterm-keymap-\(UUID().uuidString)", isDirectory: true)
-        try fm.createDirectory(at: staging, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        var preserveStaging = false
-        defer { if !preserveStaging { try? fm.removeItem(at: staging) } }
-        let replacement = staging.appendingPathComponent("replacement")
-        if let contents = edit.contents { try stageText(contents, at: replacement, attributes: attributes) }
-        try validateKeymapEdit(edit)
-        try beforeMutation()
-        try validateKeymapTarget(edit)
-
-        if fresh {
-            try publishExclusive(replacement, to: target)
+        guard let contents = edit.contents else {
+            try checkpoint(.beforePublish)
+            try validateKeymapEdit(edit)
+            try renameKeymapFile(target, to: edit.backup)
+            try checkpoint(.published)
+            try syncKeymapDirectory(parent)
             return
         }
 
-        // Publish a recovery copy before moving the destination. Then capture and verify the
-        // entry that is actually present, since an editor could have saved after the backup.
-        try publishExclusive(target, to: edit.backup)
-        let previous = staging.appendingPathComponent("previous")
-        guard rename(target.path, previous.path) == 0 else { throw posixWriteError() }
-        do {
-            try check(previous, expected: edit.expectedTarget)
-            try check(edit.backup, expected: edit.expectedTarget)
-            if edit.contents != nil { try publishExclusive(replacement, to: target) }
-        } catch let editError {
-            do {
-                try publishExclusive(previous, to: target)
-            } catch let rollbackError {
-                preserveStaging = true
-                throw IntegrationServiceError.rollbackFailed(
-                    destination: target.path, backup: previous.path,
-                    detail: "keymap update failed: \(editError.localizedDescription); "
-                        + "rollback failed: \(rollbackError.localizedDescription)"
-                )
+        let attributes: [FileAttributeKey: Any]?
+        if edit.expectedTarget == .missing {
+            attributes = nil
+            try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+        } else {
+            let existing = try Data(contentsOf: target)
+            guard fingerprint(target, contents: existing) == edit.expectedTarget else {
+                throw IntegrationServiceError.stalePlan(edit.path.path)
             }
-            throw editError
+            attributes = try fm.attributesOfItem(atPath: target.path)
+            try writeKeymapBytes(existing, to: edit.backup, attributes: attributes) {
+                try checkpoint(.backupStaged)
+                try validateKeymapEdit(edit)
+            }
+            try checkpoint(.backupPublished)
+            try syncKeymapDirectory(parent)
         }
+
+        try writeKeymapBytes(Data(contents.utf8), to: target, attributes: attributes) {
+            try checkpoint(.beforePublish)
+            try validateKeymapSource(edit)
+        }
+        try checkpoint(.published)
+        try syncKeymapDirectory(parent)
     }
 
-    // Staging and no-clobber publication use the same primitives as C3's Claude settings writes.
-    private static func stageText(_ text: String, at url: URL, attributes: [FileAttributeKey: Any]?) throws {
+    private static func writeKeymapBytes(_ bytes: Data, to destination: URL, attributes: [FileAttributeKey: Any]?,
+                                         beforeRename: () throws -> Void) throws {
         if let attributes, (attributes[.ownerAccountID] as? NSNumber)?.uint32Value != geteuid() {
             throw IntegrationServiceError.conflicts(["The keymap must be owned by the user running agtermctl."])
         }
-        let fd = open(url.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+        let staged = destination.deletingLastPathComponent().appendingPathComponent(".agterm-keymap-\(UUID().uuidString)")
+        let fd = open(staged.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw posixWriteError() }
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         defer { try? handle.close() }
-        try handle.write(contentsOf: Data(text.utf8))
-        if let group = (attributes?[.groupOwnerAccountID] as? NSNumber)?.uint32Value,
-           fchown(fd, uid_t.max, group) != 0 {
-            throw posixWriteError()
+        do {
+            try handle.write(contentsOf: bytes)
+            if let group = (attributes?[.groupOwnerAccountID] as? NSNumber)?.uint32Value,
+               fchown(fd, uid_t.max, group) != 0 {
+                throw posixWriteError()
+            }
+            let mode = (attributes?[.posixPermissions] as? NSNumber)?.uint16Value ?? 0o600
+            guard fchmod(fd, mode_t(mode)) == 0 else { throw posixWriteError() }
+            try handle.synchronize()
+            try beforeRename()
+            try renameKeymapFile(staged, to: destination)
+        } catch {
+            try? FileManager.default.removeItem(at: staged)
+            throw error
         }
-        let mode = (attributes?[.posixPermissions] as? NSNumber)?.uint16Value ?? 0o600
-        guard fchmod(fd, mode_t(mode)) == 0 else { throw posixWriteError() }
-        try handle.synchronize()
     }
 
-    private static func publishExclusive(_ source: URL, to destination: URL) throws {
-        guard linkat(AT_FDCWD, source.path, AT_FDCWD, destination.path, 0) == 0 else {
-            if errno == EEXIST { throw IntegrationServiceError.stalePlan(destination.path) }
-            throw posixWriteError()
-        }
+    private static func renameKeymapFile(_ source: URL, to destination: URL) throws {
+        guard rename(source.path, destination.path) == 0 else { throw posixWriteError() }
+    }
+
+    private static func syncKeymapDirectory(_ directory: URL) throws {
+        let fd = open(directory.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard fd >= 0 else { throw posixWriteError() }
+        defer { _ = close(fd) }
+        guard fsync(fd) == 0 else { throw posixWriteError() }
     }
 
     private static func posixWriteError() -> POSIXError {

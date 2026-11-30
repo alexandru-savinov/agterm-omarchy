@@ -186,6 +186,7 @@ enum IntegrationOperation: Sendable {
 struct KeymapFileEdit: Sendable {
     let path: URL
     let target: URL
+    let directoryTarget: URL
     let expectedPath: FileFingerprint
     let expectedTarget: FileFingerprint
     let backup: URL

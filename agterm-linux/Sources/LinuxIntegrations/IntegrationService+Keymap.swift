@@ -11,6 +11,8 @@ public extension IntegrationService {
 extension IntegrationService {
     func planOmarchyKeymap(install: Bool, configDirectory: URL? = nil, liveDirectory: URL) throws -> IntegrationPlan {
         let path = ConfigPaths.keymapPath(configDirectory: configDirectory ?? keymapConfigDirectory(liveDirectory))
+        let directory = path.deletingLastPathComponent()
+        let directoryTarget = IntegrationFilesystem.resolvedDirectoryTarget(directory)
         let target = IntegrationFilesystem.resolvedWriteTarget(path)
         let type = IntegrationFilesystem.itemType(path)
         let targetType = IntegrationFilesystem.itemType(target)
@@ -35,7 +37,8 @@ extension IntegrationService {
             expectedTarget = .missing
             existing = nil
         }
-        guard IntegrationFilesystem.resolvedWriteTarget(path).path == target.path,
+        guard IntegrationFilesystem.resolvedDirectoryTarget(directory).path == directoryTarget.path,
+              IntegrationFilesystem.resolvedWriteTarget(path).path == target.path,
               isLink || expectedPath == expectedTarget,
               IntegrationFilesystem.fingerprint(target) == expectedTarget else {
             throw IntegrationServiceError.stalePlan(path.path)
@@ -80,7 +83,8 @@ extension IntegrationService {
         }
         steps.append(IntegrationPlanStep(action: action, path: path.path, detail: "Apply the change on keymap reload."))
         let operation = IntegrationOperation.editKeymap(KeymapFileEdit(
-            path: path, target: target, expectedPath: expectedPath, expectedTarget: expectedTarget,
+            path: path, target: target, directoryTarget: directoryTarget,
+            expectedPath: expectedPath, expectedTarget: expectedTarget,
             backup: backup, contents: contents
         ))
         return IntegrationPlan(kind: .keymap, steps: steps, operations: [operation])
