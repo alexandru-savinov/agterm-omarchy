@@ -188,7 +188,7 @@ enum IntegrationOperation: Sendable {
     case validate(path: String, expected: FileFingerprint)
     case replaceDirectory(source: String, destination: String, displayPath: String,
                           expectedSource: FileFingerprint, expectedDestination: FileFingerprint,
-                          expectedDisplayPath: FileFingerprint, bakedCLI: String?)
+                          expectedDisplayPath: FileFingerprint, bakedCLI: String?, hookPaths: [HookAssetPath] = [])
     case writeText(path: String, target: String, contents: String, backup: Bool,
                    expectedPath: FileFingerprint, expectedTarget: FileFingerprint,
                    expectedBackup: FileFingerprint?, protectedWrite: Bool = false)
@@ -198,6 +198,11 @@ enum IntegrationOperation: Sendable {
                   expectedTarget: FileFingerprint)
     case symlink(path: String, target: String, expectedPath: FileFingerprint,
                  expectedTarget: FileFingerprint)
+}
+
+struct HookAssetPath: Sendable {
+    let url: URL
+    var pluginRelativePath: String?
 }
 
 struct FileFingerprint: Equatable, Sendable {

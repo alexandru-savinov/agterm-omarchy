@@ -278,6 +278,28 @@ extension IntegrationService {
         return IntegrationFilesystem.hookDirectoryIsManaged(source: source, destination: destination)
     }
 
+    private var agentHookPaths: [HookAssetPath] {
+        let claude = environment.claudeSettingsFile
+        let codex = environment.codexSettingsFile
+        let shellPaths = [".zshrc", ".bashrc", ".config/fish/config.fish"].map { environment.homeDirectory.appendingPathComponent($0) }
+        let codexProfile = codex.deletingLastPathComponent()
+        let settings = [claude, codex, codexProfile.appendingPathComponent("hooks.json")]
+        let profiles = [claude.deletingLastPathComponent(), codexProfile, environment.piAgentDirectory]
+        var paths = (settings + profiles + shellPaths).map { HookAssetPath(url: $0) }
+        paths.append(HookAssetPath(url: environment.piExtensionFile, pluginRelativePath: AgentHooksInstall.piExtensionRelativePath))
+        let directories = [openCodeActivationDirectory, globalOpenCodeDirectory,
+                           environment.homeDirectory.appendingPathComponent(".config/opencode")].compactMap { $0 }
+        for directory in Set(directories.map(\.path)).sorted() {
+            paths.append(HookAssetPath(url: URL(fileURLWithPath: directory)))
+            for version in AgentHooksInstall.OpenCode.Version.allCases {
+                let path = AgentHooksInstall.OpenCode.pluginPath(configurationDirectory: directory, version: version)
+                paths.append(HookAssetPath(url: URL(fileURLWithPath: path),
+                                           pluginRelativePath: AgentHooksInstall.OpenCode.relativePath(version: version)))
+            }
+        }
+        return paths
+    }
+
     func appendHookAssets(source: URL, hooksCLI: URL, steps: inout [IntegrationPlanStep],
                           conflicts: inout [String], operations: inout [IntegrationOperation]) -> Bool {
         let displayDestination = environment.hooksDirectory
@@ -288,6 +310,11 @@ extension IntegrationService {
            hookDirectoryIsSafe(source: source, destination: destination) {
             if !IntegrationFilesystem.directoryMatches(source: source, destination: destination,
                                                        bakedCLI: bakedCLI) {
+                let paths = agentHookPaths + [HookAssetPath(url: hooksCLI)]
+                if let conflict = IntegrationFilesystem.hookAssetAliasConflict(destination: destination.path, paths: paths) {
+                    conflicts.append(conflict)
+                    return false
+                }
                 let exists = FileManager.default.fileExists(atPath: destination.path)
                 let action = exists ? "Replace" : "Install"
                 operations.append(.replaceDirectory(
@@ -297,7 +324,8 @@ extension IntegrationService {
                     expectedSource: IntegrationFilesystem.fingerprint(source),
                     expectedDestination: IntegrationFilesystem.fingerprint(destination),
                     expectedDisplayPath: IntegrationFilesystem.fingerprint(displayDestination),
-                    bakedCLI: bakedCLI
+                    bakedCLI: bakedCLI,
+                    hookPaths: paths
                 ))
                 var detail = "Copy the bundled lifecycle scripts from \(source.path)."
                 if displayDestination.path != destination.path {

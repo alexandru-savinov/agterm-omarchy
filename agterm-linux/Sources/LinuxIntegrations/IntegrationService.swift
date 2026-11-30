@@ -51,7 +51,7 @@ private extension IntegrationOperation {
     var actionAndPath: (String, String) {
         switch self {
         case .validate(let path, _): return ("Verify", path)
-        case .replaceDirectory(_, let destination, _, _, _, _, _): return ("Copy", destination)
+        case .replaceDirectory(_, let destination, _, _, _, _, _, _): return ("Copy", destination)
         case .writeText(let path, _, _, _, _, _, _, _): return ("Write", path)
         case .removeFile(let path, _, _, _): return ("Remove", path)
         case .copyFile(_, let path, _, _, _, _): return ("Copy", path)

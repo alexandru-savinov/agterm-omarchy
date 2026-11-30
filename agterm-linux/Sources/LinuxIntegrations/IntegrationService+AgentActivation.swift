@@ -173,7 +173,7 @@ private extension IntegrationService {
         var seenAssets: Set<String> = []
         return operations.filter { operation in
             switch operation {
-            case .replaceDirectory(_, let path, _, _, _, _, _), .validate(let path, _):
+            case .replaceDirectory(_, let path, _, _, _, _, _, _), .validate(let path, _):
                 return seenAssets.insert(path).inserted
             default: return true
             }

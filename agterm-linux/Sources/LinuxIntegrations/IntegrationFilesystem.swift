@@ -10,16 +10,20 @@ enum IntegrationFilesystem {
     private static let legacyCodexNotifier = "codex-notify.sh"
     private static let hookPluginPaths = [AgentHooksInstall.piExtensionRelativePath]
         + AgentHooksInstall.OpenCode.Version.allCases.map { AgentHooksInstall.OpenCode.relativePath(version: $0) }
+    private static let hookPluginEntries = Set(hookPluginPaths.flatMap { [$0, AgentHooksInstall.backupPath(for: $0)] })
 
     static func validate(_ operation: IntegrationOperation) throws {
         switch operation {
         case .validate(let path, let expected):
             try check(URL(fileURLWithPath: path), expected: expected)
         case .replaceDirectory(let source, let destination, let displayPath, let expectedSource,
-                               let expectedDestination, let expectedDisplayPath, _):
+                               let expectedDestination, let expectedDisplayPath, _, let hookPaths):
             try check(URL(fileURLWithPath: source, isDirectory: true), expected: expectedSource)
             try check(URL(fileURLWithPath: destination, isDirectory: true), expected: expectedDestination)
             try check(URL(fileURLWithPath: displayPath, isDirectory: true), expected: expectedDisplayPath)
+            if let conflict = hookAssetAliasConflict(destination: destination, paths: hookPaths) {
+                throw IntegrationServiceError.conflicts([conflict])
+            }
         case .writeText(let path, let target, _, _, let expectedPath, let expectedTarget,
                         let expectedBackup, let protectedWrite):
             try validateWrite((path, expectedPath), (target, expectedTarget), expectedBackup,
@@ -127,20 +131,16 @@ enum IntegrationFilesystem {
         guard itemType(source) == .typeDirectory, itemType(destination) == .typeDirectory,
               var sourceEntries = try? fm.subpathsOfDirectory(atPath: source.path).sorted(),
               var destinationEntries = try? fm.subpathsOfDirectory(atPath: destination.path).sorted() else { return false }
-        var preservedPlugins: [String] = []
         if bakedCLI != nil {
-            preservedPlugins = pluginsWithBackups(in: destination)
-            for plugin in preservedPlugins {
-                destinationEntries.removeAll { $0 == AgentHooksInstall.backupPath(for: plugin) }
-                if !destinationEntries.contains(plugin) { sourceEntries.removeAll { $0 == plugin } }
-            }
+            sourceEntries.removeAll(where: hookPluginEntries.contains)
+            destinationEntries.removeAll(where: hookPluginEntries.contains)
         }
         if bakedCLI != nil, !sourceEntries.contains(legacyCodexNotifier), managedLegacyCodexNotifier(in: destination) != nil {
             destinationEntries.removeAll { $0 == legacyCodexNotifier }
         }
         guard sourceEntries == destinationEntries else { return false }
 
-        for relative in sourceEntries where !preservedPlugins.contains(relative) {
+        for relative in sourceEntries {
             let sourceItem = source.appendingPathComponent(relative)
             let destinationItem = destination.appendingPathComponent(relative)
             guard itemType(sourceItem) == itemType(destinationItem),
@@ -170,20 +170,22 @@ enum IntegrationFilesystem {
         }
         if destinationEntries.isEmpty { return true }
         let allowed = Set(sourceEntries)
-        let pluginBackups = Set(hookPluginPaths.filter { allowed.contains($0) }.map { AgentHooksInstall.backupPath(for: $0) })
         for relative in destinationEntries {
             let item = destination.appendingPathComponent(relative)
-            if relative.hasSuffix(".bak") {
-                // Recognized backup paths are user data carried through a refresh, regardless of contents.
-                guard pluginBackups.contains(relative), itemType(item) == .typeRegular else { return false }
+            if hookPluginEntries.contains(relative) {
+                // The agent installer owns these files. Refresh can carry any regular file here unchanged.
+                guard itemType(item) == .typeRegular else { return false }
                 continue
             }
+            if relative.hasSuffix(".bak") {
+                return false
+            }
             if !allowed.contains(relative) {
-                // Older agterm releases may leave a retired script behind (for example v0.11's
-                // codex-notify.sh). Accept only regular text files carrying the durable package marker;
-                // arbitrary extra content still makes the directory a protected conflict.
+                // A marker in a profile file does not make it a retired script. Also recognize the
+                // legacy Codex filename so its existing preservation rule still applies.
                 guard itemType(item) == .typeRegular,
                       let text = try? String(contentsOf: item, encoding: .utf8),
+                      relative == legacyCodexNotifier || text.hasPrefix("#!"),
                       text.localizedCaseInsensitiveContains("agterm-agent-status") else { return false }
                 continue
             }
@@ -195,23 +197,31 @@ enum IntegrationFilesystem {
         return true
     }
 
-    private static func pluginsWithBackups(in directory: URL) -> [String] {
-        hookPluginPaths.filter {
-            itemType(directory.appendingPathComponent(AgentHooksInstall.backupPath(for: $0))) == .typeRegular
+    static func hookAssetAliasConflict(destination: String, paths: [HookAssetPath]) -> String? {
+        for path in paths {
+            let target = resolvedWriteTarget(path.url).path
+            guard target == destination || target.hasPrefix(destination + "/") else { continue }
+            if let plugin = path.pluginRelativePath, target == destination + "/" + plugin { continue }
+            return "\(path.url.path) resolves to \(target) inside the shared hooks directory. Move it or change its alias before refreshing hooks."
         }
+        return nil
     }
 
     private static func carryPluginState(from current: URL, to staged: URL) throws {
         let fm = FileManager.default
-        for plugin in pluginsWithBackups(in: current) {
-            let stagedPlugin = staged.appendingPathComponent(plugin)
-            guard itemType(stagedPlugin) == .typeRegular else { throw IntegrationServiceError.stalePlan(current.path) }
-            try fm.removeItem(at: stagedPlugin)
-            // An aliased profile can install or remove this entry independently of the shared scripts.
-            let currentPlugin = current.appendingPathComponent(plugin)
-            if itemType(currentPlugin) != nil { try fm.copyItem(at: currentPlugin, to: stagedPlugin) }
-            let backup = AgentHooksInstall.backupPath(for: plugin)
-            try fm.copyItem(at: current.appendingPathComponent(backup), to: staged.appendingPathComponent(backup))
+        // Profile aliases can point to these paths, including an absent plugin awaiting installation.
+        for relative in hookPluginEntries.sorted() {
+            let stagedFile = staged.appendingPathComponent(relative)
+            if itemType(stagedFile) != nil {
+                guard itemType(stagedFile) == .typeRegular else { throw IntegrationServiceError.stalePlan(stagedFile.path) }
+                try fm.removeItem(at: stagedFile)
+            }
+            let currentFile = current.appendingPathComponent(relative)
+            if itemType(currentFile) != nil {
+                guard itemType(currentFile) == .typeRegular else { throw IntegrationServiceError.stalePlan(currentFile.path) }
+                try fm.createDirectory(at: stagedFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try fm.copyItem(at: currentFile, to: stagedFile)
+            }
         }
     }
 
@@ -290,7 +300,7 @@ enum IntegrationFilesystem {
             try check(URL(fileURLWithPath: path), expected: expected)
             return IntegrationOperationResult(action: "Verify", path: path, success: true,
                                               message: "previewed path is unchanged")
-        case .replaceDirectory(let sourcePath, let destinationPath, _, _, let expected, _, let bakedCLI):
+        case .replaceDirectory(let sourcePath, let destinationPath, _, _, let expected, _, let bakedCLI, _):
             let source = URL(fileURLWithPath: sourcePath, isDirectory: true)
             let destination = URL(fileURLWithPath: destinationPath, isDirectory: true)
             try validate(operation)
@@ -425,7 +435,7 @@ enum IntegrationFilesystem {
         published = true
         try directory.syncPublication(checkpoint: checkpoint)
         if mode == .exchange {
-            if case .replaceDirectory(_, _, _, _, let expected, _, .some) = operation,
+            if case .replaceDirectory(_, _, _, _, let expected, _, .some, _) = operation,
                fingerprint(staged) != expected {
                 throw IntegrationServiceError.conflicts([
                     "\(destination.path) changed during refresh. The displaced directory was kept at \(staged.path)."
