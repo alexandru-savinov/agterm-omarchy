@@ -74,4 +74,7 @@ The recipe rejects project paths containing ASCII control characters before crea
 
 Each agterm session has one primary pane and one optional split.
 Use the sidebar to switch between the editor and shell, the agents, and the diff watcher.
-Each invocation creates fresh rows. If a control call fails, rows already created stay open.
+Each invocation creates fresh rows.
+If a control call fails, the recipe tries to reselect the invoking session and leaves any surviving rows open.
+A short-lived command can exit and close its row before the recipe can split or select it.
+If that happens, the recipe warns and continues opening the remaining rows, skipping the unavailable split or selection.

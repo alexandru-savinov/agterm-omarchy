@@ -19,8 +19,39 @@ _agterm_omarchy_check_cwd() {
     fi
 }
 
-_agterm_omarchy_ctl() {
+_agterm_omarchy_request() {
     "${AGTERMCTL:-agtermctl}" "$@" --window "$AGTERM_WINDOW_ID" --socket "$AGTERM_SOCKET"
+}
+
+_agterm_omarchy_restore() {
+    _agterm_omarchy_request session select --target "$AGTERM_SESSION_ID" >/dev/null 2>&1 || true
+    return "$1"
+}
+
+_agterm_omarchy_ctl() {
+    _agterm_omarchy_request "$@" || _agterm_omarchy_restore "$?"
+}
+
+_agterm_omarchy_row_ctl() {
+    local action=$1 target=$2 error exit_status
+    shift 2
+    [[ -n $target ]] || return 0
+    if error=$(_agterm_omarchy_request session "$action" "$@" --target "$target" 2>&1 >/dev/null); then
+        [[ -z $error ]] || printf '%s\n' "$error" >&2
+        printf '%s\n' "$target"
+        return
+    else
+        exit_status=$?
+    fi
+    if [[ $exit_status == 1 && ( $error == "error: no such session: $target" || $error == 'error: no such session' ) ]]; then
+        printf 'Session %s closed before the preset could %s it.\n' "$target" "$action" >&2
+        if [[ $action == select ]]; then
+            _agterm_omarchy_restore 0
+        fi
+    else
+        [[ -z $error ]] || printf '%s\n' "$error" >&2
+        _agterm_omarchy_restore "$exit_status"
+    fi
 }
 
 _agterm_omarchy_quote() {
@@ -69,13 +100,20 @@ _agterm_omarchy_layout() {
     local directory=$1 project=${1##*/} editor
     editor=$(_agterm_omarchy_new "$directory" "Editor · ${project:-/}" "$2") || return
     shift 2
-    _agterm_omarchy_ctl session split on --axis horizontal --target "$editor" >/dev/null || return
-    _agterm_omarchy_ctl session focus primary --target "$editor" >/dev/null || return
+    # A blank result means the editor exited before splitting. The other rows can still open.
+    editor=$(_agterm_omarchy_row_ctl split "$editor" on --axis horizontal) || return
+    if [[ -n $editor ]]; then
+        _agterm_omarchy_ctl session focus primary --target "$editor" >/dev/null || return
+    fi
     while (( $# )); do
         _agterm_omarchy_new "$directory" "$1 · ${project:-/}" "$2" >/dev/null || return
         shift 2
     done
-    printf '%s\n' "$editor"
+    if [[ -n $editor ]]; then
+        printf '%s\n' "$editor"
+    else
+        _agterm_omarchy_restore 0
+    fi
 }
 
 _agterm_omarchy_dev() {
@@ -97,7 +135,7 @@ agterm_tdl() {
     _agterm_omarchy_context || return
     local editor
     editor=$(_agterm_omarchy_dev "$PWD" "$@") || return
-    _agterm_omarchy_ctl session select --target "$editor" >/dev/null
+    _agterm_omarchy_row_ctl select "$editor" >/dev/null
 }
 
 agterm_tds() {
@@ -108,7 +146,7 @@ agterm_tds() {
     _agterm_omarchy_context || return
     local editor
     editor=$(_agterm_omarchy_layout "$PWD" 'nvim .' Diff 'hunk diff --watch' OpenCode opencode) || return
-    _agterm_omarchy_ctl session select --target "$editor" >/dev/null
+    _agterm_omarchy_row_ctl select "$editor" >/dev/null
 }
 
 agterm_tdlm() (
@@ -120,7 +158,7 @@ agterm_tdlm() (
     # Enable globbing in this subshell and allow a directory with no child projects.
     if [[ -n ${ZSH_VERSION:-} ]]; then
         setopt glob
-        unsetopt nomatch globdots
+        unsetopt nomatch cshnullglob globdots
     else
         set +f
         shopt -u failglob dotglob
@@ -139,9 +177,7 @@ agterm_tdlm() (
         editor=$(_agterm_omarchy_dev "$directory" "$@") || return
         first=${first:-$editor}
     done
-    if [[ -n $first ]]; then
-        _agterm_omarchy_ctl session select --target "$first" >/dev/null
-    fi
+    _agterm_omarchy_row_ctl select "$first" >/dev/null
 )
 
 agterm_tsl() {
@@ -161,5 +197,5 @@ agterm_tsl() {
         session=$(_agterm_omarchy_new "$PWD" "Agent $((i + 1)) · ${project:-/}" "$line") || return
         first=${first:-$session}
     done
-    _agterm_omarchy_ctl session select --target "$first" >/dev/null
+    _agterm_omarchy_row_ctl select "$first" >/dev/null
 }
