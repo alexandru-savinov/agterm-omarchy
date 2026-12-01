@@ -48,17 +48,30 @@ def load_menu_legs(namespace):
 
 
 def accessible(role, name="", children=lambda: []):
-    return SimpleNamespace(name=name, get_name=lambda: name, get_role_name=lambda: role,
-                           get_child_count=lambda: len(children()),
-                           get_child_at_index=lambda index: children()[index])
+    node = SimpleNamespace(name=name, get_name=lambda: name, get_role_name=lambda: role,
+                           get_child_count=lambda: len(children()))
+    node.get_parent = lambda: getattr(node, "parent", None)
+
+    def child_at(index):
+        child = children()[index]
+        child.parent = node
+        return child
+
+    node.get_child_at_index = child_at
+    return node
 
 
 class Sidebar:
-    def __init__(self, menu_item, *, opens=True, close_session=True, target_top=108):
+    def __init__(self, menu_item, *, opens=True, close_session=True, target_top=108,
+                 menu_name=MENU_NAME, menu_role="panel", detached=False, action_role="push button"):
         self.menu_item = menu_item
         self.opens = opens
         self.close_session = close_session
         self.target_top = target_top
+        self.menu_name = menu_name
+        self.menu_role = menu_role
+        self.detached = detached
+        self.action_role = action_role
         self.clock = 0.0
         self.samples = 0
         self.probes = []
@@ -66,16 +79,26 @@ class Sidebar:
         self.activated = []
         self.menu_owner = None
         self.rows = {name: self.session_row(name) for name in (SESSION, NEIGHBOR)}
-        self.app = accessible("application", children=lambda: list(self.rows.values()))
+        self.window = accessible("frame", "Fixture", children=self.window_children)
+        self.app = accessible("application", children=lambda: [self.window])
+
+    def menu_children(self):
+        buttons = [accessible(self.action_role, "Close Session")] if self.close_session else []
+        if self.menu_item:
+            buttons.append(accessible(self.action_role, self.menu_item))
+        if self.menu_role is None:
+            return buttons
+        return [accessible(self.menu_role, self.menu_name, children=lambda: buttons)]
+
+    def window_children(self):
+        children = list(self.rows.values())
+        if self.detached and self.menu_owner is not None:
+            children.extend(self.menu_children())
+        return children
 
     def session_row(self, name):
         def children():
-            if self.menu_owner != name:
-                return []
-            buttons = [accessible("push button", "Close Session")] if self.close_session else []
-            if self.menu_item:
-                buttons.append(accessible("push button", self.menu_item))
-            return [accessible("panel", MENU_NAME, children=lambda: buttons)]
+            return self.menu_children() if self.menu_owner == name and not self.detached else []
 
         row = accessible("list item", name, children)
         row.get_component_iface = lambda: SimpleNamespace(get_extents=self.bounds)
@@ -158,6 +181,60 @@ class SessionMenuTests(unittest.TestCase):
             sidebar.run_leg(MOVE)
         self.assertEqual(sidebar.menu_owner, SESSION)
         self.assertEqual(str(error.exception), f"missing real GUI button: {MOVE}")
+        self.assertEqual(sidebar.activated, [])
+
+    def test_unnamed_popover_with_close_session_and_no_move_under_is_fatal(self):
+        sidebar = Sidebar(None, menu_name="", target_top=100)
+        with self.assertRaisesRegex(AssertionError, f"^missing real GUI button: {MOVE}$"):
+            sidebar.run_leg(MOVE)
+        self.assertEqual(sidebar.probes, [(0, 100)])
+        self.assertEqual(sidebar.dismissed, [])
+        self.assertEqual(sidebar.activated, [])
+
+    def test_unnamed_popover_without_actions_is_fatal(self):
+        for role, detached in (("panel", False), ("grouping", False), ("popover", True),
+                               ("menu", True), ("popup menu", True), ("window", True)):
+            with self.subTest(role=role, detached=detached):
+                sidebar = Sidebar(None, close_session=False, menu_name="", menu_role=role,
+                                  detached=detached, target_top=100)
+                with self.assertRaisesRegex(AssertionError, "^missing real GUI button: Close Session$"):
+                    sidebar.run_leg(MOVE)
+                self.assertEqual(sidebar.probes, [(0, 100)])
+                self.assertEqual(sidebar.dismissed, [])
+                self.assertEqual(sidebar.activated, [])
+
+    def test_context_action_without_a_popover_node_is_fatal(self):
+        for action in ("Close Session", "New Companion", CONVERT, "Duplicate Session"):
+            with self.subTest(action=action):
+                sidebar = Sidebar(action, close_session=False, menu_role=None, target_top=100)
+                missing = MOVE if action == "Close Session" else "Close Session"
+                with self.assertRaisesRegex(AssertionError, f"^missing real GUI button: {missing}$"):
+                    sidebar.run_leg(MOVE)
+                self.assertEqual(sidebar.probes, [(0, 100)])
+                self.assertEqual(sidebar.activated, [])
+
+    def test_plain_window_with_no_menu_or_actions_is_retryable(self):
+        sidebar = Sidebar(None, opens=False, close_session=False)
+        with self.assertRaisesRegex(AssertionError, f"^{MOVE_NOT_OPENED}$"):
+            sidebar.run_leg(MOVE)
+        self.assertEqual([dy for dy, _ in sidebar.probes], list(OFFSETS))
+        self.assertEqual(sidebar.activated, [])
+
+    def test_unnamed_popover_with_move_under_activates_it(self):
+        for role, detached in (("panel", False), ("popup menu", True), (None, False)):
+            with self.subTest(role=role, detached=detached):
+                sidebar = Sidebar(MOVE, menu_name="", menu_role=role, detached=detached, target_top=100,
+                                  action_role="menu item" if detached else "push button")
+                sidebar.run_leg(MOVE)
+                self.assertEqual(sidebar.probes, [(0, 100)])
+                self.assertEqual(sidebar.activated, [MOVE])
+
+    def test_observed_neighboring_popover_blocks_retry_after_all_offsets_miss(self):
+        sidebar = Sidebar(MOVE, menu_name="", target_top=140)
+        with self.assertRaisesRegex(AssertionError, "^Move Under… context menu opened outside the target row$"):
+            sidebar.run_leg(MOVE)
+        self.assertEqual([dy for dy, _ in sidebar.probes], list(OFFSETS))
+        self.assertEqual(sidebar.dismissed, [NEIGHBOR] * len(OFFSETS))
         self.assertEqual(sidebar.activated, [])
 
     def test_open_menu_missing_close_session_is_fatal_even_with_move_under(self):
