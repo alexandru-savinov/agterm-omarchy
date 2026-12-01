@@ -465,9 +465,8 @@ nonisolated private func iconResourceCandidates() -> [String] {
 
 /// GTK checks the configured theme before hicolor. Private hicolor icons cover names that can
 /// be missing from GTK's built-in resources, including when the configured theme is absent.
-@MainActor private func installAppIcons() {
-    guard let display = gdk_display_get_default() else { return }
-    let theme = gtk_icon_theme_get_for_display(display)
+@MainActor func installAppIcons(in iconTheme: OpaquePointer? = nil) {
+    guard let theme = iconTheme ?? gdk_display_get_default().flatMap({ gtk_icon_theme_get_for_display($0) }) else { return }
     for iconsDir in iconResourceCandidates() where FileManager.default.fileExists(atPath: iconsDir) {
         iconsDir.withCString { gtk_icon_theme_add_search_path(theme, $0) }
     }
