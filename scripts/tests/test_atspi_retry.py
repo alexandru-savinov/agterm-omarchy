@@ -22,7 +22,7 @@ retry = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(retry)
 
 COMMAND = ["test-scenario"]
-MENU_FAILURE = "missing real GUI button: Move to…"
+MENU_FAILURE = "missing real GUI button: Move Under…"
 
 
 def failed(command, message=MENU_FAILURE, kind="AssertionError", status=1):
@@ -82,6 +82,14 @@ class RetryTests(unittest.TestCase):
         self.assertIn("AT-SPI retry result: arch=aarch64 scenario=v0430-gui attempt=2/2 status=0", output)
         self.assertIn(f"first_status=1 assertion={MENU_FAILURE!r}", self.summary)
         self.assertIn("- AT-SPI retry result: arch=aarch64 scenario=v0430-gui attempt=2/2 status=0", self.summary)
+
+    def test_v0430_gui_does_not_retry_the_previous_menu_label(self):
+        status, paths, output = self.run_case([
+            failed(COMMAND, "missing real GUI button: Move to…"),
+        ])
+        self.assertEqual(status, (1, 0))
+        self.assertEqual(len(paths), 1)
+        self.assertNotIn("AT-SPI retry", output)
 
     def test_second_failure_is_final_even_if_retryable(self):
         status, paths, output = self.run_case([failed(COMMAND), failed(COMMAND)])

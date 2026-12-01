@@ -5,8 +5,55 @@ from pathlib import Path
 import subprocess
 import shlex
 
-from atspi_smoke import (activate, collect, launch, mouse_click, mouse_drag, press_x11_key, raw_control_json,
-                         sidebar_session_row, sidebar_session_row_label, stop, type_x11_text, wait_for, describe_tree)
+from atspi_smoke import (ABSOLUTE_DYS, Atspi, actionable, activate, collect, describe_tree, launch,
+                         mouse_drag, poll, press_escape, press_x11_key, raw_control_json, right_click,
+                         row_selected, sidebar_session_row, sidebar_session_row_label, stop,
+                         type_x11_text, wait_for)
+
+
+def open_session_menu(app, process_id, session_name):
+    def session_row():
+        return sidebar_session_row(app, session_name)
+
+    previous = None
+
+    def row_settled():
+        nonlocal previous
+        current = None
+        try:
+            row = session_row()
+            component = row.get_component_iface() if row else None
+            if component:
+                bounds = component.get_extents(Atspi.CoordType.WINDOW)
+                if bounds.width > 0 and bounds.height > 0:
+                    current = (bounds.x, bounds.y, bounds.width, bounds.height)
+        except Exception:
+            pass  # A row replaced during layout can disappear between lookup and sampling.
+        settled = current is not None and current == previous
+        previous = current
+        return settled
+
+    wait_for(row_settled, f"sidebar row {session_name!r} did not settle before opening its context menu")
+
+    def menu_visible():
+        return actionable(app, "Close Session")
+
+    def menu_on_session():
+        return menu_visible() and row_selected(app, session_name)
+
+    for dy in ABSOLUTE_DYS:
+        if menu_on_session():
+            return True
+        right_click(session_row, process_id, dy=dy)
+        if poll(menu_on_session, timeout=1):
+            return True
+        # An offset can hit a neighboring row and leave its menu over the next click.
+        if menu_visible():
+            if row_selected(app, session_name):
+                return True
+            press_escape(process_id)
+            wait_for(lambda: not menu_visible(), "stray session context menu did not close")
+    return False
 
 
 def verify_v0430_gui(env, state):
@@ -27,6 +74,13 @@ def verify_v0430_gui(env, state):
     def button(name):
         return wait_for(lambda: next((item for item in collect(app, name=name) if item.get_role_name() in ("push button", "toggle button", "button")), None),
                         "missing real GUI button: " + name)
+
+    def activate_session_menu_item(name):
+        # Keep the assertion signature when the entire popover is absent.
+        if not open_session_menu(app, process.pid, "GUI acceptance"):
+            print(f"GUI acceptance context menu did not open at offsets {ABSOLUTE_DYS}", flush=True)
+            raise AssertionError("missing real GUI button: " + name)
+        activate(button(name))
 
     def rendered_text():
         pieces = []
@@ -90,13 +144,11 @@ def verify_v0430_gui(env, state):
         request("session.overlay.close", identity)
 
         request("session.select", identity)
-        mouse_click(lambda: sidebar_session_row(app, "GUI acceptance"), process.pid, button="right")
-        activate(button("Convert to Companion"))
+        activate_session_menu_item("Convert to Companion")
         wait_for(lambda: row(identity).get("parent"), "row-menu conversion did not preserve and nest the running session")
         destination = request("session.new", args={"name": "GUI destination"})["id"]
         request("session.select", identity)
-        mouse_click(lambda: sidebar_session_row(app, "GUI acceptance"), process.pid, button="right")
-        activate(button("Move Under…"))
+        activate_session_menu_item("Move Under…")
         type_x11_text("GUI destination", process.pid)
         wait_for(lambda: collect(app, role="label", name="GUI destination"), "companion destination chooser missing")
         press_x11_key("Return", process.pid)
@@ -120,7 +172,6 @@ def verify_v0430_gui(env, state):
         request("theme.set", args={"name": "Catppuccin Mocha"})
         wait_for(lambda: collect(app, role="label", name="▤"), "folded marker disappeared in dark theme")
         def disclosure_has_contrast():
-            from gi.repository import Atspi
             from x11_capture import capture
             disclosure = collect(sidebar_session_row(app, destination_name), role="push button", name="Fold or unfold companions")[0]
             bounds = disclosure.get_component_iface().get_extents(Atspi.CoordType.WINDOW)
