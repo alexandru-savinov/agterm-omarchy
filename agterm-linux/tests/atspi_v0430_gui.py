@@ -179,7 +179,7 @@ def verify_v0430_gui(env, state):
             print(f"Move Under… context menu offsets tried: {ABSOLUTE_DYS}", flush=True)
             raise AssertionError("Move Under… context menu never opened after the bounded click probes")
         button("Close Session", menu, menu_item=True)
-        activate(button("Move Under…", menu, menu_item=True))
+        activate(button("Move Under…", menu))
         type_x11_text("GUI destination", process.pid)
         wait_for(lambda: collect(app, role="label", name="GUI destination"), "companion destination chooser missing")
         press_x11_key("Return", process.pid)

@@ -63,7 +63,8 @@ def accessible(role, name="", children=lambda: []):
 
 class Sidebar:
     def __init__(self, menu_item, *, opens=True, close_session=True, target_top=108,
-                 menu_name=MENU_NAME, menu_role="panel", detached=False, action_role="push button"):
+                 menu_name=MENU_NAME, menu_role="panel", detached=False,
+                 action_role="push button", close_role="push button"):
         self.menu_item = menu_item
         self.opens = opens
         self.close_session = close_session
@@ -72,6 +73,7 @@ class Sidebar:
         self.menu_role = menu_role
         self.detached = detached
         self.action_role = action_role
+        self.close_role = close_role
         self.clock = 0.0
         self.samples = 0
         self.probes = []
@@ -83,7 +85,7 @@ class Sidebar:
         self.app = accessible("application", children=lambda: [self.window])
 
     def menu_children(self):
-        buttons = [accessible(self.action_role, "Close Session")] if self.close_session else []
+        buttons = [accessible(self.close_role, "Close Session")] if self.close_session else []
         if self.menu_item:
             buttons.append(accessible(self.action_role, self.menu_item))
         if self.menu_role is None:
@@ -221,13 +223,23 @@ class SessionMenuTests(unittest.TestCase):
         self.assertEqual(sidebar.activated, [])
 
     def test_unnamed_popover_with_move_under_activates_it(self):
-        for role, detached in (("panel", False), ("popup menu", True), (None, False)):
-            with self.subTest(role=role, detached=detached):
+        for role, detached, action_role in (("panel", False, "push button"),
+                                            ("popup menu", True, "toggle button"),
+                                            (None, False, "button")):
+            with self.subTest(role=role, detached=detached, action_role=action_role):
                 sidebar = Sidebar(MOVE, menu_name="", menu_role=role, detached=detached, target_top=100,
-                                  action_role="menu item" if detached else "push button")
+                                  action_role=action_role, close_role="menu item" if detached else "push button")
                 sidebar.run_leg(MOVE)
                 self.assertEqual(sidebar.probes, [(0, 100)])
                 self.assertEqual(sidebar.activated, [MOVE])
+
+    def test_open_popover_with_move_under_menu_item_is_fatal(self):
+        sidebar = Sidebar(MOVE, target_top=100, action_role="menu item")
+        with self.assertRaisesRegex(AssertionError, f"^missing real GUI button: {MOVE}$"):
+            sidebar.run_leg(MOVE)
+        self.assertEqual(sidebar.menu_owner, SESSION)
+        self.assertEqual(sidebar.probes, [(0, 100)])
+        self.assertEqual(sidebar.activated, [])
 
     def test_observed_neighboring_popover_blocks_retry_after_all_offsets_miss(self):
         sidebar = Sidebar(MOVE, menu_name="", target_top=140)
