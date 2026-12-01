@@ -17,7 +17,7 @@ let gSurfaceQuarantine = LinuxSurfaceQuarantine<GhosttySurfaceQuarantineRecord>(
 
 extension GhosttySurface: LinuxEngineSurfaceOwner {
     /// Run on each creation, including a paced spawn that resumes after GtkGLArea's realize signal.
-    func prepareGLContext() -> OpaquePointer? {
+    func prepareGLContext(readVersion: (OpaquePointer) -> (Int32, Int32)?) -> OpaquePointer? {
         let area = GLA(glArea)
         if let error = gtk_gl_area_get_error(area) {
             reportGLContextFailure(message: error.pointee.message.map { String(cString: $0) })
@@ -31,13 +31,8 @@ extension GhosttySurface: LinuxEngineSurfaceOwner {
             }
             gtk_gl_area_make_current(area)
         }
-        if let failure = LinuxSurfaceGLContext.failure(owner: owner, current: gdk_gl_context_get_current(), readVersion: {
-            guard gdk_gl_context_get_api($0) == GDK_GL_API_GL else { return nil }
-            var major: Int32 = 0
-            var minor: Int32 = 0
-            guard agterm_get_current_gl_version(&major, &minor) != 0 else { return nil }
-            return (major, minor)
-        }) {
+        if let failure = LinuxSurfaceGLContext.failure(owner: owner, current: gdk_gl_context_get_current(),
+                                                       readVersion: readVersion) {
             reportGLContextFailure(message: failure)
             return nil
         }
@@ -46,6 +41,10 @@ extension GhosttySurface: LinuxEngineSurfaceOwner {
 
     func reportGLContextFailure(message: String?) {
         logRetainedGL(LinuxGdkPolicy.glContextErrorLine(message: message))
+        guard let controller else {
+            showSurfaceFailure(.glContext)
+            return
+        }
         // The window's content may still be under construction at realize time.
         runOnMain { [weak controller] in MainActor.assumeIsolated { controller?.showGLError() } }
     }
@@ -107,6 +106,14 @@ extension GhosttySurface: LinuxEngineSurfaceOwner {
     func dischargeEngineSurface() {
         if let surface { freeEngineSurface(surface) }
     }
+}
+
+func readDesktopGLVersion(_ owner: OpaquePointer) -> (Int32, Int32)? {
+    guard gdk_gl_context_get_api(owner) == GDK_GL_API_GL else { return nil }
+    var major: Int32 = 0
+    var minor: Int32 = 0
+    guard agterm_get_current_gl_version(&major, &minor) != 0 else { return nil }
+    return (major, minor)
 }
 
 /// The `destroy` signal, GTK's last hold on the wrapper.

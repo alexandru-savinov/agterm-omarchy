@@ -358,6 +358,11 @@ jobs:
       - name: GTK clipboard dialog disposal
         working-directory: agterm-linux
         run: AGTERM_GTK_TESTS=1 xvfb-run -a swift test --skip-build --filter ClipboardPromptGTKTests
+      - name: GTK OpenGL surface creation
+        working-directory: agterm-linux
+        run: >
+          AGTERM_GTK_TESTS=1 GDK_BACKEND=x11 LIBGL_ALWAYS_SOFTWARE=1
+          xvfb-run -a swift test --skip-build --filter LinuxSurfaceCreationGTKTests
       - name: GTK pending theme cancellation tests
         working-directory: agterm-linux
         run: |

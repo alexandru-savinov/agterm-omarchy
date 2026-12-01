@@ -107,7 +107,8 @@ paths:
 - Before creating a Linux surface, `GhosttySurface` makes its `GtkGLArea` context current and checks
   the current context and driver-reported desktop OpenGL version on the same thread.
   The host passes no `make_current` callback, so the validated context stays current into the embedded loader.
-  Missing, noncurrent, and pre-4.3 contexts take the existing GL failure path.
+  Missing, noncurrent, and pre-4.3 contexts leave the launch seed pending for exit capture.
+  The GL failure path shows a window-wide notice in managed windows and a surface-local notice in standalone terminals.
 - Linux frees every surface under its own retained GL context; no engine patch is involved.
   `ghostty_surface_free` reaches `renderer.deinit`, which deletes on whatever context is current: on the unfixed code that
   was GTK's on a session close, none after `closeQuick` unparented, and the replacement's in `replacePane`.
