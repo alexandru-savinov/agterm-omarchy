@@ -222,6 +222,19 @@ extension IntegrationService {
                 issue = status
             }
         }
+        if openCodeOptedOut {
+            if let issue {
+                return IntegrationItemStatus(kind: .opencodePlugin, state: issue.state, path: issue.path,
+                                             detail: "\(issue.detail) \(Self.openCodeOptOutDetail)")
+            }
+            guard !owned.isEmpty else {
+                return IntegrationItemStatus(kind: .opencodePlugin, state: .notInstalled, detail: Self.openCodeOptOutDetail)
+            }
+            let detail = "Managed OpenCode plugin files are present. Their compatibility with the current OpenCode major "
+                + "has not been verified. \(Self.openCodeOptOutDetail)"
+            return IntegrationItemStatus(kind: .opencodePlugin, state: .partial,
+                                         path: owned.compactMap(\.path).joined(separator: ", "), detail: detail)
+        }
         if owned.count > 1 {
             let detail = versions.allSatisfy { $0 == .v1 } ? Self.duplicateOpenCodeV1Detail
                 : "Multiple managed OpenCode plugin entrypoints were found. "
@@ -231,13 +244,12 @@ extension IntegrationService {
         }
         if let issue { return issue }
         guard let plugin = owned.first else {
-            let detail = openCodeOptedOut ? Self.openCodeOptOutDetail : "OpenCode's agterm lifecycle plugin is not installed."
-            return IntegrationItemStatus(kind: .opencodePlugin, state: .notInstalled, detail: detail)
+            return IntegrationItemStatus(kind: .opencodePlugin, state: .notInstalled,
+                                         detail: "OpenCode's agterm lifecycle plugin is not installed.")
         }
         let wrapper = openCodeWrapperStatus()
         let state = wrapper.state == .installed ? plugin.state : wrapper.state
-        let detail = [wrapper.state == .installed ? plugin.detail : wrapper.detail,
-                      openCodeOptedOut ? Self.openCodeOptOutDetail : nil].compactMap { $0 }.joined(separator: " ")
+        let detail = wrapper.state == .installed ? plugin.detail : wrapper.detail
         return IntegrationItemStatus(kind: .opencodePlugin, state: state, path: plugin.path, detail: detail)
     }
 

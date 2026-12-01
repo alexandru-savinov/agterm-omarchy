@@ -432,11 +432,32 @@ struct IntegrationCommandTests {
         #expect(try fixture.run(command).output.contains("OpenCode Plugin: Not installed"))
     }
 
+    @Test func openCodeEnableBacksUpTheMarkerEvenWhenAnUnrelatedBackupExists() throws {
+        let fixture = try CLIFixture()
+        let preference = fixture.home.appendingPathComponent(".config/agterm/opencode-hooks")
+        let backup = preference.appendingPathExtension("bak")
+        let skip = ["integration", "install", "hooks", "--only", "opencode", "--opencode-version", "skip"]
+        try #require(try fixture.run(skip).status == 0)
+        let contents = try Data(contentsOf: preference)
+        let unrelated = Data("unrelated backup\n".utf8)
+        try unrelated.write(to: backup)
+
+        let enabled = try fixture.run(["integration", "opencode", "enable"])
+        #expect(enabled.status == 0, Comment(rawValue: enabled.output + enabled.error))
+        #expect(!FileManager.default.fileExists(atPath: preference.path))
+        #expect(try Data(contentsOf: backup) == unrelated)
+        let siblings = try FileManager.default.contentsOfDirectory(
+            at: preference.deletingLastPathComponent(), includingPropertiesForKeys: nil)
+        let freshBackups = siblings.filter { $0.lastPathComponent.hasPrefix(backup.lastPathComponent + ".") }
+        #expect(try freshBackups.map { try Data(contentsOf: $0) } == [contents])
+    }
+
     @Test(arguments: [1, 2])
     func openCodeStatusTracksTheDetectedMajorAfterVersionChange(currentMajor: Int) throws {
         let fixture = try CLIFixture()
         let previousMajor = 3 - currentMajor
         let install = ["integration", "install", "hooks", "--only", "opencode"]
+        let skip = install + ["--opencode-version", "skip"]
         let status = ["integration", "status", "--json"]
         let profile = fixture.home.appendingPathComponent(".config/opencode/plugins")
         let entrypoints = [1: "agterm-status.js", 2: "agterm-v2/tui.js"]
@@ -447,7 +468,20 @@ struct IntegrationCommandTests {
         try #require(try fixture.run(install).status == 0)
         try #require(FileManager.default.fileExists(atPath: previous.path))
 
+        try #require(try fixture.run(skip).status == 0)
         try fixture.installAgent("opencode", script: "#!/bin/sh\necho \(currentMajor).1.0\n")
+        let optedOut = try fixture.run(status)
+        try #require(optedOut.status == 0)
+        let optedOutSnapshot = try JSONDecoder().decode(IntegrationSnapshot.self, from: Data(optedOut.output.utf8))
+        let optedOutStatus = try #require(optedOutSnapshot[.opencodePlugin])
+        #expect(optedOutStatus.state == .partial)
+        #expect(optedOutStatus.path == previous.path)
+        #expect(optedOutStatus.detail.contains("compatibility with the current OpenCode major has not been verified"))
+        #expect(optedOutStatus.detail.contains("opted out"))
+        try #require(try fixture.run(install).status == 0)
+        #expect(!FileManager.default.fileExists(atPath: current.path))
+        try #require(try fixture.run(["integration", "opencode", "enable"]).status == 0)
+
         let before = try fixture.run(status)
         try #require(before.status == 0)
         let beforeSnapshot = try JSONDecoder().decode(IntegrationSnapshot.self, from: Data(before.output.utf8))
@@ -462,6 +496,15 @@ struct IntegrationCommandTests {
         let afterSnapshot = try JSONDecoder().decode(IntegrationSnapshot.self, from: Data(after.output.utf8))
         #expect(afterSnapshot[.opencodePlugin]?.state == .installed)
         #expect(afterSnapshot[.opencodePlugin]?.path == current.path)
+
+        try #require(try fixture.run(skip).status == 0)
+        let both = try fixture.run(status)
+        try #require(both.status == 0)
+        let bothSnapshot = try JSONDecoder().decode(IntegrationSnapshot.self, from: Data(both.output.utf8))
+        let bothStatus = try #require(bothSnapshot[.opencodePlugin])
+        #expect(bothStatus.state == .partial)
+        #expect(bothStatus.path?.contains(previous.path) == true)
+        #expect(bothStatus.path?.contains(current.path) == true)
     }
 
     @Test("dry-run JSON previews without mutating HOME")

@@ -96,7 +96,7 @@ Use `--only claude`, `--only codex`, `--only pi`, or `--only opencode` to activa
 Claude Code honors `CLAUDE_CONFIG_DIR`, Codex honors `CODEX_HOME`, Pi honors `PI_CODING_AGENT_DIR`, and OpenCode honors `OPENCODE_CONFIG_DIR` and `XDG_CONFIG_HOME`.
 Pi accepts a local `file://` URL, and the OpenCode CLI integration treats an empty `OPENCODE_CONFIG_DIR` as unset.
 The CLI detects OpenCode on `PATH` or in `~/.local/bin` and uses its reported major.
-For Omarchy's mise shims, it looks up the installed binary with `mise which opencode` to avoid triggering a lazy install.
+The CLI and the GTK Integrations settings use `mise which opencode` for Omarchy's mise shims to avoid triggering a lazy install.
 If the probe fails and no fallback is available, the CLI reports the cause and skips OpenCode while continuing with the other agents.
 Use `--opencode-version v1` or `--opencode-version v2` as a fallback when detection is unavailable.
 The CLI requires that choice if detection is unavailable and the global and override directories contain different managed versions.
@@ -106,11 +106,13 @@ During a dry run, the CLI reads an existing entrypoint or uses the supplied fall
 To opt out of OpenCode while activating the other hooks, run `agtermctl integration install hooks --opencode-version skip`.
 Add `--only opencode` to save the choice without activating any other hooks.
 agterm saves the preference in `~/.config/agterm/opencode-hooks` and skips OpenCode detection and installation on later runs.
-Run `agtermctl integration opencode enable` to clear the preference, then run the hook install command when ready.
+Run `agtermctl integration opencode enable` to back up and clear the preference, then run the hook install command when ready.
+If a backup already exists, the command preserves it and saves the current preference under a fresh backup name.
 The preference controls future installs. To remove an existing plugin, use the uninstall command below.
 
 `integration status` uses the hook installer's version probe and profile selection when checking existing OpenCode plugins.
 It reports `Not installed` when the detected major's entrypoint is absent, even if a previous version left its plugin on disk.
+While opted out, status lists existing managed entrypoints and reports that their compatibility with the current OpenCode major is unverified.
 It reports duplicate managed v1 copies as a conflict and flags missing, unrecognized, or stale copies of the required `agterm-agent-status.sh` wrapper.
 After moving or reinstalling agterm, rerun hook installation to update a wrapper that still points to the removed `agtermctl`.
 If Codex hooks are disabled through `features.hooks` or its `features.codex_hooks` alias, or `hooks.json` already registers an agterm command, the CLI reports the setting or conflict for you to resolve.

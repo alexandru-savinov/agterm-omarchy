@@ -56,11 +56,15 @@ public extension IntegrationService {
             operations.append(.writeText(path: path.path, target: target.path, contents: contents, backup: false,
                                          expectedPath: .missing, expectedTarget: .missing, expectedBackup: nil, protectedWrite: true))
         } else {
-            let backup = try hookBackup(path: target, exists: true, steps: &steps,
-                                        detail: "Save the OpenCode hook preference.")
+            let backup = IntegrationFilesystem.backupURL(forTarget: target.path)
+            let backupName = IntegrationFilesystem.itemType(backup) == nil
+                ? backup.lastPathComponent : "\(backup.lastPathComponent).\(UUID().uuidString)"
+            let backupPath = target.deletingLastPathComponent().appendingPathComponent(backupName).path
+            steps.append(IntegrationPlanStep(action: "Backup", path: backupPath, detail: "Save the OpenCode hook preference."))
             steps.append(IntegrationPlanStep(action: "Remove", path: path.path, detail: "Allow future OpenCode hook installs."))
             let expected = IntegrationFilesystem.fingerprint(path, contents: Data(contents.utf8))
-            operations.append(.removeFile(path: path.path, target: target.path, expected: expected, expectedBackup: backup))
+            operations.append(.removeFile(path: path.path, target: target.path, expected: expected,
+                                          expectedBackup: .missing, freshBackupName: backupName))
         }
         return IntegrationPlan(kind: .hooks, steps: steps, operations: operations)
     }
@@ -138,7 +142,7 @@ extension IntegrationService {
         var detection = OpenCodeDetection(version: openCodeVersion, configurationDirectory: base,
                                           executableFound: executable != nil, versionProbeDeferred: !probeVersion)
         if probeVersion, let executable {
-            let probe = activationOpenCodeVersion(executable)
+            let probe = probeOpenCodeVersion(executable, environment: openCodeProbeEnvironment)
             detection.activationProbeFailure = probe.failure
             if let major = probe.major {
                 detection.version = AgentHooksInstall.OpenCode.Version(rawValue: "v" + major)
@@ -187,12 +191,14 @@ extension IntegrationService {
         }
     }
 
-    private func activationOpenCodeVersion(_ executable: URL) -> (major: String?, failure: String?) {
-        let resolved = executable.resolvingSymlinksInPath()
+    private func probeOpenCodeVersion(
+        _ executable: URL, environment: [String: String], directory: URL? = nil
+    ) -> (major: String?, failure: String?) {
+        let directory = directory ?? URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
         let binary: URL
-        if resolved.lastPathComponent == "mise" {
+        if let mise = miseLauncher(for: executable, path: environment["PATH"], directory: directory) {
             // Running the shim itself can install a lazy tool. Look up an existing binary first.
-            let lookup = activationOpenCodeProbe(resolved, arguments: ["which", "opencode"])
+            let lookup = runOpenCodeProbe(mise, arguments: ["which", "opencode"], environment: environment, directory: directory)
             let command = "opencode --version was skipped because mise which opencode"
             if let failure = lookup.failure {
                 let reason: OpenCodeProbeFailure.Reason = lookup.miseReportsMissingTool ? .notInstalled : failure.reason
@@ -200,16 +206,14 @@ extension IntegrationService {
             }
             let path = lookup.output.trimmingCharacters(in: .whitespacesAndNewlines)
             binary = URL(fileURLWithPath: path)
-            let target = binary.resolvingSymlinksInPath()
-            guard path.hasPrefix("/"), target != resolved,
-                  IntegrationFilesystem.itemType(target) == .typeRegular,
-                  FileManager.default.isExecutableFile(atPath: target.path) else {
+            guard path.hasPrefix("/"), isOpenCodeProbeExecutable(binary),
+                  miseLauncher(for: binary, path: environment["PATH"], directory: directory) == nil else {
                 return (nil, "not installed. \(command) did not return an installed executable (exit status 0).\(lookup.stderrDetail)")
             }
         } else {
             binary = executable
         }
-        let probe = activationOpenCodeProbe(binary, arguments: ["--version"])
+        let probe = runOpenCodeProbe(binary, arguments: ["--version"], environment: environment, directory: directory)
         if let failure = probe.failure {
             return (nil, "\(failure.reason.rawValue). opencode --version \(failure.detail).\(probe.stderrDetail)")
         }
@@ -219,7 +223,42 @@ extension IntegrationService {
         return (major, nil)
     }
 
-    private func activationOpenCodeProbe(_ executable: URL, arguments: [String]) -> OpenCodeProbeOutput {
+    private func miseLauncher(for executable: URL, path: String?, directory: URL) -> URL? {
+        let resolved = executable.resolvingSymlinksInPath()
+        if resolved.lastPathComponent == "mise" { return resolved }
+        if let link = try? FileManager.default.destinationOfSymbolicLink(atPath: executable.path) {
+            let target = URL(fileURLWithPath: link, relativeTo: executable.deletingLastPathComponent())
+            if target.lastPathComponent == "mise" { return target.absoluteURL }
+        }
+        // A dispatcher can have a different filename behind its PATH-visible mise launcher.
+        return path?.components(separatedBy: ":").lazy.map { entry in
+            let folder = URL(fileURLWithPath: entry.isEmpty ? "." : entry, isDirectory: true, relativeTo: directory)
+            return folder.appendingPathComponent("mise").absoluteURL
+        }.first { $0.resolvingSymlinksInPath() == resolved && isOpenCodeProbeExecutable($0) }
+    }
+
+    private func isOpenCodeProbeExecutable(_ url: URL) -> Bool {
+        IntegrationFilesystem.itemType(url.resolvingSymlinksInPath()) == .typeRegular
+            && FileManager.default.isExecutableFile(atPath: url.path)
+    }
+
+    private var openCodeProbeEnvironment: [String: String] {
+        var child = environment.probeEnvironment
+        child["PATH"] = (environment.pathDirectories + [environment.userBinDirectory])
+            .map(\.path).joined(separator: ":") + ":/usr/local/bin:/usr/bin:/bin"
+        return child
+    }
+
+    private func safeOpenCodeProbeEnvironment(_ environment: [String: String]) -> [String: String] {
+        var child = environment.filter { !$0.key.hasPrefix("AGTERM_") }
+        child["MISE_AUTO_INSTALL"] = "false"
+        child["MISE_NOT_FOUND_AUTO_INSTALL"] = "false"
+        return child
+    }
+
+    private func runOpenCodeProbe(
+        _ executable: URL, arguments: [String], environment: [String: String], directory: URL
+    ) -> OpenCodeProbeOutput {
         guard let output = Self.openCodeCaptureFile(), let stderr = Self.openCodeCaptureFile() else {
             return OpenCodeProbeOutput(output: "", stderr: "",
                                        failure: OpenCodeProbeFailure(reason: .launch, detail: "could not capture its output"))
@@ -227,12 +266,8 @@ extension IntegrationService {
         let process = Process()
         process.executableURL = executable
         process.arguments = arguments
-        var childEnvironment = environment.probeEnvironment.filter { !$0.key.hasPrefix("AGTERM_") }
-        childEnvironment["PATH"] = (environment.pathDirectories + [environment.userBinDirectory])
-            .map(\.path).joined(separator: ":") + ":/usr/local/bin:/usr/bin:/bin"
-        childEnvironment["MISE_AUTO_INSTALL"] = "false"
-        childEnvironment["MISE_NOT_FOUND_AUTO_INSTALL"] = "false"
-        process.environment = childEnvironment
+        process.currentDirectoryURL = directory
+        process.environment = safeOpenCodeProbeEnvironment(environment)
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = output
         process.standardError = stderr
@@ -282,42 +317,43 @@ extension IntegrationService {
     }
 
     private func probeOpenCode() -> OpenCodeDetection? {
-        let file = FileManager.default.temporaryDirectory.appendingPathComponent("agterm-opencode-\(UUID().uuidString)")
-        guard FileManager.default.createFile(atPath: file.path, contents: nil),
-              let handle = try? FileHandle(forWritingTo: file) else { return nil }
-        defer { try? handle.close(); try? FileManager.default.removeItem(at: file) }
-        var childEnvironment = environment.probeEnvironment.filter { !$0.key.hasPrefix("AGTERM_") }
-        childEnvironment["PATH"] = (environment.pathDirectories + [environment.userBinDirectory])
-            .map(\.path).joined(separator: ":") + ":/usr/local/bin:/usr/bin:/bin"
+        guard let output = Self.openCodeCaptureFile() else { return nil }
+        var childEnvironment = safeOpenCodeProbeEnvironment(openCodeProbeEnvironment)
         if let value = environment.openCodeConfigDirectory { childEnvironment["OPENCODE_CONFIG_DIR"] = value }
         if let value = environment.xdgConfigHome { childEnvironment["XDG_CONFIG_HOME"] = value }
         let marker = "agterm-opencode-\(UUID().uuidString)"
-        // The POSIX hop reads exported values even when the login shell is fish.
-        let command = "/usr/bin/printf '\\n\(marker)\\n%s\\000%s\\000%s\\000%s\\000%s\\000%s\\000' "
-            + "\"$HOME\" \"$PWD\" \"${OPENCODE_CONFIG_DIR+x}\" \"${OPENCODE_CONFIG_DIR-}\" \"${XDG_CONFIG_HOME-}\" "
-            + "\"$(command -v opencode)\"; "
-            + "exec /usr/bin/env opencode --version"
+        // The POSIX hop works with fish too. Capture the effective directory and exported
+        // environment for mise's tool selection without running OpenCode in the shell.
+        let command = "/usr/bin/printf '\\n\(marker)\\n%s\\000%s\\000' \"$PWD\" \"$(command -v opencode)\"; "
+            + "/usr/bin/env -0 && /usr/bin/printf '\\000'"
         let process = Process()
         process.executableURL = URL(fileURLWithPath: childEnvironment["SHELL"].flatMap { $0.isEmpty ? nil : $0 } ?? "/bin/zsh")
         process.arguments = ["-ilc", "exec /bin/sh -c " + CommandRestore.shellQuotedLine([command])]
         process.environment = childEnvironment
         process.standardInput = FileHandle.nullDevice
-        process.standardOutput = handle
+        process.standardOutput = output
         process.standardError = FileHandle.nullDevice
-        let succeeded = finishOpenCodeProbe(process) == nil
-        guard let input = try? FileHandle(forReadingFrom: file) else { return nil }
-        defer { try? input.close() }
-        guard let data = try? input.read(upToCount: 65_536) else { return nil }
-        let output = String(decoding: data, as: UTF8.self)
-        guard let boundary = output.range(of: "\n\(marker)\n") else { return nil }
-        let fields = output[boundary.upperBound...].split(separator: "\0", maxSplits: 6, omittingEmptySubsequences: false).map(String.init)
-        guard fields.count == 7 else { return nil }
+        guard finishOpenCodeProbe(process) == nil else { return nil }
+        let capture = Self.readOpenCodeCapture(output, limit: 65_536)
+        guard let boundary = capture.range(of: "\n\(marker)\n"), capture.hasSuffix("\0\0") else { return nil }
+        let fields = capture[boundary.upperBound...].split(separator: "\0", omittingEmptySubsequences: false)
+        guard fields.count >= 4, fields[0].hasPrefix("/") else { return nil }
+        var loginEnvironment: [String: String] = [:]
+        for field in fields.dropFirst(2) {
+            guard let equals = field.firstIndex(of: "=") else { continue }
+            loginEnvironment[String(field[..<equals])] = String(field[field.index(after: equals)...])
+        }
+        let directory = URL(fileURLWithPath: String(fields[0]), isDirectory: true)
+        let executable = URL(fileURLWithPath: String(fields[1]), relativeTo: directory).absoluteURL
+        let found = !fields[1].isEmpty && isOpenCodeProbeExecutable(executable)
+        let major = found ? probeOpenCodeVersion(executable, environment: loginEnvironment, directory: directory).major : nil
         let path = AgentHooksInstall.OpenCode.configurationDirectory(
-            home: fields[0], opencodeConfigDirectory: fields[2].isEmpty ? nil : fields[3],
-            xdgConfigHome: fields[4], workingDirectory: fields[1])
+            home: loginEnvironment["HOME"] ?? environment.homeDirectory.path,
+            opencodeConfigDirectory: loginEnvironment["OPENCODE_CONFIG_DIR"],
+            xdgConfigHome: loginEnvironment["XDG_CONFIG_HOME"], workingDirectory: directory.path)
         return OpenCodeDetection(
-            version: succeeded ? AgentHooksInstall.OpenCode.Version(versionOutput: fields[6]) : nil,
-            configurationDirectory: path.map { URL(fileURLWithPath: $0) }, executableFound: !fields[5].isEmpty)
+            version: major.flatMap { AgentHooksInstall.OpenCode.Version(rawValue: "v" + $0) },
+            configurationDirectory: path.map { URL(fileURLWithPath: $0) }, executableFound: found)
     }
 }
 

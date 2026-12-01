@@ -27,6 +27,52 @@ struct OpenCodeV2IntegrationTests {
         #expect(FileManager.default.fileExists(atPath: base.appendingPathComponent("plugins/agterm-v2/tui.js").path))
     }
 
+    @Test(arguments: [true, false])
+    func loginShellUsesMiseLookupWithoutExecutingShim(installed: Bool) throws {
+        let fixture = try Fixture()
+        try fixture.makeHookResources()
+        let marker = AgentHooksInstall.OpenCode.marker(version: .v2)
+        try fixture.write("\(marker)\nexport {}\n",
+                          to: fixture.resources.appendingPathComponent("agent-status/opencode/agterm-v2/tui.js"))
+        let base = fixture.root.appendingPathComponent("opencode-login")
+        let mise = fixture.bin.appendingPathComponent("mise")
+        let agent = fixture.root.appendingPathComponent("installed-opencode")
+        let shimRan = fixture.root.appendingPathComponent("shim-ran")
+        let lookup = installed ? "printf '%s\\n' \(CommandRestore.shellQuotedLine([agent.path]))" : "exit 42"
+        try fixture.write("""
+            #!/bin/sh
+            if [ "$*" = "which opencode" ]; then
+                [ "$MISE_AUTO_INSTALL" = false ] && [ "$MISE_NOT_FOUND_AUTO_INSTALL" = false ] || exit 1
+                [ "$PWD" = \(CommandRestore.shellQuotedLine([base.path])) ] && [ "$MISE_TEST_CONTEXT" = login ] || exit 1
+                \(lookup)
+            else
+                touch \(CommandRestore.shellQuotedLine([shimRan.path]))
+                exit 99
+            fi
+            """, to: mise, mode: 0o755)
+        try fixture.write("#!/bin/sh\necho 2.1.0\n", to: agent, mode: 0o755)
+        try FileManager.default.createSymbolicLink(at: fixture.bin.appendingPathComponent("opencode"), withDestinationURL: mise)
+        try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+        try fixture.write("""
+            export PATH=\(CommandRestore.shellQuotedLine([fixture.bin.path])):$PATH
+            export OPENCODE_CONFIG_DIR=\(CommandRestore.shellQuotedLine([base.path]))
+            export MISE_TEST_CONTEXT=login
+            cd \(CommandRestore.shellQuotedLine([base.path]))
+            """, to: fixture.home.appendingPathComponent(".zshrc"))
+        let service = IntegrationService(environment: IntegrationEnvironment(
+            homeDirectory: fixture.home, executableURL: fixture.bin.appendingPathComponent("agterm-linux"),
+            pathDirectories: [], resourceRoot: fixture.resources,
+            probeEnvironment: ["HOME": fixture.home.path, "SHELL": "/bin/zsh"]))
+
+        #expect(service.detectedOpenCodeVersion() == (installed ? .v2 : nil))
+        #expect(service.openCodeConfigurationDirectory?.path == base.path)
+        #expect(service.needsOpenCodeVersionChoice == !installed)
+        #expect(service.status()[.opencodePlugin]?.state == .notInstalled)
+        let plan = try service.planHooks()
+        #expect(plan.steps.contains { $0.path.hasSuffix("agterm-v2/tui.js") } == installed)
+        #expect(!FileManager.default.fileExists(atPath: shimRan.path))
+    }
+
     @Test("an explicitly empty v2 override never falls back to another directory")
     func emptyOverride() throws {
         let fixture = try Fixture()
