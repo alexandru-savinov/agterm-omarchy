@@ -27,6 +27,7 @@ while (( $# )); do
       echo "       scripts/install-linux.sh [--prefix DIR] --uninstall [--purge-state]"
       echo "Renderer selection persists across reinstalls; new installs use the inherited renderer environment."
       echo "--payload installs an extracted archive (its agterm-stage or agterm-linux directory) without building."
+      echo "ldd may execute code from the payload. Use only trusted archives and verify SHA256SUMS and the attestation first."
       echo "--uninstall removes the files the installer recorded; --purge-state also deletes agterm's state directory."
       exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
@@ -242,6 +243,7 @@ def check_shared_libraries(staged):
         r"|cannot be loaded as audit interface: .+;) ignored\."
     )
     failed = False
+    # ldd may execute code from the payload; --payload archives must be trusted (verify SHA256SUMS/attestation first), same as installing them.
     for binary in ('agterm-linux.bin', 'agtermctl.bin'):
         result = subprocess.run([ldd, str(staged / 'bin' / binary)], env=env, text=True,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, errors='replace')

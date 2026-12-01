@@ -65,6 +65,9 @@ and `--payload DIR` installs an extracted archive directory (such as `agterm-sta
 Before replacing a payload or writing a launcher, the installer rejects an incomplete payload
 or one with shared library or loader errors.
 It reports the loader errors and names Omarchy/Arch packages for missing libraries when known.
+`ldd` may execute code from the payload.
+Use `--payload` only with trusted archives and follow the [README verification steps](../../README.md#install)
+for `SHA256SUMS` and the build attestation first.
 If `ldd` is unavailable, the installer warns and continues.
 Failed or interrupted upgrades restore the previous payload and managed launcher/icon files; if restoration fails, the installer reports the retained recovery directory.
 Use `--prefix /another/prefix` (or `PREFIX=/another/prefix`) on the install command for another destination;
