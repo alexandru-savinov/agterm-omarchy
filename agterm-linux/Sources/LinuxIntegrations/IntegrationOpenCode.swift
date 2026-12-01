@@ -25,8 +25,7 @@ public extension IntegrationService {
         guard !skipsOpenCodeInstallation else { return false }
         let detection = resolveOpenCode()
         guard detection.version == nil else { return false }
-        let legacy = environment.homeDirectory.appendingPathComponent(".config/opencode")
-        return [legacy, detection.configurationDirectory].compactMap { $0 }
+        return [legacyOpenCodeDirectory, detection.configurationDirectory].compactMap { $0 }
             .contains { FileManager.default.fileExists(atPath: $0.path) }
     }
 
@@ -80,31 +79,34 @@ extension IntegrationService {
     var openCodePreferencePath: URL { environment.homeDirectory.appendingPathComponent(".config/agterm/opencode-hooks") }
     var openCodeOptedOut: Bool { IntegrationFilesystem.itemType(openCodePreferencePath) != nil }
     var skipsOpenCodeInstallation: Bool { skipOpenCode || openCodeOptedOut }
+    var legacyOpenCodeDirectory: URL { environment.homeDirectory.appendingPathComponent(".config/opencode") }
 
     func resolveOpenCode(forActivation: Bool = false, probeVersion: Bool = true) -> OpenCodeDetection {
         if forActivation { return resolveOpenCodeActivation(probeVersion: probeVersion) }
-        let legacy = environment.homeDirectory.appendingPathComponent(".config/opencode")
+        let legacy = legacyOpenCodeDirectory
         if openCodeVersion == .v1 { return OpenCodeDetection(version: .v1, configurationDirectory: legacy) }
-        let probe = probeOpenCode()
-        let fallback = AgentHooksInstall.OpenCode.configurationDirectory(
-            home: environment.homeDirectory.path, opencodeConfigDirectory: environment.openCodeConfigDirectory,
-            xdgConfigHome: environment.xdgConfigHome, workingDirectory: FileManager.default.currentDirectoryPath)
-            .map { URL(fileURLWithPath: $0) }
-        let v2Directory = probe?.configurationDirectory ?? (probe == nil ? fallback : nil)
-        var version = openCodeVersion ?? probe?.version
+        let discovery = discoverOpenCodeSettingsProfile(probeVersion: probeVersion)
+        let v2Directory = discovery.configurationDirectory
+        var version = openCodeVersion ?? discovery.version
         if version == nil {
             // An existing managed entrypoint proves its loader when the CLI is unavailable.
             for major in AgentHooksInstall.OpenCode.Version.allCases {
                 guard let base = major == .v1 ? legacy : v2Directory else { continue }
                 let path = AgentHooksInstall.OpenCode.pluginPath(configurationDirectory: base.path, version: major)
-                if let text = try? String(contentsOfFile: path, encoding: .utf8),
+                if let target = try? hookPluginTarget(at: URL(fileURLWithPath: path)),
+                   let text = try? IntegrationFilesystem.read(target),
                    text.contains(AgentHooksInstall.OpenCode.marker(version: major)) { version = major; break }
             }
         }
         return OpenCodeDetection(
             version: version, configurationDirectory: version == .v1 ? legacy : v2Directory,
-            executableFound: probe?.executableFound == true || environment.hasAgentExecutable(.opencode)
+            executableFound: discovery.executableFound || environment.hasAgentExecutable(.opencode)
         )
+    }
+
+    func discoverOpenCodeSettingsProfile(probeVersion: Bool) -> OpenCodeDetection {
+        if let login = discoverOpenCodeLoginProfile(probeVersion: probeVersion) { return login }
+        return OpenCodeDetection(configurationDirectory: openCodeDirectory(override: environment.openCodeConfigDirectory))
     }
 
     var globalOpenCodeDirectory: URL? {
@@ -316,7 +318,7 @@ extension IntegrationService {
         return OpenCodeProbeFailure(reason: .failed, detail: "failed (exit status \(process.terminationStatus))")
     }
 
-    private func probeOpenCode() -> OpenCodeDetection? {
+    private func discoverOpenCodeLoginProfile(probeVersion: Bool) -> OpenCodeDetection? {
         guard let output = Self.openCodeCaptureFile() else { return nil }
         var childEnvironment = safeOpenCodeProbeEnvironment(openCodeProbeEnvironment)
         if let value = environment.openCodeConfigDirectory { childEnvironment["OPENCODE_CONFIG_DIR"] = value }
@@ -346,7 +348,8 @@ extension IntegrationService {
         let directory = URL(fileURLWithPath: String(fields[0]), isDirectory: true)
         let executable = URL(fileURLWithPath: String(fields[1]), relativeTo: directory).absoluteURL
         let found = !fields[1].isEmpty && isOpenCodeProbeExecutable(executable)
-        let major = found ? probeOpenCodeVersion(executable, environment: loginEnvironment, directory: directory).major : nil
+        let major = probeVersion && found
+            ? probeOpenCodeVersion(executable, environment: loginEnvironment, directory: directory).major : nil
         let path = AgentHooksInstall.OpenCode.configurationDirectory(
             home: loginEnvironment["HOME"] ?? environment.homeDirectory.path,
             opencodeConfigDirectory: loginEnvironment["OPENCODE_CONFIG_DIR"],

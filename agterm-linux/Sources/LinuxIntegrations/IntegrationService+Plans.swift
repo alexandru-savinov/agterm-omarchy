@@ -635,8 +635,7 @@ extension IntegrationService {
                                   conflicts: inout [String], operations: inout [IntegrationOperation]) -> Bool {
         let path = plugin.path
         do {
-            let target = IntegrationFilesystem.resolvedWriteTarget(path)
-            try checkHookFile(path: path, target: target)
+            let target = try hookPluginTarget(at: path)
             if plugin.agentActivation, IntegrationFilesystem.itemType(path) == .typeSymbolicLink {
                 conflicts.append("\(path.path) is a user-owned symbolic link.")
                 return false
@@ -660,6 +659,12 @@ extension IntegrationService {
             conflicts.append("\(path.path) could not be read or is not a regular hook file.")
             return false
         }
+    }
+
+    func hookPluginTarget(at path: URL) throws -> URL {
+        let target = IntegrationFilesystem.resolvedWriteTarget(path)
+        try checkHookFile(path: path, target: target)
+        return target
     }
 
     func backupFingerprint(for target: URL) -> FileFingerprint {

@@ -5,13 +5,21 @@ import agtermCore
 
 @Suite("Linux OpenCode major selection")
 struct OpenCodeV2IntegrationTests {
-    @Test("login-shell PATH and exported v2 directory drive the installer")
+    @Test("login-shell profiles drive installation and remain visible after opt-out")
     func loginEnvironment() throws {
         let fixture = try Fixture()
         try fixture.makeHookResources()
         let base = fixture.root.appendingPathComponent("opencode-login")
         try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
-        try fixture.write("#!/bin/sh\nprintf '2.1.0\\n'\n", to: fixture.bin.appendingPathComponent("opencode"), mode: 0o755)
+        let preference = fixture.home.appendingPathComponent(".config/agterm/opencode-hooks")
+        let versionProbeAfterOptOut = fixture.root.appendingPathComponent("probe-after-opt-out")
+        try fixture.write("""
+            #!/bin/sh
+            if [ -f \(CommandRestore.shellQuotedLine([preference.path])) ]; then
+                touch \(CommandRestore.shellQuotedLine([versionProbeAfterOptOut.path]))
+            fi
+            printf '2.1.0\\n'
+            """, to: fixture.bin.appendingPathComponent("opencode"), mode: 0o755)
         try fixture.write("export PATH=\(CommandRestore.shellQuotedLine([fixture.bin.path])):$PATH\n"
                           + "export OPENCODE_CONFIG_DIR=\(CommandRestore.shellQuotedLine([base.path]))\n",
                           to: fixture.home.appendingPathComponent(".zshrc"))
@@ -24,7 +32,14 @@ struct OpenCodeV2IntegrationTests {
         let marker = AgentHooksInstall.OpenCode.marker(version: .v2)
         try fixture.write("\(marker)\nnew\n", to: fixture.resources.appendingPathComponent("agent-status/opencode/agterm-v2/tui.js"))
         #expect(try service.apply(service.planHooks()).succeeded)
-        #expect(FileManager.default.fileExists(atPath: base.appendingPathComponent("plugins/agterm-v2/tui.js").path))
+        let plugin = base.appendingPathComponent("plugins/agterm-v2/tui.js")
+        #expect(service.status()[.opencodePlugin]?.state == .installed)
+        #expect(try service.apply(service.planOpenCodePreference(skip: true)).succeeded)
+        let status = service.status()[.opencodePlugin]
+        #expect(status?.state == .partial)
+        #expect(status?.path == plugin.path)
+        #expect(status?.detail.contains("opted out") == true)
+        #expect(!FileManager.default.fileExists(atPath: versionProbeAfterOptOut.path))
     }
 
     @Test(arguments: [true, false])

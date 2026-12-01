@@ -158,7 +158,15 @@ extension IntegrationService {
     }
 
     func opencodePluginStatus() -> IntegrationItemStatus {
-        if openCodeOptedOut { return activationOpenCodePluginStatus() }
+        if openCodeOptedOut {
+            let discovered = discoverOpenCodeSettingsProfile(probeVersion: false)
+            let candidates = AgentHooksInstall.OpenCode.Version.allCases.compactMap { version -> (URL, AgentHooksInstall.OpenCode.Version)? in
+                guard let base = version == .v1 ? legacyOpenCodeDirectory : discovered.configurationDirectory else { return nil }
+                let path = AgentHooksInstall.OpenCode.pluginPath(configurationDirectory: base.path, version: version)
+                return (URL(fileURLWithPath: path), version)
+            }
+            return checkedOpenCodePluginStatus(candidates: candidates, agentActivation: false)
+        }
         let detection = resolveOpenCode()
         guard let base = detection.configurationDirectory else {
             return IntegrationItemStatus(kind: .opencodePlugin, state: .unavailable, path: nil,
@@ -178,13 +186,13 @@ extension IntegrationService {
             return IntegrationItemStatus(kind: .opencodePlugin, state: .notInstalled, path: base.path,
                                          detail: "Choose OpenCode v1 or v2 when installing hooks, or skip its plugin.")
         }
-        return checkedOpenCodePluginStatus(candidates: [(path: path, version: version)])
+        return checkedOpenCodePluginStatus(candidates: [(path: path, version: version)], agentActivation: false)
     }
 
     func activationOpenCodePluginStatus() -> IntegrationItemStatus {
         let candidates = openCodeActivationPluginPaths()
         guard !openCodeOptedOut, candidates.contains(where: { IntegrationFilesystem.itemType($0.path) != nil }) else {
-            return checkedOpenCodePluginStatus(candidates: candidates)
+            return checkedOpenCodePluginStatus(candidates: candidates, agentActivation: true)
         }
         // Use the same probe and profile selection as hook activation. Other majors' entrypoints can remain on disk.
         let detection = resolveOpenCode(forActivation: true)
@@ -197,24 +205,25 @@ extension IntegrationService {
                                          detail: "OpenCode major version \(unsupported) is unsupported.")
         }
         guard let version = detection.version, let base = detection.configurationDirectory else {
-            return checkedOpenCodePluginStatus(candidates: candidates)
+            return checkedOpenCodePluginStatus(candidates: candidates, agentActivation: true)
         }
         let path = AgentHooksInstall.OpenCode.pluginPath(configurationDirectory: base.path, version: version)
-        return checkedOpenCodePluginStatus(candidates: [(path: URL(fileURLWithPath: path), version: version)])
+        return checkedOpenCodePluginStatus(candidates: [(path: URL(fileURLWithPath: path), version: version)], agentActivation: true)
     }
 
     private func checkedOpenCodePluginStatus(
-        candidates: [(path: URL, version: AgentHooksInstall.OpenCode.Version)]
+        candidates: [(path: URL, version: AgentHooksInstall.OpenCode.Version)], agentActivation: Bool
     ) -> IntegrationItemStatus {
         var seen: Set<URL> = []
         var owned: [IntegrationItemStatus] = []
         var versions: [AgentHooksInstall.OpenCode.Version] = []
         var issue: IntegrationItemStatus?
         for (path, version) in candidates where IntegrationFilesystem.itemType(path) != nil {
-            // A symlink at the plugin file itself is a conflict. Profiles that alias the same directory share a copy.
+            // Profiles that alias the same directory share a copy.
             let parent = IntegrationFilesystem.resolvedDirectoryTarget(path.deletingLastPathComponent())
-            guard seen.insert(parent.appendingPathComponent(path.lastPathComponent)).inserted else { continue }
-            let status = openCodePluginFileStatus(at: path, version: version)
+            let entry = parent.appendingPathComponent(path.lastPathComponent)
+            guard seen.insert(entry).inserted else { continue }
+            let status = openCodePluginFileStatus(at: path, version: version, activationEntry: agentActivation ? entry : nil)
             if status.state == .installed || status.state == .updateAvailable {
                 owned.append(status)
                 versions.append(version)
@@ -275,7 +284,9 @@ extension IntegrationService {
         return HookComponentStatus(state: .installed, detail: "")
     }
 
-    private func openCodePluginFileStatus(at path: URL, version: AgentHooksInstall.OpenCode.Version) -> IntegrationItemStatus {
+    private func openCodePluginFileStatus(
+        at path: URL, version: AgentHooksInstall.OpenCode.Version, activationEntry: URL?
+    ) -> IntegrationItemStatus {
         guard let package = environment.resource(named: "agent-status") else {
             return IntegrationItemStatus(
                 kind: .opencodePlugin, state: .unavailable, path: path.path,
@@ -292,9 +303,10 @@ extension IntegrationService {
         }
         let existing: String
         do {
-            let parent = IntegrationFilesystem.resolvedDirectoryTarget(path.deletingLastPathComponent())
-            let directory = try ProtectedIntegrationDirectory(parent)
-            guard let plugin = try directory.read(path.lastPathComponent) else {
+            // CLI status opens the entry itself with O_NOFOLLOW. Settings reads the same target its installer updates.
+            let target = try activationEntry ?? hookPluginTarget(at: path)
+            let directory = try ProtectedIntegrationDirectory(target.deletingLastPathComponent())
+            guard let plugin = try directory.read(target.lastPathComponent) else {
                 return IntegrationItemStatus(kind: .opencodePlugin, state: .notInstalled, path: path.path,
                                              detail: "OpenCode's agterm lifecycle plugin is not installed.")
             }
