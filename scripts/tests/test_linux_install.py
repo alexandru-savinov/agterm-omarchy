@@ -61,18 +61,23 @@ DESKTOP
         # The staged executables are fixtures, so never pass them to the host's real ldd.
         tools = self.work / 'ldd-tools'
         tools.mkdir()
-        ldd = tools / 'ldd'
-        ldd.write_text(r"""#!/bin/sh
-printf '%s|%s|%s\n' "$1" "$LC_ALL" "$LD_LIBRARY_PATH" >> "$LDD_LOG"
-if [ "${1##*/}" = "${LDD_FAIL_BINARY:-}" ]; then
-    printf '%s\n' "$LDD_OUTPUT"
-    exit "${LDD_STATUS:-0}"
-fi
-printf '\tlibswiftCore.so => %s/libswiftCore.so (0x1000)\n' "${LD_LIBRARY_PATH%%:*}"
-""")
-        ldd.chmod(0o755)
         self.ldd_log = self.work / 'ldd.log'
-        self.env.update(PATH=f'{tools}:{self.env["PATH"]}', LDD_LOG=str(self.ldd_log))
+        self.env['PATH'] = f'{tools}:{self.env["PATH"]}'
+        self.stub_ldd()
+
+    def stub_ldd(self, probe=''):
+        ldd = self.work / 'ldd-tools/ldd'
+        replacement = ldd.with_suffix('.new')
+        replacement.write_text(
+            '#!/bin/sh\n'
+            'printf "%s|%s|%s|%s|%s|%s\\n" "$1" "$LC_ALL" "$LD_LIBRARY_PATH" '
+            '"${LD_PRELOAD-unset}" "${LD_AUDIT-unset}" "${GLIBC_TUNABLES-unset}" '
+            f'>> {shlex.quote(str(self.ldd_log))}\n'
+            + probe
+            + r"""printf '\tlibswiftCore.so => %s/libswiftCore.so (0x1000)\n' "${LD_LIBRARY_PATH%%:*}"
+""")
+        replacement.chmod(0o755)
+        replacement.replace(ldd)
 
     def install(self, *args, success=True):
         result = subprocess.run(['bash', str(self.repo / 'scripts/install-linux.sh'),
@@ -422,18 +427,20 @@ printf '\tlibswiftCore.so => %s/libswiftCore.so (0x1000)\n' "${LD_LIBRARY_PATH%%
         archive = self.work / 'extracted/agterm-stage'
         subprocess.run(['bash', str(self.stage), str(archive)], check=True)
         (archive / 'bin/agterm-linux').chmod(0o755)
-        self.env.update(FAIL_STAGE='1', SWIFT=str(self.work / 'missing-swift'), LD_LIBRARY_PATH='/existing/library')
+        self.env.update(FAIL_STAGE='1', SWIFT=str(self.work / 'missing-swift'), LD_LIBRARY_PATH='/existing/library',
+                        LD_PRELOAD='', LD_AUDIT='', GLIBC_TUNABLES='')
         (Path(self.env['XDG_DATA_HOME']) / 'agterm/swift-compat').mkdir(parents=True)
         result = self.install('--payload', str(archive), '--software-rendering')
         self.assertIn('Installed agterm-linux and agtermctl', result.stdout)
         checks = [line.split('|') for line in self.ldd_log.read_text().splitlines()]
-        self.assertEqual([Path(binary).name for binary, _, _ in checks], ['agterm-linux.bin', 'agtermctl.bin'])
-        for binary, locale, library_path in checks:
+        self.assertEqual([Path(binary).name for binary, *_ in checks], ['agterm-linux.bin', 'agtermctl.bin'])
+        for binary, locale, library_path, preload, audit, tunables in checks:
             staged = Path(binary).parents[1]
             self.assertEqual(staged.name, 'payload')
             self.assertEqual(staged.parent.parent, self.prefix / 'lib')
             self.assertEqual(locale, 'C')
-            self.assertEqual(library_path, f'{staged}/lib:/existing/library')
+            self.assertEqual(library_path, str(staged / 'lib'))
+            self.assertEqual((preload, audit, tunables), ('unset', 'unset', 'unset'))
         payload = self.prefix / 'lib/agterm'
         self.assertEqual((payload / 'bin/zmx').read_bytes(), (archive / 'bin/zmx').read_bytes())
         self.assertEqual((payload / 'share/agterm/RENDERER').read_text(), 'software\n')
@@ -446,11 +453,13 @@ printf '\tlibswiftCore.so => %s/libswiftCore.so (0x1000)\n' "${LD_LIBRARY_PATH%%
     def test_payload_with_missing_libraries_leaves_no_install(self):
         archive = self.work / 'archive'
         subprocess.run(['bash', str(self.stage), str(archive)], check=True)
-        self.env.update(LDD_FAIL_BINARY='agterm-linux.bin', LDD_OUTPUT=(
-            '\tlibwebkitgtk-6.0.so.4 => not found\n'
-            '\tlibjavascriptcoregtk-6.0.so.1 => not found\n'
-            '\tlibgtk-4.so.1 => not found\n'
-            '\tlibunknown.so.2 => not found'))
+        self.stub_ldd(r"""
+if [ "${1##*/}" = agterm-linux.bin ]; then
+    printf '\t%s => not found\n' \
+        libwebkitgtk-6.0.so.4 libjavascriptcoregtk-6.0.so.1 libgtk-4.so.1 libunknown.so.2
+    exit 0
+fi
+""")
         result = self.install('--payload', str(archive), success=False)
         for library in ('libwebkitgtk-6.0.so.4', 'libjavascriptcoregtk-6.0.so.1'):
             self.assertRegex(result.stderr, rf'{re.escape(library)}[^\n]+webkitgtk-6\.0')
@@ -462,6 +471,35 @@ printf '\tlibswiftCore.so => %s/libswiftCore.so (0x1000)\n' "${LD_LIBRARY_PATH%%
         self.assertFalse((self.prefix / 'share/applications').exists())
         self.assertEqual(list((self.prefix / 'lib').glob('.agterm-install.*')), [])
 
+    def test_payload_rejects_webkit_available_only_on_callers_library_path(self):
+        archive = self.work / 'archive'
+        subprocess.run(['bash', str(self.stage), str(archive)], check=True)
+        caller_lib = self.work / 'caller lib'
+        caller_lib.mkdir()
+        library = 'libwebkitgtk-6.0.so.4'
+        (caller_lib / library).touch()
+        self.env['LD_LIBRARY_PATH'] = str(caller_lib)
+
+        self.stub_ldd(f"""
+if [ "${{1##*/}}" = agterm-linux.bin ]; then
+    IFS=:
+    set -f
+    for dir in $LD_LIBRARY_PATH; do
+        if [ -f "$dir/{library}" ]; then
+            printf '%s => %s/%s (0x1000)\\n' '{library}' "$dir" '{library}'
+            exit 0
+        fi
+    done
+    printf '%s => not found\\n' '{library}'
+fi
+""")
+
+        result = self.install('--payload', str(archive), success=False)
+        self.assertIn(f'{library} (Arch/Omarchy package: webkitgtk-6.0)', result.stderr)
+        self.assertFalse((self.prefix / 'lib/agterm').exists())
+        self.assertFalse((self.prefix / 'bin').exists())
+        self.assertFalse((self.prefix / 'share/applications').exists())
+
     def test_payload_loader_failure_preserves_existing_install(self):
         self.install('--no-build', '--software-rendering')
         marker = self.prefix / 'lib/agterm/keep'
@@ -470,7 +508,12 @@ printf '\tlibswiftCore.so => %s/libswiftCore.so (0x1000)\n' "${LD_LIBRARY_PATH%%
         before = desktop.stat()
         archive = self.work / 'archive'
         subprocess.run(['bash', str(self.stage), str(archive)], check=True)
-        self.env.update(LDD_FAIL_BINARY='agtermctl.bin', LDD_OUTPUT='not a dynamic executable', LDD_STATUS='1')
+        self.stub_ldd(r"""
+if [ "${1##*/}" = agtermctl.bin ]; then
+    printf '%s\n' 'not a dynamic executable'
+    exit 1
+fi
+""")
         result = self.install('--payload', str(archive), '--default-rendering', success=False)
         self.assertIn('agtermctl.bin', result.stderr)
         self.assertIn('not a dynamic executable', result.stderr)
