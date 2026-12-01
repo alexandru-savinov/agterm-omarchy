@@ -390,6 +390,7 @@ struct IntegrationCommandTests {
         let skipped = try fixture.run(status)
         #expect(skipped.output.contains("OpenCode hook installation is opted out"))
         #expect(!skipped.output.contains("OpenCode major version is unknown"))
+        #expect(!fm.fileExists(atPath: marker.path))
 
         #expect(try fixture.run(enable).status == 0)
         #expect(try fixture.run(enable).status == 0)
@@ -429,6 +430,38 @@ struct IntegrationCommandTests {
         let snapshot = try JSONDecoder().decode(IntegrationSnapshot.self, from: Data(withoutPlugin.output.utf8))
         #expect(snapshot[.opencodePlugin]?.state == .notInstalled)
         #expect(try fixture.run(command).output.contains("OpenCode Plugin: Not installed"))
+    }
+
+    @Test(arguments: [1, 2])
+    func openCodeStatusTracksTheDetectedMajorAfterVersionChange(currentMajor: Int) throws {
+        let fixture = try CLIFixture()
+        let previousMajor = 3 - currentMajor
+        let install = ["integration", "install", "hooks", "--only", "opencode"]
+        let status = ["integration", "status", "--json"]
+        let profile = fixture.home.appendingPathComponent(".config/opencode/plugins")
+        let entrypoints = [1: "agterm-status.js", 2: "agterm-v2/tui.js"]
+        let previous = try profile.appendingPathComponent(#require(entrypoints[previousMajor]))
+        let current = try profile.appendingPathComponent(#require(entrypoints[currentMajor]))
+
+        try fixture.installAgent("opencode", script: "#!/bin/sh\necho \(previousMajor).1.0\n")
+        try #require(try fixture.run(install).status == 0)
+        try #require(FileManager.default.fileExists(atPath: previous.path))
+
+        try fixture.installAgent("opencode", script: "#!/bin/sh\necho \(currentMajor).1.0\n")
+        let before = try fixture.run(status)
+        try #require(before.status == 0)
+        let beforeSnapshot = try JSONDecoder().decode(IntegrationSnapshot.self, from: Data(before.output.utf8))
+        #expect(beforeSnapshot[.opencodePlugin]?.state == .notInstalled)
+        #expect(beforeSnapshot[.opencodePlugin]?.path != previous.path)
+
+        try #require(try fixture.run(install).status == 0)
+        #expect(FileManager.default.fileExists(atPath: previous.path))
+        try #require(FileManager.default.fileExists(atPath: current.path))
+        let after = try fixture.run(status)
+        try #require(after.status == 0)
+        let afterSnapshot = try JSONDecoder().decode(IntegrationSnapshot.self, from: Data(after.output.utf8))
+        #expect(afterSnapshot[.opencodePlugin]?.state == .installed)
+        #expect(afterSnapshot[.opencodePlugin]?.path == current.path)
     }
 
     @Test("dry-run JSON previews without mutating HOME")

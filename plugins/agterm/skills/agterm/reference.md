@@ -1616,7 +1616,8 @@ These Linux-only commands manage local files and work while agterm is stopped.
 - `integration status [--json]` — inspect the command-line tool, Claude Code hooks, Codex hooks, Pi hooks,
   OpenCode plugin, and agent skill in that order.
   JSON is `{"items":[...]}` with a `kind`, `state`, `detail`, optional `path` and `version`, and `agentInstalled` for Claude Code, Codex, and Pi.
-  OpenCode status checks for one agterm-owned plugin and its executable wrapper without running OpenCode.
+  OpenCode status uses the installer's version probe and profile selection when checking existing plugins.
+  It checks the selected major's entrypoint and flags wrappers that need to be refreshed for the current `agtermctl` path.
   An installed agent has `state: "installed"` for current hooks or `state: "not-installed"` for missing hooks.
   Protected files and unavailable resources have their own states and details.
 - `integration install hooks [--only claude|codex|pi|opencode] [--dry-run] [--json] [--opencode-version v1|v2|skip]`

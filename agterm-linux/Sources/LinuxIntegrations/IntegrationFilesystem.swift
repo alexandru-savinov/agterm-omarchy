@@ -193,6 +193,13 @@ enum IntegrationFilesystem {
             && mayCarryOrReplaceHookAsset(wrapper, bundled: bundled, relative: AgentHooksInstall.wrapperName)
     }
 
+    static func hookWrapperMatches(_ wrapper: URL, bundled: URL, bakedCLI: String) -> Bool {
+        guard let expected = preparedData(at: bundled, relative: AgentHooksInstall.wrapperName, bakedCLI: bakedCLI) else {
+            return false
+        }
+        return (try? Data(contentsOf: wrapper)) == expected
+    }
+
     private static func mayCarryOrReplaceHookAsset(_ item: URL, bundled: URL, relative: String) -> Bool {
         let type = itemType(item)
         if hookPluginEntries.contains(relative) {

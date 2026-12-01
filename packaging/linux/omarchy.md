@@ -109,9 +109,10 @@ agterm saves the preference in `~/.config/agterm/opencode-hooks` and skips OpenC
 Run `agtermctl integration opencode enable` to clear the preference, then run the hook install command when ready.
 The preference controls future installs. To remove an existing plugin, use the uninstall command below.
 
-`integration status` checks plugin ownership in the selected profile and at the global v1 path without running OpenCode.
-It reports `Not installed` when those plugin entrypoints are absent.
-It reports a conflict if multiple managed entrypoints are found and reports missing or foreign copies of the required `agterm-agent-status.sh` wrapper.
+`integration status` uses the hook installer's version probe and profile selection when checking existing OpenCode plugins.
+It reports `Not installed` when the detected major's entrypoint is absent, even if a previous version left its plugin on disk.
+It reports duplicate managed v1 copies as a conflict and flags missing, unrecognized, or stale copies of the required `agterm-agent-status.sh` wrapper.
+After moving or reinstalling agterm, rerun hook installation to update a wrapper that still points to the removed `agtermctl`.
 If Codex hooks are disabled through `features.hooks` or its `features.codex_hooks` alias, or `hooks.json` already registers an agterm command, the CLI reports the setting or conflict for you to resolve.
 Review Codex's new commands with `/hooks` to trust them, then restart OpenCode and restart Pi or run `/reload` there.
 

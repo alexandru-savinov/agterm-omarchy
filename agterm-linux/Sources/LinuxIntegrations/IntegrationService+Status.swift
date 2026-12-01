@@ -178,12 +178,29 @@ extension IntegrationService {
             return IntegrationItemStatus(kind: .opencodePlugin, state: .notInstalled, path: base.path,
                                          detail: "Choose OpenCode v1 or v2 when installing hooks, or skip its plugin.")
         }
-        let candidates = [(path: path, version: version)] + openCodeActivationPluginPaths()
-        return checkedOpenCodePluginStatus(candidates: candidates)
+        return checkedOpenCodePluginStatus(candidates: [(path: path, version: version)])
     }
 
     func activationOpenCodePluginStatus() -> IntegrationItemStatus {
-        checkedOpenCodePluginStatus(candidates: openCodeActivationPluginPaths())
+        let candidates = openCodeActivationPluginPaths()
+        guard !openCodeOptedOut, candidates.contains(where: { IntegrationFilesystem.itemType($0.path) != nil }) else {
+            return checkedOpenCodePluginStatus(candidates: candidates)
+        }
+        // Use the same probe and profile selection as hook activation. Other majors' entrypoints can remain on disk.
+        let detection = resolveOpenCode(forActivation: true)
+        if let conflict = detection.activationConflict {
+            return IntegrationItemStatus(kind: .opencodePlugin, state: .conflict,
+                                         path: detection.configurationDirectory?.path, detail: conflict)
+        }
+        if let unsupported = detection.unsupportedMajor {
+            return IntegrationItemStatus(kind: .opencodePlugin, state: .notInstalled,
+                                         detail: "OpenCode major version \(unsupported) is unsupported.")
+        }
+        guard let version = detection.version, let base = detection.configurationDirectory else {
+            return checkedOpenCodePluginStatus(candidates: candidates)
+        }
+        let path = AgentHooksInstall.OpenCode.pluginPath(configurationDirectory: base.path, version: version)
+        return checkedOpenCodePluginStatus(candidates: [(path: URL(fileURLWithPath: path), version: version)])
     }
 
     private func checkedOpenCodePluginStatus(
@@ -236,6 +253,12 @@ extension IntegrationService {
         }
         guard FileManager.default.isExecutableFile(atPath: wrapper.path) else {
             return HookComponentStatus(state: .partial, detail: "The required wrapper at \(wrapper.path) needs executable permissions.")
+        }
+        guard let cli = hooksCommandLineTool() else {
+            return HookComponentStatus(state: .partial, detail: "A persistent agtermctl installation is required to repair \(wrapper.path).")
+        }
+        guard IntegrationFilesystem.hookWrapperMatches(wrapper, bundled: bundled, bakedCLI: cli.path) else {
+            return HookComponentStatus(state: .updateAvailable, detail: "The wrapper at \(wrapper.path) needs to be refreshed for \(cli.path).")
         }
         return HookComponentStatus(state: .installed, detail: "")
     }
