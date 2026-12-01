@@ -523,6 +523,56 @@ fi
         self.assert_still_installed()
         self.assertEqual(list((self.prefix / 'lib').glob('.agterm-install.*')), [])
 
+    def test_payload_rejects_fatal_loader_diagnostics_at_exit_zero(self):
+        archive = self.work / 'archive'
+        subprocess.run(['bash', str(self.stage), str(archive)], check=True)
+        diagnostics = (
+            ('version', 1, "/usr/lib/libc.so.6: version `GLIBC_2.99' not found (required by the executable)", ''),
+            ('loading', 2, 'error while loading shared libraries: libfixture.so: invalid ELF header', ''),
+            ('other', 1, 'ld.so: failed to map segment from shared object', ''),
+            ('mixed', 2, 'symbol lookup error: undefined symbol: fixture_symbol',
+             '\tlibwebkitgtk-6.0.so.4 => not found'),
+        )
+        for case, stream, diagnostic, missing in diagnostics:
+            with self.subTest(case=case):
+                self.stub_ldd()
+                self.install('--no-build', '--software-rendering')
+                payload = self.prefix / 'lib/agterm'
+                marker = payload / 'keep'
+                marker.write_text('old installation')
+                desktop = self.prefix / 'share/applications/io.github.melonamin.agterm.desktop'
+                before = desktop.stat()
+                self.stub_ldd(f"""
+if [ "${{1##*/}}" = agtermctl.bin ]; then
+    printf '%s\\n' {shlex.quote(missing)}
+    printf '%s: %s\\n' "$1" {shlex.quote(diagnostic)} >&{stream}
+    printf '\\tlibc.so.6 => /usr/lib/libc.so.6 (0x2000)\\n'
+    exit 0
+fi
+""")
+                result = self.install('--payload', str(archive), '--default-rendering', success=False)
+                self.assertIn('agtermctl.bin', result.stderr)
+                self.assertIn(diagnostic, result.stderr)
+                if missing:
+                    self.assertIn('libwebkitgtk-6.0.so.4 (Arch/Omarchy package: webkitgtk-6.0)', result.stderr)
+                self.assertNotIn('Installed agterm-linux', result.stdout)
+                self.assertEqual(marker.read_text(), 'old installation')
+                self.assertEqual((payload / 'share/agterm/RENDERER').read_text(), 'software\n')
+                self.assertEqual(desktop.stat().st_ino, before.st_ino)
+                self.assert_still_installed()
+                self.assertEqual(list((self.prefix / 'lib').glob('.agterm-install.*')), [])
+
+    def test_payload_accepts_resolved_libraries_with_nonfatal_loader_warnings(self):
+        archive = self.work / 'archive'
+        subprocess.run(['bash', str(self.stage), str(archive)], check=True)
+        self.stub_ldd(r"""
+printf '\tlinux-vdso.so.1 (0x2000)\n\t/lib64/ld-linux-x86-64.so.2 (0x3000)\n'
+printf '%s\n' "ERROR: ld.so: object '/usr/lib/optional.so' from /etc/ld.so.preload cannot be preloaded (cannot open shared object file): ignored."
+printf '%s\n' "$1: /usr/lib/libfixture.so: no version information available (required by $1)" >&2
+""")
+        self.install('--payload', str(archive))
+        self.assert_still_installed()
+
     def test_payload_without_ldd_warns_and_installs(self):
         archive = self.work / 'archive'
         subprocess.run(['bash', str(self.stage), str(archive)], check=True)

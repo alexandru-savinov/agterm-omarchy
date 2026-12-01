@@ -63,8 +63,8 @@ The personal installer places the complete runtime under `~/.local/lib/agterm`, 
 The installer builds Release; `--no-build` uses the checkout's existing `.build/release` products,
 and `--payload DIR` installs an extracted archive directory (such as `agterm-stage/`) without building.
 Before replacing a payload or writing a launcher, the installer rejects an incomplete payload
-or one with unresolved shared libraries.
-It lists the missing libraries and their Omarchy/Arch packages when known.
+or one with shared library or loader errors.
+It reports the loader errors and names Omarchy/Arch packages for missing libraries when known.
 If `ldd` is unavailable, the installer warns and continues.
 Failed or interrupted upgrades restore the previous payload and managed launcher/icon files; if restoration fails, the installer reports the retained recovery directory.
 Use `--prefix /another/prefix` (or `PREFIX=/another/prefix`) on the install command for another destination;

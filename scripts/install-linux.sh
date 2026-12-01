@@ -56,7 +56,7 @@ if ! command -v python3 >/dev/null; then
 fi
 # Files written outside lib/agterm: recorded in the payload at install, removed exactly at uninstall.
 read -r -d '' DESKTOP_PY <<'PY' || true
-import json, os, pathlib, shutil, subprocess, sys
+import json, os, pathlib, re, shutil, subprocess, sys
 prefix = pathlib.Path(sys.argv[2])
 payload = prefix / 'lib/agterm'
 manifest_name = 'share/agterm/INSTALLED_FILES'
@@ -234,15 +234,28 @@ def check_shared_libraries(staged):
         'libsoup-3.0': 'libsoup3',
         'libvulkan': 'vulkan-icd-loader',
     }
+    # glibc's ldd merges loader diagnostics into its trace, which can still exit zero.
+    resolved = re.compile(r'.+ \(0x[0-9a-fA-F]+\)')
+    no_version_info = re.compile(r'.+: no version information available \(required by .+\)')
+    ignored_object = re.compile(
+        r"ERROR: ld\.so: object '.+' (?:from .+ cannot be preloaded \(.+\):"
+        r"|cannot be loaded as audit interface: .+;) ignored\."
+    )
     failed = False
     for binary in ('agterm-linux.bin', 'agtermctl.bin'):
         result = subprocess.run([ldd, str(staged / 'bin' / binary)], env=env, text=True,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, errors='replace')
         missing = []
+        diagnostics = []
         for line in result.stdout.splitlines():
-            library, _, resolution = line.partition('=>')
-            if resolution.split() == ['not', 'found']:
-                missing.append(library.strip())
+            entry = line.strip()
+            library, separator, resolution = entry.partition('=>')
+            if separator and resolution.split() == ['not', 'found']:
+                missing.append(library.rstrip())
+            elif entry and entry != 'statically linked' and not (
+                resolved.fullmatch(entry) or no_version_info.fullmatch(entry) or ignored_object.fullmatch(entry)
+            ):
+                diagnostics.append(entry)
         if missing:
             failed = True
             print(f'{binary} has missing shared libraries:', file=sys.stderr)
@@ -250,10 +263,11 @@ def check_shared_libraries(staged):
                 package = arch_packages.get(library.partition('.so')[0])
                 hint = f' (Arch/Omarchy package: {package})' if package else ''
                 print(f'  {library}{hint}', file=sys.stderr)
-        elif result.returncode:
+        if result.returncode or diagnostics:
             failed = True
-            print(f'ldd could not check {binary} (exit {result.returncode}):\n{result.stdout.rstrip()}',
-                  file=sys.stderr)
+            exit_status = f' (exit {result.returncode})' if result.returncode else ''
+            detail = result.stdout.rstrip() if result.returncode else '\n'.join(diagnostics)
+            print(f'ldd could not check {binary}{exit_status}:\n{detail}', file=sys.stderr)
     if failed:
         sys.exit(1)
 

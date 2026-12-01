@@ -50,7 +50,7 @@ The block runs in a subshell with `set -eu`, so a failed checksum or attestation
 
 The archive uses the host's GTK4, libadwaita, WebKitGTK 6.0, libcurl, and other system libraries.
 On Omarchy or Arch, install the main dependencies with `sudo pacman -S --needed gtk4 libadwaita webkitgtk-6.0 curl python`.
-The installer checks the staged binaries for missing shared libraries before adding the launcher.
+The installer checks the staged binaries for missing shared libraries and loader errors before adding the launcher.
 If `ldd` is unavailable, it warns and continues.
 The installer puts the runtime under `~/.local/lib/agterm`, commands under `~/.local/bin`,
 and an **agterm** entry in the application launcher.
