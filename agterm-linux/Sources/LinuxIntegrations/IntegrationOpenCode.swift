@@ -12,6 +12,7 @@ struct OpenCodeDetection {
     var executableFound = false
     var unsupportedMajor: String?
     var versionProbeDeferred = false
+    var activationProbeFailure: String?
     var activationConflict: String?
 }
 
@@ -66,6 +67,19 @@ extension IntegrationService {
         return openCodeDirectory(override: override)
     }
 
+    func openCodeActivationPluginPaths() -> [(path: URL, version: AgentHooksInstall.OpenCode.Version)] {
+        guard let base = openCodeActivationDirectory else { return [] }
+        var entries = AgentHooksInstall.OpenCode.Version.allCases.map { (base, $0) }
+        // V1 loads the global directory even if OPENCODE_CONFIG_DIR is set.
+        if let global = globalOpenCodeDirectory, global.path != base.path {
+            entries.append((global, .v1))
+        }
+        return entries.map { directory, version in
+            let path = AgentHooksInstall.OpenCode.pluginPath(configurationDirectory: directory.path, version: version)
+            return (URL(fileURLWithPath: path), version)
+        }
+    }
+
     private func openCodeDirectory(override: String?) -> URL? {
         AgentHooksInstall.OpenCode.configurationDirectory(
             home: environment.homeDirectory.path, opencodeConfigDirectory: override,
@@ -76,17 +90,18 @@ extension IntegrationService {
     private func resolveOpenCodeActivation(probeVersion: Bool) -> OpenCodeDetection {
         let base = openCodeActivationDirectory
         let executable = environment.agentExecutable(.opencode)
-        var detection = OpenCodeDetection(version: nil, configurationDirectory: base,
+        var detection = OpenCodeDetection(version: openCodeVersion, configurationDirectory: base,
                                           executableFound: executable != nil, versionProbeDeferred: !probeVersion)
-        if probeVersion, let executable, let output = openCodeVersionOutput(executable),
-           let major = AgentHooksInstall.OpenCode.majorVersion(in: output) {
-            detection.version = AgentHooksInstall.OpenCode.Version(rawValue: "v" + major)
-            if detection.version == nil {
-                detection.unsupportedMajor = major
-                return detection
+        if probeVersion, let executable {
+            let probe = activationOpenCodeVersion(executable)
+            detection.activationProbeFailure = probe.failure
+            if let major = probe.major {
+                detection.version = AgentHooksInstall.OpenCode.Version(rawValue: "v" + major)
+                if detection.version == nil {
+                    detection.unsupportedMajor = major
+                    return detection
+                }
             }
-        } else {
-            detection.version = openCodeVersion
         }
 
         let directories = [base, globalOpenCodeDirectory].compactMap { $0 }
@@ -128,41 +143,89 @@ extension IntegrationService {
         }
     }
 
-    private func openCodeVersionOutput(_ executable: URL) -> String? {
+    private func activationOpenCodeVersion(_ executable: URL) -> (major: String?, failure: String?) {
+        let resolved = executable.resolvingSymlinksInPath()
+        let binary: URL
+        if resolved.lastPathComponent == "mise" {
+            // Running the shim itself can install a lazy tool. Look up an existing binary first.
+            let lookup = activationOpenCodeProbe(resolved, arguments: ["which", "opencode"])
+            let command = "opencode --version was skipped because mise which opencode"
+            if let failure = lookup.failure {
+                return (nil, "\(command) \(failure).\(lookup.stderrDetail)")
+            }
+            let path = lookup.output.trimmingCharacters(in: .whitespacesAndNewlines)
+            binary = URL(fileURLWithPath: path)
+            let target = binary.resolvingSymlinksInPath()
+            guard path.hasPrefix("/"), target != resolved,
+                  IntegrationFilesystem.itemType(target) == .typeRegular,
+                  FileManager.default.isExecutableFile(atPath: target.path) else {
+                return (nil, "\(command) did not return an installed executable (exit status 0).\(lookup.stderrDetail)")
+            }
+        } else {
+            binary = executable
+        }
+        let probe = activationOpenCodeProbe(binary, arguments: ["--version"])
+        if let failure = probe.failure { return (nil, "opencode --version \(failure).\(probe.stderrDetail)") }
+        guard let major = AgentHooksInstall.OpenCode.majorVersion(in: probe.output) else {
+            return (nil, "opencode --version did not print a version (exit status 0).\(probe.stderrDetail)")
+        }
+        return (major, nil)
+    }
+
+    private func activationOpenCodeProbe(_ executable: URL, arguments: [String]) -> OpenCodeProbeOutput {
+        guard let output = Self.openCodeCaptureFile(), let stderr = Self.openCodeCaptureFile() else {
+            return OpenCodeProbeOutput(output: "", stderr: "", failure: "could not capture its output")
+        }
         let process = Process()
         process.executableURL = executable
-        process.arguments = ["--version"]
+        process.arguments = arguments
         var childEnvironment = environment.probeEnvironment.filter { !$0.key.hasPrefix("AGTERM_") }
         childEnvironment["PATH"] = (environment.pathDirectories + [environment.userBinDirectory])
             .map(\.path).joined(separator: ":") + ":/usr/local/bin:/usr/bin:/bin"
+        childEnvironment["MISE_AUTO_INSTALL"] = "false"
+        childEnvironment["MISE_NOT_FOUND_AUTO_INSTALL"] = "false"
         process.environment = childEnvironment
         process.standardInput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        let output = Pipe()
         process.standardOutput = output
-        guard finishOpenCodeProbe(process) else { return nil }
-        // A descendant may have inherited stdout. Read only data already in the pipe.
-        let fd = output.fileHandleForReading.fileDescriptor
-        guard fcntl(fd, F_SETFL, O_NONBLOCK) != -1 else { return nil }
-        var buffer = [UInt8](repeating: 0, count: 4096)
-        let count = read(fd, &buffer, buffer.count)
-        guard count > 0 else { return nil }
-        return String(bytes: buffer.prefix(count), encoding: .utf8)
+        process.standardError = stderr
+        let failure = finishOpenCodeProbe(process)
+        return OpenCodeProbeOutput(output: Self.readOpenCodeCapture(output, limit: 4096),
+                                   stderr: Self.readOpenCodeCapture(stderr, limit: 1024), failure: failure)
     }
 
-    private func finishOpenCodeProbe(_ process: Process) -> Bool {
+    // Anonymous capture files keep full pipes from blocking the probe and inherited descriptors from delaying reads.
+    private static func openCodeCaptureFile() -> FileHandle? {
+        let template = FileManager.default.temporaryDirectory.appendingPathComponent("agterm-opencode-XXXXXX")
+        var path = Array(template.path.utf8CString)
+        let fd = mkstemp(&path)
+        guard fd >= 0 else { return nil }
+        guard unlink(path) == 0, fcntl(fd, F_SETFD, FD_CLOEXEC) != -1 else {
+            close(fd)
+            return nil
+        }
+        return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    }
+
+    private static func readOpenCodeCapture(_ handle: FileHandle, limit: Int) -> String {
+        var buffer = [UInt8](repeating: 0, count: limit)
+        let count = pread(handle.fileDescriptor, &buffer, limit, 0)
+        return String(decoding: buffer.prefix(max(count, 0)), as: UTF8.self)
+    }
+
+    private func finishOpenCodeProbe(_ process: Process) -> String? {
         let ended = DispatchSemaphore(value: 0)
         process.terminationHandler = { _ in ended.signal() }
-        do { try process.run() } catch { return false }
+        do { try process.run() } catch { return "could not start (\(error.localizedDescription))" }
         if ended.wait(timeout: .now() + 3) == .timedOut {
             if process.isRunning { process.terminate() }
             if ended.wait(timeout: .now() + 0.25) == .timedOut, process.isRunning {
                 _ = kill(process.processIdentifier, SIGKILL)
                 process.waitUntilExit()
             }
-            return false
+            return "timed out after 3 seconds"
         }
-        return process.terminationStatus == 0
+        if process.terminationReason == .uncaughtSignal { return "was terminated by signal \(process.terminationStatus)" }
+        return process.terminationStatus == 0 ? nil : "failed (exit status \(process.terminationStatus))"
     }
 
     private func probeOpenCode() -> OpenCodeDetection? {
@@ -188,7 +251,7 @@ extension IntegrationService {
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = handle
         process.standardError = FileHandle.nullDevice
-        let succeeded = finishOpenCodeProbe(process)
+        let succeeded = finishOpenCodeProbe(process) == nil
         guard let input = try? FileHandle(forReadingFrom: file) else { return nil }
         defer { try? input.close() }
         guard let data = try? input.read(upToCount: 65_536) else { return nil }
@@ -202,5 +265,20 @@ extension IntegrationService {
         return OpenCodeDetection(
             version: succeeded ? AgentHooksInstall.OpenCode.Version(versionOutput: fields[6]) : nil,
             configurationDirectory: path.map { URL(fileURLWithPath: $0) }, executableFound: !fields[5].isEmpty)
+    }
+}
+
+private struct OpenCodeProbeOutput {
+    let output: String
+    let stderr: String
+    let failure: String?
+
+    var stderrDetail: String {
+        let singleLine = stderr.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        let printable = singleLine.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) }
+        let excerpt = String(String.UnicodeScalarView(printable.prefix(240)))
+        guard !excerpt.isEmpty else { return " No stderr output." }
+        let suffix = printable.count > 240 ? "…" : ""
+        return " Stderr reported “\(excerpt)\(suffix)”."
     }
 }

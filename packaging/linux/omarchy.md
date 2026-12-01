@@ -96,10 +96,14 @@ Use `--only claude`, `--only codex`, `--only pi`, or `--only opencode` to activa
 Claude Code honors `CLAUDE_CONFIG_DIR`, Codex honors `CODEX_HOME`, Pi honors `PI_CODING_AGENT_DIR`, and OpenCode honors `OPENCODE_CONFIG_DIR` and `XDG_CONFIG_HOME`.
 Pi accepts a local `file://` URL, and the OpenCode CLI integration treats an empty `OPENCODE_CONFIG_DIR` as unset.
 The CLI detects OpenCode on `PATH` or in `~/.local/bin` and uses its reported major.
+For Omarchy's mise shims, it looks up the installed binary with `mise which opencode` to avoid triggering a lazy install.
+If the probe fails and no fallback is available, the CLI reports the command and skips OpenCode while continuing with the other agents.
 Use `--opencode-version v1|v2` as a fallback when detection is unavailable, or `--opencode-version skip` to omit OpenCode.
 The CLI requires that choice if detection is unavailable and the global and override directories contain different managed versions.
 OpenCode v1 reuses an existing managed global plugin when the override has no managed v1 copy.
 During a dry run, the CLI reads an existing entrypoint or uses the supplied fallback to preview OpenCode without running the agent or shell startup.
+`integration status` checks plugin ownership in the selected profile and at the global v1 path without running OpenCode.
+It reports `Not installed` when those plugin entrypoints are absent.
 If Codex hooks are disabled through `features.hooks` or its `features.codex_hooks` alias, or `hooks.json` already registers an agterm command, the CLI reports the setting or conflict for you to resolve.
 Review Codex's new commands with `/hooks` to trust them, then restart OpenCode and restart Pi or run `/reload` there.
 

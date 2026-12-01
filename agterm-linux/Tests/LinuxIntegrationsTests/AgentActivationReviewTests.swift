@@ -300,6 +300,86 @@ struct AgentActivationReviewTests {
         #expect(try String(contentsOfFile: global.path + ".bak", encoding: .utf8) == original)
     }
 
+    @Test(arguments: [0, 42])
+    func openCodeFailedVersionProbeSkipsActivation(exitStatus: Int) throws {
+        let fixture = try Fixture()
+        try fixture.makeHookResources()
+        let executable = fixture.bin.appendingPathComponent("opencode")
+        try fixture.write("""
+            #!/bin/sh
+            echo 'not a version'
+            echo 'mise: opencode is not installed' >&2
+            yes 'more diagnostics' | head -c 131072 >&2
+            exit \(exitStatus)
+            """, to: executable, mode: 0o755)
+        let service = serviceFor(fixture)
+        let plan = try service.planAgentHooks(only: .opencode)
+        #expect(!plan.canApply)
+        #expect(plan.conflicts.isEmpty)
+        let warning = try #require(plan.warnings.first)
+        #expect(warning.contains("skipped: not installed"))
+        #expect(warning.contains("opencode --version"))
+        #expect(warning.contains("exit status \(exitStatus)"))
+        #expect(warning.contains("mise: opencode is not installed"))
+        #expect(warning.count < 500)
+        if exitStatus == 0 { #expect(warning.contains("did not print a version")) }
+    }
+
+    @Test(arguments: [false, true])
+    func openCodeMiseShimIsResolvedWithoutRunningIt(installed: Bool) throws {
+        let fixture = try Fixture()
+        try fixture.makeHookResources()
+        let mise = fixture.bin.appendingPathComponent("mise")
+        let sentinel = fixture.root.appendingPathComponent("shim-ran")
+        let agent = fixture.root.appendingPathComponent("installed/bin/opencode")
+        let whichResult = installed ? "echo '\(agent.path)'" : "echo 'mise: opencode is not installed' >&2; exit 42"
+        try fixture.write("""
+            #!/bin/sh
+            if [ "$*" = 'which opencode' ]; then
+                \(whichResult)
+            else
+                touch '\(sentinel.path)'
+                exit 99
+            fi
+            """, to: mise, mode: 0o755)
+        if installed { try fixture.write("#!/bin/sh\necho 1.2.3\n", to: agent, mode: 0o755) }
+        try FileManager.default.createSymbolicLink(at: fixture.bin.appendingPathComponent("opencode"), withDestinationURL: mise)
+
+        let plan = try serviceFor(fixture).planAgentHooks(only: .opencode)
+        #expect(plan.canApply == installed)
+        #expect(!FileManager.default.fileExists(atPath: sentinel.path))
+        if !installed {
+            let warning = try #require(plan.warnings.first)
+            #expect(warning.contains("opencode --version"))
+            #expect(warning.contains("mise which opencode"))
+            #expect(warning.contains("exit status 42"))
+            #expect(warning.contains("mise: opencode is not installed"))
+        }
+    }
+
+    @Test func openCodeActivationStatusReadsPluginOwnershipAndClearsMissingPath() throws {
+        let fixture = try Fixture()
+        try fixture.makeHookResources()
+        let service = serviceFor(fixture)
+        let profile = fixture.home.appendingPathComponent(".config/opencode", isDirectory: true)
+        try FileManager.default.createDirectory(at: profile, withIntermediateDirectories: true)
+        let marker = fixture.root.appendingPathComponent("version-probe")
+        try fixture.write("#!/bin/sh\ntouch '\(marker.path)'\necho 1.2.3\n",
+                          to: fixture.bin.appendingPathComponent("opencode"), mode: 0o755)
+        #expect(service.activationStatus(.opencode).state == .notInstalled)
+        #expect(!FileManager.default.fileExists(atPath: marker.path))
+
+        let plugin = try writeOpenCodePlugin(.v1, in: profile, fixture: fixture)
+        #expect(service.activationStatus(.opencode).state == .installed)
+        try fixture.write(AgentHooksInstall.OpenCode.marker(version: .v1) + "\n// user content\n", to: plugin)
+        #expect(service.activationStatus(.opencode).state == .conflict)
+        try FileManager.default.removeItem(at: profile)
+        let removed = service.activationStatus(.opencode)
+        #expect(removed.state == .notInstalled)
+        #expect(removed.path == nil)
+        #expect(!removed.detail.contains("version"))
+    }
+
     @Test(arguments: [true, false])
     func openCodeConflictingFallbackRequiresVersionChoice(probe: Bool) throws {
         let fixture = try Fixture()

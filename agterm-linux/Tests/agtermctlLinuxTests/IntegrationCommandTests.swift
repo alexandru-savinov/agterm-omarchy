@@ -346,6 +346,53 @@ struct IntegrationCommandTests {
         #expect(text.output.contains("Pi Extension: Not installed"))
     }
 
+    @Test func openCodeShimFailureDoesNotBlockOtherHooks() throws {
+        let fixture = try CLIFixture()
+        try fixture.installAgent("pi")
+        try fixture.installAgent("opencode", script: "#!/bin/sh\necho 'mise: opencode is not installed' >&2\nexit 42\n")
+        let profile = fixture.home.appendingPathComponent(".config/opencode", isDirectory: true)
+        try FileManager.default.createDirectory(at: profile, withIntermediateDirectories: true)
+
+        let result = try fixture.run(["integration", "install", "hooks"])
+        #expect(result.status == 0, Comment(rawValue: result.error))
+        #expect(result.output.contains("opencode: skipped: not installed"))
+        #expect(result.output.contains("opencode --version"))
+        #expect(result.output.contains("exit status 42"))
+        #expect(result.output.contains("mise: opencode is not installed"))
+        #expect(!result.output.contains("major version is unknown"))
+        #expect(FileManager.default.fileExists(atPath: fixture.home.appendingPathComponent(".pi/agent/extensions/agterm-status.ts").path))
+        #expect(try FileManager.default.contentsOfDirectory(atPath: profile.path).isEmpty)
+    }
+
+    @Test func openCodeStatusTracksThePluginInsteadOfTheShim() throws {
+        let fixture = try CLIFixture()
+        try fixture.installAgent("opencode", script: "#!/bin/sh\necho 'mise: opencode is not installed' >&2\nexit 42\n")
+        let profile = fixture.home.appendingPathComponent(".config/opencode", isDirectory: true)
+        try FileManager.default.createDirectory(at: profile, withIntermediateDirectories: true)
+        let command = ["integration", "status"]
+
+        let missing = try fixture.run(command)
+        #expect(missing.status == 0)
+        #expect(missing.output.contains("OpenCode Plugin: Not installed"))
+        #expect(!missing.output.contains("OpenCode major version is unknown"))
+        let removal = try fixture.run(["integration", "uninstall", "hooks", "--only", "opencode", "--dry-run"])
+        #expect(removal.status == 0)
+        #expect(removal.output.contains("No changes are needed."))
+
+        try FileManager.default.removeItem(at: profile)
+        let removed = try fixture.run(command)
+        #expect(removed.status == 0)
+        #expect(removed.output.contains("OpenCode Plugin: Not installed"))
+        #expect(!removed.output.contains(profile.path))
+        #expect(!removed.output.contains("OpenCode major version is unknown"))
+
+        try fixture.installAgent("opencode", script: "#!/bin/sh\necho 1.2.3\n")
+        let withoutPlugin = try fixture.run(command + ["--json"])
+        let snapshot = try JSONDecoder().decode(IntegrationSnapshot.self, from: Data(withoutPlugin.output.utf8))
+        #expect(snapshot[.opencodePlugin]?.state == .notInstalled)
+        #expect(try fixture.run(command).output.contains("OpenCode Plugin: Not installed"))
+    }
+
     @Test("dry-run JSON previews without mutating HOME")
     func dryRunProcess() throws {
         let fixture = try CLIFixture()
@@ -460,9 +507,9 @@ private final class CLIFixture {
         return cli
     }
 
-    func installAgent(_ name: String) throws {
+    func installAgent(_ name: String, script: String = "#!/bin/sh\nexit 0\n") throws {
         let binary = root.appendingPathComponent("agent-bin/\(name)")
-        try write("#!/bin/sh\nexit 0\n", to: binary)
+        try write(script, to: binary)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: binary.path)
     }
 

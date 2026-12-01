@@ -173,15 +173,39 @@ extension IntegrationService {
                 detail: "No OpenCode configuration directory was detected at \(base.path)."
             )
         }
+        guard let version else {
+            return IntegrationItemStatus(kind: .opencodePlugin, state: .notInstalled, path: base.path,
+                                         detail: "Choose OpenCode v1 or v2 when installing hooks, or skip its plugin.")
+        }
+        return openCodePluginFileStatus(at: path, version: version) { try IntegrationFilesystem.read(path) }
+    }
+
+    func activationOpenCodePluginStatus() -> IntegrationItemStatus {
+        var issue: IntegrationItemStatus?
+        for (path, version) in openCodeActivationPluginPaths() where IntegrationFilesystem.itemType(path) != nil {
+            let status = openCodePluginFileStatus(at: path, version: version) {
+                let parent = IntegrationFilesystem.resolvedDirectoryTarget(path.deletingLastPathComponent())
+                let directory = try ProtectedIntegrationDirectory(parent)
+                guard let plugin = try directory.read(path.lastPathComponent) else { return nil }
+                guard let contents = String(data: plugin.data, encoding: .utf8) else {
+                    throw CocoaError(.fileReadInapplicableStringEncoding)
+                }
+                return contents
+            }
+            if status.state == .installed || status.state == .updateAvailable { return status }
+            if issue == nil, status.state != .notInstalled { issue = status }
+        }
+        return issue ?? IntegrationItemStatus(kind: .opencodePlugin, state: .notInstalled,
+                                              detail: "OpenCode's agterm lifecycle plugin is not installed.")
+    }
+
+    private func openCodePluginFileStatus(at path: URL, version: AgentHooksInstall.OpenCode.Version,
+                                          read: () throws -> String?) -> IntegrationItemStatus {
         guard let package = environment.resource(named: "agent-status") else {
             return IntegrationItemStatus(
                 kind: .opencodePlugin, state: .unavailable, path: path.path,
                 detail: "The bundled OpenCode plugin is unavailable."
             )
-        }
-        guard let version else {
-            return IntegrationItemStatus(kind: .opencodePlugin, state: .notInstalled, path: base.path,
-                                         detail: "Choose OpenCode v1 or v2 when installing hooks, or skip its plugin.")
         }
         let source = package.appendingPathComponent(AgentHooksInstall.OpenCode.relativePath(version: version))
         guard let bundled = try? String(contentsOf: source, encoding: .utf8),
@@ -191,16 +215,13 @@ extension IntegrationService {
                 detail: "The bundled OpenCode plugin is invalid."
             )
         }
-        let exists = IntegrationFilesystem.fingerprint(path).value != "missing"
-        guard exists else {
-            return IntegrationItemStatus(
-                kind: .opencodePlugin, state: .notInstalled, path: path.path,
-                detail: "OpenCode's agterm lifecycle plugin is not installed."
-            )
-        }
         let existing: String
         do {
-            existing = try IntegrationFilesystem.read(path) ?? ""
+            guard let contents = try read() else {
+                return IntegrationItemStatus(kind: .opencodePlugin, state: .notInstalled, path: path.path,
+                                             detail: "OpenCode's agterm lifecycle plugin is not installed.")
+            }
+            existing = contents
         } catch {
             return IntegrationItemStatus(
                 kind: .opencodePlugin, state: .conflict, path: path.path,
