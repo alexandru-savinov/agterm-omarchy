@@ -41,18 +41,6 @@ extension AppController {
         dismissContextMenu(refocus: false)
         contextMenuSession = sid
         guard let popover = op(gtk_popover_new()) else { return }
-        // GTK's generic popover role cannot carry a name. Expose the group of row actions by name.
-        var role = GValue()
-        g_value_init(&role, gtk_accessible_role_get_type())
-        g_value_set_enum(&role, gint(GTK_ACCESSIBLE_ROLE_GROUP.rawValue))
-        g_object_set_property(GOBJ(popover), "accessible-role", &role)
-        g_value_unset(&role)
-        var property = GTK_ACCESSIBLE_PROPERTY_LABEL
-        var label = GValue()
-        gtk_accessible_property_init_value(property, &label)
-        g_value_set_string(&label, "Session context menu")
-        gtk_accessible_update_property_value(popover, 1, &property, &label)
-        g_value_unset(&label)
         attachControllerContext(to: popover, windowID: windowID)
         contextMenuPopover = popover
         connectContextMenuClosed(popover)

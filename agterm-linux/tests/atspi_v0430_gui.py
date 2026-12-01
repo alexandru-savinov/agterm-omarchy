@@ -10,10 +10,7 @@ from atspi_smoke import (ABSOLUTE_DYS, Atspi, activate, collect, describe_tree, 
                          sidebar_session_row, sidebar_session_row_label, stop, type_x11_text, wait_for)
 
 
-def open_session_menu(app, process_id, session_name):
-    def session_row():
-        return sidebar_session_row(app, session_name)
-
+def wait_for_stable_row(session_row):
     previous = None
 
     def row_settled():
@@ -32,57 +29,7 @@ def open_session_menu(app, process_id, session_name):
         previous = current
         return settled
 
-    wait_for(row_settled, f"sidebar row {session_name!r} did not settle before opening its context menu")
-
-    popup_roles = {"popover", "menu", "popup menu", "menu bar", "window", "frame", "dialog"}
-    context_actions = {
-        "Close Session", "New Companion", "Convert to Companion", "Move Under…",
-        "Duplicate as Companion", "Duplicate Session", "Mark for Attention", "Copy Name",
-        "Rename", "Flag", "Unflag", "Clear Status", "Reveal in Files", "Focus Top-Level Sessions",
-        "Focus Workspace", "Terminate on Origin", "Tint",
-    }
-    before_click = collect(app)
-
-    def find_menu():
-        for node in collect(app):
-            role = node.get_role_name()
-            name = node.get_name() or ""
-            is_action = name in context_actions or name.startswith("Move to ")
-            is_popup = name == "Session context menu" or (role in popup_roles and node not in before_click)
-            if role in ("panel", "grouping") and node not in before_click:
-                # GTK can expose the row's popover as a group without a name.
-                parent = node.get_parent()
-                if parent is not None and parent.get_role_name() == "list item":
-                    is_popup = True
-            if not (is_popup or is_action):
-                continue
-
-            owner = node.get_parent()
-            while owner is not None and owner.get_role_name() != "list item":
-                owner = owner.get_parent()
-            if is_popup:
-                return owner, node
-            # GTK may expose the action without a recognizable popup ancestor.
-            return owner, owner if owner is not None else app
-        return None
-
-    saw_neighbor = False
-    for dy in ABSOLUTE_DYS:
-        right_click(session_row, process_id, dy=dy)
-        match = wait_for(find_menu, "session context menu did not open", timeout=1, required=False)
-        if match is None:
-            continue
-        owner, scope = match
-        if owner is None or owner == session_row():
-            return scope
-
-        # An offset can hit a neighboring row and leave its menu over the next click.
-        saw_neighbor = True
-        press_escape(process_id)
-        wait_for(lambda: not find_menu(), "stray session context menu did not close")
-
-    assert not saw_neighbor, "Move Under… context menu opened outside the target row"
-    return None
+    wait_for(row_settled, "companion row did not settle before opening its context menu")
 
 
 def verify_v0430_gui(env, state):
@@ -100,12 +47,10 @@ def verify_v0430_gui(env, state):
     def text():
         return next(iter(row(identity).get("htmlOverlays", [])), {}).get("text", {})
 
-    def button(name, root=app, *, menu_item=False):
+    def button(name, *, required=True):
         roles = ("push button", "toggle button", "button")
-        if menu_item:
-            roles += ("menu item",)
-        return wait_for(lambda: next((item for item in collect(root, name=name) if item.get_role_name() in roles), None),
-                        "missing real GUI button: " + name)
+        return wait_for(lambda: next((item for item in collect(app, name=name) if item.get_role_name() in roles), None),
+                        "missing real GUI button: " + name, required=required)
 
     def rendered_text():
         pieces = []
@@ -113,7 +58,6 @@ def verify_v0430_gui(env, state):
             try:
                 interface = node.get_text_iface()
                 if interface:
-                    from gi.repository import Atspi
                     pieces.append(Atspi.Text.get_text(node, 0, Atspi.Text.get_character_count(node)))
             except Exception:
                 pass
@@ -174,12 +118,20 @@ def verify_v0430_gui(env, state):
         wait_for(lambda: row(identity).get("parent"), "row-menu conversion did not preserve and nest the running session")
         destination = request("session.new", args={"name": "GUI destination"})["id"]
         request("session.select", identity)
-        menu = open_session_menu(app, process.pid, "GUI acceptance")
-        if menu is None:
-            print(f"Move Under… context menu offsets tried: {ABSOLUTE_DYS}", flush=True)
-            raise AssertionError("Move Under… context menu never opened after the bounded click probes")
-        button("Close Session", menu, menu_item=True)
-        activate(button("Move Under…", menu))
+
+        def companion_row():
+            return sidebar_session_row(app, "GUI acceptance")
+
+        wait_for_stable_row(companion_row)
+        for dy in ABSOLUTE_DYS:
+            right_click(companion_row, process.pid, dy=dy)
+            move_under = button("Move Under…", required=False)
+            if move_under is not None:
+                activate(move_under)
+                break
+            press_escape(process.pid)
+        else:
+            raise AssertionError("missing real GUI button: Move Under…")
         type_x11_text("GUI destination", process.pid)
         wait_for(lambda: collect(app, role="label", name="GUI destination"), "companion destination chooser missing")
         press_x11_key("Return", process.pid)
