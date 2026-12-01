@@ -22,7 +22,7 @@ retry = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(retry)
 
 COMMAND = ["test-scenario"]
-MENU_NOT_OPENED = "GUI acceptance context menu never opened after the bounded click probes"
+MENU_NOT_OPENED = "Move Under… context menu never opened after the bounded click probes"
 
 
 def failed(command, message=MENU_NOT_OPENED, kind="AssertionError", status=1):
@@ -83,15 +83,21 @@ class RetryTests(unittest.TestCase):
         self.assertIn(f"first_status=1 assertion={MENU_NOT_OPENED!r}", self.summary)
         self.assertIn("- AT-SPI retry result: arch=aarch64 scenario=v0430-gui attempt=2/2 status=0", self.summary)
 
-    def test_open_menu_missing_move_under_is_fatal(self):
-        missing_button = "missing real GUI button: Move Under…"
-        status, paths, output = self.run_case([
-            failed(COMMAND, missing_button), subprocess.CompletedProcess(COMMAND, 0, "PASS: v0430-gui\n"),
-        ])
-        self.assertEqual(status, (1, 0))
-        self.assertEqual(paths, [Path("v0430-gui/attempt-1")])
-        self.assertIn(f"FAIL: {missing_button}", output)
-        self.assertNotIn("AT-SPI retry", output)
+    def test_missing_gui_buttons_and_previous_unscoped_signature_are_fatal(self):
+        for message in (
+            "missing real GUI button: Convert to Companion",
+            "missing real GUI button: Move Under…",
+            "missing real GUI button: Close Session",
+            "GUI acceptance context menu never opened after the bounded click probes",
+        ):
+            with self.subTest(message=message):
+                status, paths, output = self.run_case([
+                    failed(COMMAND, message), subprocess.CompletedProcess(COMMAND, 0, "PASS: v0430-gui\n"),
+                ])
+                self.assertEqual(status, (1, 0))
+                self.assertEqual(paths, [Path("v0430-gui/attempt-1")])
+                self.assertIn(f"FAIL: {message}", output)
+                self.assertNotIn("AT-SPI retry", output)
 
     def test_v0430_gui_does_not_retry_the_previous_menu_label(self):
         status, paths, output = self.run_case([

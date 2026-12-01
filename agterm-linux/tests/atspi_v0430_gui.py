@@ -5,10 +5,9 @@ from pathlib import Path
 import subprocess
 import shlex
 
-from atspi_smoke import (ABSOLUTE_DYS, Atspi, actionable, activate, collect, describe_tree, launch,
-                         mouse_drag, poll, press_escape, press_x11_key, raw_control_json, right_click,
-                         row_selected, sidebar_session_row, sidebar_session_row_label, stop,
-                         type_x11_text, wait_for)
+from atspi_smoke import (ABSOLUTE_DYS, Atspi, activate, collect, describe_tree, launch, mouse_click,
+                         mouse_drag, named, press_escape, press_x11_key, raw_control_json, right_click,
+                         sidebar_session_row, sidebar_session_row_label, stop, type_x11_text, wait_for)
 
 
 def open_session_menu(app, process_id, session_name):
@@ -35,25 +34,27 @@ def open_session_menu(app, process_id, session_name):
 
     wait_for(row_settled, f"sidebar row {session_name!r} did not settle before opening its context menu")
 
-    def menu_visible():
-        return actionable(app, "Close Session")
+    def find_menu(root):
+        return named(root, "Session context menu")
 
-    def menu_on_session():
-        return menu_visible() and row_selected(app, session_name)
+    def session_menu():
+        # GTK parents the popover to its owning row, even if the row's selection changes.
+        return find_menu(session_row())
 
     for dy in ABSOLUTE_DYS:
-        if menu_on_session():
-            return True
+        if menu := session_menu():
+            return menu
         right_click(session_row, process_id, dy=dy)
-        if poll(menu_on_session, timeout=1):
-            return True
+        menu = wait_for(session_menu, "session context menu did not open", timeout=1, required=False)
+        if menu:
+            return menu
         # An offset can hit a neighboring row and leave its menu over the next click.
-        if menu_visible():
-            if row_selected(app, session_name):
-                return True
+        if find_menu(app):
+            if menu := session_menu():
+                return menu
             press_escape(process_id)
-            wait_for(lambda: not menu_visible(), "stray session context menu did not close")
-    return False
+            wait_for(lambda: not find_menu(app), "stray session context menu did not close")
+    return None
 
 
 def verify_v0430_gui(env, state):
@@ -71,15 +72,9 @@ def verify_v0430_gui(env, state):
     def text():
         return next(iter(row(identity).get("htmlOverlays", [])), {}).get("text", {})
 
-    def button(name):
-        return wait_for(lambda: next((item for item in collect(app, name=name) if item.get_role_name() in ("push button", "toggle button", "button")), None),
+    def button(name, root=app):
+        return wait_for(lambda: next((item for item in collect(root, name=name) if item.get_role_name() in ("push button", "toggle button", "button")), None),
                         "missing real GUI button: " + name)
-
-    def activate_session_menu_item(name):
-        if not open_session_menu(app, process.pid, "GUI acceptance"):
-            print(f"GUI acceptance context menu offsets tried: {ABSOLUTE_DYS}", flush=True)
-            raise AssertionError("GUI acceptance context menu never opened after the bounded click probes")
-        activate(button(name))
 
     def rendered_text():
         pieces = []
@@ -143,11 +138,17 @@ def verify_v0430_gui(env, state):
         request("session.overlay.close", identity)
 
         request("session.select", identity)
-        activate_session_menu_item("Convert to Companion")
+        mouse_click(lambda: sidebar_session_row(app, "GUI acceptance"), process.pid, button="right")
+        activate(button("Convert to Companion"))
         wait_for(lambda: row(identity).get("parent"), "row-menu conversion did not preserve and nest the running session")
         destination = request("session.new", args={"name": "GUI destination"})["id"]
         request("session.select", identity)
-        activate_session_menu_item("Move Under…")
+        menu = open_session_menu(app, process.pid, "GUI acceptance")
+        if menu is None:
+            print(f"Move Under… context menu offsets tried: {ABSOLUTE_DYS}", flush=True)
+            raise AssertionError("Move Under… context menu never opened after the bounded click probes")
+        button("Close Session", menu)
+        activate(button("Move Under…", menu))
         type_x11_text("GUI destination", process.pid)
         wait_for(lambda: collect(app, role="label", name="GUI destination"), "companion destination chooser missing")
         press_x11_key("Return", process.pid)
