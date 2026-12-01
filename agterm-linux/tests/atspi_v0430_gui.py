@@ -76,10 +76,9 @@ def verify_v0430_gui(env, state):
                         "missing real GUI button: " + name)
 
     def activate_session_menu_item(name):
-        # Keep the assertion signature when the entire popover is absent.
         if not open_session_menu(app, process.pid, "GUI acceptance"):
-            print(f"GUI acceptance context menu did not open at offsets {ABSOLUTE_DYS}", flush=True)
-            raise AssertionError("missing real GUI button: " + name)
+            print(f"GUI acceptance context menu offsets tried: {ABSOLUTE_DYS}", flush=True)
+            raise AssertionError("GUI acceptance context menu never opened after the bounded click probes")
         activate(button(name))
 
     def rendered_text():

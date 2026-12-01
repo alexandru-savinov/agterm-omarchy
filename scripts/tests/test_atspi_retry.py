@@ -22,10 +22,10 @@ retry = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(retry)
 
 COMMAND = ["test-scenario"]
-MENU_FAILURE = "missing real GUI button: Move Under…"
+MENU_NOT_OPENED = "GUI acceptance context menu never opened after the bounded click probes"
 
 
-def failed(command, message=MENU_FAILURE, kind="AssertionError", status=1):
+def failed(command, message=MENU_NOT_OPENED, kind="AssertionError", status=1):
     return subprocess.CompletedProcess(command, status, f"{kind}: {message}\nFAIL: {message}\n")
 
 
@@ -76,12 +76,22 @@ class RetryTests(unittest.TestCase):
             failed(COMMAND), subprocess.CompletedProcess(COMMAND, 0, "PASS: v0430-gui\n")])
         self.assertEqual(status, (0, 1))
         self.assertEqual(paths, [Path("v0430-gui/attempt-1"), Path("v0430-gui/attempt-2")])
-        self.assertLess(output.index(f"FAIL: {MENU_FAILURE}"), output.index("AT-SPI retry:"))
+        self.assertLess(output.index(f"FAIL: {MENU_NOT_OPENED}"), output.index("AT-SPI retry:"))
         self.assertIn("attempt=2/2", output)
         self.assertIn("PASS: v0430-gui", output)
         self.assertIn("AT-SPI retry result: arch=aarch64 scenario=v0430-gui attempt=2/2 status=0", output)
-        self.assertIn(f"first_status=1 assertion={MENU_FAILURE!r}", self.summary)
+        self.assertIn(f"first_status=1 assertion={MENU_NOT_OPENED!r}", self.summary)
         self.assertIn("- AT-SPI retry result: arch=aarch64 scenario=v0430-gui attempt=2/2 status=0", self.summary)
+
+    def test_open_menu_missing_move_under_is_fatal(self):
+        missing_button = "missing real GUI button: Move Under…"
+        status, paths, output = self.run_case([
+            failed(COMMAND, missing_button), subprocess.CompletedProcess(COMMAND, 0, "PASS: v0430-gui\n"),
+        ])
+        self.assertEqual(status, (1, 0))
+        self.assertEqual(paths, [Path("v0430-gui/attempt-1")])
+        self.assertIn(f"FAIL: {missing_button}", output)
+        self.assertNotIn("AT-SPI retry", output)
 
     def test_v0430_gui_does_not_retry_the_previous_menu_label(self):
         status, paths, output = self.run_case([
@@ -95,7 +105,7 @@ class RetryTests(unittest.TestCase):
         status, paths, output = self.run_case([failed(COMMAND), failed(COMMAND)])
         self.assertEqual(status, (1, 1))
         self.assertEqual(len(paths), 2)
-        self.assertEqual(output.count(f"FAIL: {MENU_FAILURE}"), 2)
+        self.assertEqual(output.count(f"FAIL: {MENU_NOT_OPENED}"), 2)
         self.assertIn("attempt=2/2 status=1", output)
 
     def test_requires_exact_architecture_scenario_host_status_and_assertion(self):
@@ -103,11 +113,11 @@ class RetryTests(unittest.TestCase):
             ({"arch": "x86_64"}, failed(COMMAND)),
             ({"scenario": "leader-repeat"}, failed(COMMAND)),
             ({"github": "false"}, failed(COMMAND)),
-            ({}, failed(COMMAND, f"{MENU_FAILURE} elsewhere")),
+            ({}, failed(COMMAND, f"{MENU_NOT_OPENED} elsewhere")),
             ({}, failed(COMMAND, kind="RuntimeError")),
             ({}, failed(COMMAND, status=-11)),
-            ({}, subprocess.CompletedProcess(COMMAND, 1, f"AssertionError: {MENU_FAILURE}\n"
-                                                        f"FAIL: {MENU_FAILURE}\ncleanup failed\n")),
+            ({}, subprocess.CompletedProcess(COMMAND, 1, f"AssertionError: {MENU_NOT_OPENED}\n"
+                                                        f"FAIL: {MENU_NOT_OPENED}\ncleanup failed\n")),
         ):
             with self.subTest(options=options, failure=failure):
                 status, paths, output = self.run_case([failure], **options)
