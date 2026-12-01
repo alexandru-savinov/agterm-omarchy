@@ -294,6 +294,9 @@ struct AgentActivationReviewTests {
         let duplicate = try service.planAgentHooks(only: .opencode)
         #expect(!duplicate.canApply)
         #expect(duplicate.conflicts.contains { $0.contains("both the global and override copies") })
+        let duplicateStatus = service.activationStatus(.opencode)
+        #expect(duplicateStatus.state == .conflict)
+        #expect(duplicateStatus.detail.contains("both the global and override copies"))
         #expect(try service.apply(service.planAgentHooks(only: .opencode, install: false)).succeeded)
         #expect(!FileManager.default.fileExists(atPath: global.path))
         #expect(!FileManager.default.fileExists(atPath: overridePlugin.path))
@@ -317,12 +320,29 @@ struct AgentActivationReviewTests {
         #expect(!plan.canApply)
         #expect(plan.conflicts.isEmpty)
         let warning = try #require(plan.warnings.first)
-        #expect(warning.contains("skipped: not installed"))
+        #expect(warning.contains(exitStatus == 0 ? "skipped: unparseable version output" : "skipped: version probe failed"))
+        #expect(warning.contains("--opencode-version skip"))
         #expect(warning.contains("opencode --version"))
         #expect(warning.contains("exit status \(exitStatus)"))
         #expect(warning.contains("mise: opencode is not installed"))
         #expect(warning.count < 500)
         if exitStatus == 0 { #expect(warning.contains("did not print a version")) }
+    }
+
+    @Test(arguments: [
+        ("#!/bin/sh\nexec /bin/sleep 30\n", "version probe timed out", "timed out after 3 seconds"),
+        ("#!/nonexistent-agterm-test-interpreter\n", "version probe could not launch", "could not start"),
+    ])
+    func openCodeProbeReportsTimeoutAndLaunchFailure(script: String, label: String, detail: String) throws {
+        let fixture = try Fixture()
+        try fixture.makeHookResources()
+        try fixture.write(script, to: fixture.bin.appendingPathComponent("opencode"), mode: 0o755)
+        let plan = try serviceFor(fixture).planAgentHooks(only: .opencode)
+        #expect(!plan.canApply)
+        let warning = try #require(plan.warnings.first)
+        #expect(warning.contains("opencode: skipped: \(label)"))
+        #expect(warning.contains(detail))
+        #expect(warning.contains("--opencode-version skip"))
     }
 
     @Test(arguments: [false, true])
@@ -350,6 +370,8 @@ struct AgentActivationReviewTests {
         #expect(!FileManager.default.fileExists(atPath: sentinel.path))
         if !installed {
             let warning = try #require(plan.warnings.first)
+            #expect(warning.contains("skipped: not installed"))
+            #expect(warning.contains("--opencode-version skip"))
             #expect(warning.contains("opencode --version"))
             #expect(warning.contains("mise which opencode"))
             #expect(warning.contains("exit status 42"))
@@ -370,7 +392,17 @@ struct AgentActivationReviewTests {
         #expect(!FileManager.default.fileExists(atPath: marker.path))
 
         let plugin = try writeOpenCodePlugin(.v1, in: profile, fixture: fixture)
+        #expect(service.activationStatus(.opencode).state == .partial)
+        #expect(service.activationStatus(.opencode).detail.contains(AgentHooksInstall.wrapperName))
+        #expect(try service.apply(service.planAgentHooks(only: .opencode)).succeeded)
+        try FileManager.default.removeItem(at: marker)
         #expect(service.activationStatus(.opencode).state == .installed)
+        let wrapper = service.environment.hooksDirectory.appendingPathComponent(AgentHooksInstall.wrapperName)
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: wrapper.path)
+        #expect(service.activationStatus(.opencode).state == .partial)
+        try fixture.write("#!/bin/sh\n# unrelated wrapper\n", to: wrapper, mode: 0o755)
+        #expect(service.activationStatus(.opencode).state == .conflict)
+        #expect(!FileManager.default.fileExists(atPath: marker.path))
         try fixture.write(AgentHooksInstall.OpenCode.marker(version: .v1) + "\n// user content\n", to: plugin)
         #expect(service.activationStatus(.opencode).state == .conflict)
         try FileManager.default.removeItem(at: profile)
@@ -415,6 +447,7 @@ struct AgentActivationReviewTests {
         try #require(reinstall.conflicts.isEmpty)
         #expect(try service.apply(reinstall).succeeded)
         #expect(try !service.planAgentHooks(only: .opencode).canApply)
+        #expect(service.activationStatus(.opencode).state == .installed)
         #expect(try FileManager.default.destinationOfSymbolicLink(atPath: profile.path) == global.path)
         #expect(try String(contentsOf: plugin, encoding: .utf8) == original)
     }

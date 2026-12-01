@@ -188,6 +188,11 @@ enum IntegrationFilesystem {
         return nil
     }
 
+    static func isOwnedHookWrapper(_ wrapper: URL, bundled: URL) -> Bool {
+        itemType(wrapper) == .typeRegular
+            && mayCarryOrReplaceHookAsset(wrapper, bundled: bundled, relative: AgentHooksInstall.wrapperName)
+    }
+
     private static func mayCarryOrReplaceHookAsset(_ item: URL, bundled: URL, relative: String) -> Bool {
         let type = itemType(item)
         if hookPluginEntries.contains(relative) {

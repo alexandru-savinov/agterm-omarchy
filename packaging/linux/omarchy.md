@@ -97,13 +97,21 @@ Claude Code honors `CLAUDE_CONFIG_DIR`, Codex honors `CODEX_HOME`, Pi honors `PI
 Pi accepts a local `file://` URL, and the OpenCode CLI integration treats an empty `OPENCODE_CONFIG_DIR` as unset.
 The CLI detects OpenCode on `PATH` or in `~/.local/bin` and uses its reported major.
 For Omarchy's mise shims, it looks up the installed binary with `mise which opencode` to avoid triggering a lazy install.
-If the probe fails and no fallback is available, the CLI reports the command and skips OpenCode while continuing with the other agents.
-Use `--opencode-version v1|v2` as a fallback when detection is unavailable, or `--opencode-version skip` to omit OpenCode.
+If the probe fails and no fallback is available, the CLI reports the cause and skips OpenCode while continuing with the other agents.
+Use `--opencode-version v1` or `--opencode-version v2` as a fallback when detection is unavailable.
 The CLI requires that choice if detection is unavailable and the global and override directories contain different managed versions.
 OpenCode v1 reuses an existing managed global plugin when the override has no managed v1 copy.
 During a dry run, the CLI reads an existing entrypoint or uses the supplied fallback to preview OpenCode without running the agent or shell startup.
+
+To opt out of OpenCode while activating the other hooks, run `agtermctl integration install hooks --opencode-version skip`.
+Add `--only opencode` to save the choice without activating any other hooks.
+agterm saves the preference in `~/.config/agterm/opencode-hooks` and skips OpenCode detection and installation on later runs.
+Run `agtermctl integration opencode enable` to clear the preference, then run the hook install command when ready.
+The preference controls future installs. To remove an existing plugin, use the uninstall command below.
+
 `integration status` checks plugin ownership in the selected profile and at the global v1 path without running OpenCode.
 It reports `Not installed` when those plugin entrypoints are absent.
+It reports a conflict if multiple managed entrypoints are found and reports missing or foreign copies of the required `agterm-agent-status.sh` wrapper.
 If Codex hooks are disabled through `features.hooks` or its `features.codex_hooks` alias, or `hooks.json` already registers an agterm command, the CLI reports the setting or conflict for you to resolve.
 Review Codex's new commands with `/hooks` to trust them, then restart OpenCode and restart Pi or run `/reload` there.
 

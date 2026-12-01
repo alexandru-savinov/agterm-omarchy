@@ -355,13 +355,51 @@ struct IntegrationCommandTests {
 
         let result = try fixture.run(["integration", "install", "hooks"])
         #expect(result.status == 0, Comment(rawValue: result.error))
-        #expect(result.output.contains("opencode: skipped: not installed"))
+        #expect(result.output.contains("opencode: skipped: version probe failed"))
+        #expect(result.output.contains("--opencode-version skip"))
         #expect(result.output.contains("opencode --version"))
         #expect(result.output.contains("exit status 42"))
         #expect(result.output.contains("mise: opencode is not installed"))
         #expect(!result.output.contains("major version is unknown"))
         #expect(FileManager.default.fileExists(atPath: fixture.home.appendingPathComponent(".pi/agent/extensions/agterm-status.ts").path))
         #expect(try FileManager.default.contentsOfDirectory(atPath: profile.path).isEmpty)
+    }
+
+    @Test func openCodeSkipPersistsUntilExplicitlyEnabled() throws {
+        let fixture = try CLIFixture()
+        let marker = fixture.root.appendingPathComponent("opencode-probed")
+        try fixture.installAgent("opencode", script: "#!/bin/sh\ntouch '\(marker.path)'\necho 1.2.3\n")
+        let install = ["integration", "install", "hooks"]
+        let skip = install + ["--only", "opencode", "--opencode-version", "skip"]
+        let enable = ["integration", "opencode", "enable"]
+        let status = ["integration", "status"]
+        let plugin = fixture.home.appendingPathComponent(".config/opencode/plugins/agterm-status.js")
+        let preference = fixture.home.appendingPathComponent(".config/agterm/opencode-hooks")
+        let backup = preference.appendingPathExtension("bak")
+        let fm = FileManager.default
+
+        #expect(try fixture.run(skip + ["--dry-run"]).status == 0)
+        #expect(!fm.fileExists(atPath: preference.path))
+        #expect(try fixture.run(skip).status == 0)
+        #expect(fm.fileExists(atPath: preference.path))
+        #expect(try fixture.run(skip).status == 0)
+        #expect(try fixture.run(install).status == 0)
+        #expect(try fixture.run(install + ["--only", "opencode", "--opencode-version", "v1"]).status == 0)
+        #expect(!fm.fileExists(atPath: marker.path))
+        #expect(!fm.fileExists(atPath: plugin.path))
+        let skipped = try fixture.run(status)
+        #expect(skipped.output.contains("OpenCode hook installation is opted out"))
+        #expect(!skipped.output.contains("OpenCode major version is unknown"))
+
+        #expect(try fixture.run(enable).status == 0)
+        #expect(try fixture.run(enable).status == 0)
+        #expect(!fm.fileExists(atPath: marker.path))
+        #expect(!fm.fileExists(atPath: preference.path))
+        #expect(fm.fileExists(atPath: backup.path))
+        #expect(try fixture.run(install).status == 0)
+        #expect(fm.fileExists(atPath: marker.path))
+        #expect(fm.fileExists(atPath: plugin.path))
+        #expect(try fixture.run(status).output.contains("OpenCode Plugin: Installed"))
     }
 
     @Test func openCodeStatusTracksThePluginInsteadOfTheShim() throws {

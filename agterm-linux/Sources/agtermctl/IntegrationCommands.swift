@@ -6,7 +6,7 @@ import agtermCore
 struct Integration: ParsableCommand {
     static let configuration = CommandConfiguration(
         abstract: "Manage local agterm integrations (no running app required).",
-        subcommands: [Status.self, Install.self, Uninstall.self, Omarchy.self]
+        subcommands: [Status.self, Install.self, Uninstall.self, OpenCode.self, Omarchy.self]
     )
 
     struct Omarchy: ParsableCommand {
@@ -48,6 +48,31 @@ struct Integration: ParsableCommand {
                     if action == .enable { writeError("Warning: \(warning)") } else { print("Warning: \(warning)") }
                 }
             }
+        }
+    }
+
+    struct OpenCode: ParsableCommand {
+        static let configuration = CommandConfiguration(
+            commandName: "opencode", abstract: "Manage the OpenCode hook installation preference."
+        )
+
+        enum Action: String, ExpressibleByArgument {
+            case enable
+        }
+
+        @Argument(help: "Use enable to clear the OpenCode hook opt-out.")
+        var action: Action
+
+        @Flag(name: .long, help: "Preview the preference change.")
+        var dryRun = false
+
+        @Flag(name: .long, help: "Print the plan or result as JSON.")
+        var json = false
+
+        func run() throws {
+            let service = IntegrationService()
+            let plan = try service.planOpenCodePreference(skip: false)
+            try runIntegrationPlan(plan, service: service, dryRun: dryRun, json: json)
         }
     }
 
@@ -95,7 +120,7 @@ struct Integration: ParsableCommand {
 
         @OptionGroup var keymap: KeymapProfileOptions
 
-        @Option(name: .long, help: "Choose the OpenCode plugin major when detection is unavailable: v1, v2, or skip.")
+        @Option(name: .long, help: "Use v1 or v2 when detection is unavailable, or skip to opt out of future OpenCode hook installs.")
         var opencodeVersion: String?
 
         @Flag(name: .long, help: "Preview changes without writing files or running version detection.")

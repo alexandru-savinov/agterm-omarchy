@@ -158,6 +158,7 @@ extension IntegrationService {
     }
 
     func opencodePluginStatus() -> IntegrationItemStatus {
+        if openCodeOptedOut { return activationOpenCodePluginStatus() }
         let detection = resolveOpenCode()
         guard let base = detection.configurationDirectory else {
             return IntegrationItemStatus(kind: .opencodePlugin, state: .unavailable, path: nil,
@@ -177,30 +178,69 @@ extension IntegrationService {
             return IntegrationItemStatus(kind: .opencodePlugin, state: .notInstalled, path: base.path,
                                          detail: "Choose OpenCode v1 or v2 when installing hooks, or skip its plugin.")
         }
-        return openCodePluginFileStatus(at: path, version: version) { try IntegrationFilesystem.read(path) }
+        let candidates = [(path: path, version: version)] + openCodeActivationPluginPaths()
+        return checkedOpenCodePluginStatus(candidates: candidates)
     }
 
     func activationOpenCodePluginStatus() -> IntegrationItemStatus {
-        var issue: IntegrationItemStatus?
-        for (path, version) in openCodeActivationPluginPaths() where IntegrationFilesystem.itemType(path) != nil {
-            let status = openCodePluginFileStatus(at: path, version: version) {
-                let parent = IntegrationFilesystem.resolvedDirectoryTarget(path.deletingLastPathComponent())
-                let directory = try ProtectedIntegrationDirectory(parent)
-                guard let plugin = try directory.read(path.lastPathComponent) else { return nil }
-                guard let contents = String(data: plugin.data, encoding: .utf8) else {
-                    throw CocoaError(.fileReadInapplicableStringEncoding)
-                }
-                return contents
-            }
-            if status.state == .installed || status.state == .updateAvailable { return status }
-            if issue == nil, status.state != .notInstalled { issue = status }
-        }
-        return issue ?? IntegrationItemStatus(kind: .opencodePlugin, state: .notInstalled,
-                                              detail: "OpenCode's agterm lifecycle plugin is not installed.")
+        checkedOpenCodePluginStatus(candidates: openCodeActivationPluginPaths())
     }
 
-    private func openCodePluginFileStatus(at path: URL, version: AgentHooksInstall.OpenCode.Version,
-                                          read: () throws -> String?) -> IntegrationItemStatus {
+    private func checkedOpenCodePluginStatus(
+        candidates: [(path: URL, version: AgentHooksInstall.OpenCode.Version)]
+    ) -> IntegrationItemStatus {
+        var seen: Set<URL> = []
+        var owned: [IntegrationItemStatus] = []
+        var versions: [AgentHooksInstall.OpenCode.Version] = []
+        var issue: IntegrationItemStatus?
+        for (path, version) in candidates where IntegrationFilesystem.itemType(path) != nil {
+            // A symlink at the plugin file itself is a conflict. Profiles that alias the same directory share a copy.
+            let parent = IntegrationFilesystem.resolvedDirectoryTarget(path.deletingLastPathComponent())
+            guard seen.insert(parent.appendingPathComponent(path.lastPathComponent)).inserted else { continue }
+            let status = openCodePluginFileStatus(at: path, version: version)
+            if status.state == .installed || status.state == .updateAvailable {
+                owned.append(status)
+                versions.append(version)
+            } else if issue == nil, status.state != .notInstalled {
+                issue = status
+            }
+        }
+        if owned.count > 1 {
+            let detail = versions.allSatisfy { $0 == .v1 } ? Self.duplicateOpenCodeV1Detail
+                : "Multiple managed OpenCode plugin entrypoints were found. "
+                    + "Run agtermctl integration uninstall hooks --only opencode, then install again."
+            return IntegrationItemStatus(kind: .opencodePlugin, state: .conflict,
+                                         path: owned.compactMap(\.path).joined(separator: ", "), detail: detail)
+        }
+        if let issue { return issue }
+        guard let plugin = owned.first else {
+            let detail = openCodeOptedOut ? Self.openCodeOptOutDetail : "OpenCode's agterm lifecycle plugin is not installed."
+            return IntegrationItemStatus(kind: .opencodePlugin, state: .notInstalled, detail: detail)
+        }
+        let wrapper = openCodeWrapperStatus()
+        let state = wrapper.state == .installed ? plugin.state : wrapper.state
+        let detail = [wrapper.state == .installed ? plugin.detail : wrapper.detail,
+                      openCodeOptedOut ? Self.openCodeOptOutDetail : nil].compactMap { $0 }.joined(separator: " ")
+        return IntegrationItemStatus(kind: .opencodePlugin, state: state, path: plugin.path, detail: detail)
+    }
+
+    private func openCodeWrapperStatus() -> HookComponentStatus {
+        let name = AgentHooksInstall.wrapperName
+        let wrapper = environment.hooksDirectory.appendingPathComponent(name)
+        guard IntegrationFilesystem.itemType(wrapper) != nil else {
+            return HookComponentStatus(state: .partial, detail: "The required \(name) wrapper is missing at \(wrapper.path).")
+        }
+        guard let bundled = environment.resource(named: "agent-status")?.appendingPathComponent(name),
+              IntegrationFilesystem.isOwnedHookWrapper(wrapper, bundled: bundled) else {
+            return HookComponentStatus(state: .conflict, detail: "\(wrapper.path) does not match a shipped agterm wrapper.")
+        }
+        guard FileManager.default.isExecutableFile(atPath: wrapper.path) else {
+            return HookComponentStatus(state: .partial, detail: "The required wrapper at \(wrapper.path) needs executable permissions.")
+        }
+        return HookComponentStatus(state: .installed, detail: "")
+    }
+
+    private func openCodePluginFileStatus(at path: URL, version: AgentHooksInstall.OpenCode.Version) -> IntegrationItemStatus {
         guard let package = environment.resource(named: "agent-status") else {
             return IntegrationItemStatus(
                 kind: .opencodePlugin, state: .unavailable, path: path.path,
@@ -217,9 +257,14 @@ extension IntegrationService {
         }
         let existing: String
         do {
-            guard let contents = try read() else {
+            let parent = IntegrationFilesystem.resolvedDirectoryTarget(path.deletingLastPathComponent())
+            let directory = try ProtectedIntegrationDirectory(parent)
+            guard let plugin = try directory.read(path.lastPathComponent) else {
                 return IntegrationItemStatus(kind: .opencodePlugin, state: .notInstalled, path: path.path,
                                              detail: "OpenCode's agterm lifecycle plugin is not installed.")
+            }
+            guard let contents = String(data: plugin.data, encoding: .utf8) else {
+                throw CocoaError(.fileReadInapplicableStringEncoding)
             }
             existing = contents
         } catch {

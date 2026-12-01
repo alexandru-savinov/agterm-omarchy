@@ -14,8 +14,15 @@ public extension IntegrationService {
                                    conflicts: ["Run agent hook setup as the desktop user."], operations: [])
         }
         let agents = only.map { [$0] } ?? IntegrationHookAgent.allCases
-        let plans = try agents.map { agent in
-            let detection = agent == .opencode && (!install || !skipOpenCode)
+        let preferences = try install && skipOpenCode && agents.contains(.opencode)
+            ? [planOpenCodePreference(skip: true)] : []
+        let plans = try preferences + agents.map { agent in
+            if agent == .opencode, install, skipsOpenCodeInstallation {
+                return IntegrationPlan(kind: .hooks, steps: [],
+                                       warnings: [openCodeOptedOut ? Self.openCodeOptOutDetail : "Skipping the OpenCode plugin."],
+                                       operations: [])
+            }
+            let detection = agent == .opencode
                 ? resolveOpenCode(forActivation: true, probeVersion: install && probeOpenCodeVersion) : nil
             let plan = try planAgent(agent, install: install, openCode: detection)
             if !install, !plan.canApply, plan.conflicts.isEmpty, !agentIsInstalled(agent, openCode: detection) {
@@ -103,17 +110,15 @@ private extension IntegrationService {
     }
 
     func planAgent(_ agent: IntegrationHookAgent, install: Bool, openCode: OpenCodeDetection?) throws -> IntegrationPlan {
-        if agent == .opencode, install, skipOpenCode {
-            return IntegrationPlan(kind: .hooks, steps: [], warnings: ["OpenCode plugin skipped by choice."], operations: [])
-        }
         if install, let failure = openCode?.activationProbeFailure,
            openCode?.version == nil, openCode?.activationConflict == nil {
             return IntegrationPlan(kind: .hooks, steps: [],
-                                   warnings: ["opencode: skipped: not installed. \(failure)"], operations: [])
+                                   warnings: ["opencode: skipped: \(failure) \(Self.openCodeSkipHint)"], operations: [])
         }
         if install, !agentIsInstalled(agent, openCode: openCode) {
+            let hint = agent == .opencode ? ". \(Self.openCodeSkipHint)" : ""
             return IntegrationPlan(kind: .hooks, steps: [],
-                                   warnings: ["\(agent.rawValue): skipped: not installed"], operations: [])
+                                   warnings: ["\(agent.rawValue): skipped: not installed\(hint)"], operations: [])
         }
         if agent == .claude { return planClaudeHooks(install: install, createProfile: true) }
 

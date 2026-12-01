@@ -1616,7 +1616,7 @@ These Linux-only commands manage local files and work while agterm is stopped.
 - `integration status [--json]` — inspect the command-line tool, Claude Code hooks, Codex hooks, Pi hooks,
   OpenCode plugin, and agent skill in that order.
   JSON is `{"items":[...]}` with a `kind`, `state`, `detail`, optional `path` and `version`, and `agentInstalled` for Claude Code, Codex, and Pi.
-  OpenCode status checks for an agterm-owned plugin file without running OpenCode.
+  OpenCode status checks for one agterm-owned plugin and its executable wrapper without running OpenCode.
   An installed agent has `state: "installed"` for current hooks or `state: "not-installed"` for missing hooks.
   Protected files and unavailable resources have their own states and details.
 - `integration install hooks [--only claude|codex|pi|opencode] [--dry-run] [--json] [--opencode-version v1|v2|skip]`
@@ -1628,10 +1628,12 @@ These Linux-only commands manage local files and work while agterm is stopped.
   Choose `--opencode-version` when the probe is unavailable and the two directories contain different managed versions.
   OpenCode v1 reuses an existing global plugin when the override has no managed v1 copy.
   An unsupported reported major is skipped.
+  `--opencode-version skip` saves a persistent opt-out for future hook installs. Add `--only opencode` to save only that choice.
   The dry-run preview uses the fallback or an existing entrypoint without running OpenCode or shell startup.
   Existing files are backed up before the first change and subsequent writes retain that backup and other integrations.
   Resolve any duplicate agterm command in `hooks.json` or disabled hooks setting before activation.
   Use Codex's `/hooks` to review and trust new commands.
+- `integration opencode enable [--dry-run] [--json]` — clear the OpenCode hook opt-out so a later install can activate the plugin.
 - `integration uninstall hooks --only claude|codex|pi|opencode [--dry-run] [--json]` — remove agterm-owned hooks for that agent from the selected profile.
   This preserves other hooks, backups, and shared agterm scripts.
   OpenCode removal also checks its global v1 plugin directory, and customized Pi and OpenCode plugins are kept.

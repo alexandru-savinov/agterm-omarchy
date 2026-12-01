@@ -22,16 +22,61 @@ public extension IntegrationService {
     func detectedOpenCodeVersion() -> AgentHooksInstall.OpenCode.Version? { resolveOpenCode().version }
 
     var needsOpenCodeVersionChoice: Bool {
-        guard !skipOpenCode else { return false }
+        guard !skipsOpenCodeInstallation else { return false }
         let detection = resolveOpenCode()
         guard detection.version == nil else { return false }
         let legacy = environment.homeDirectory.appendingPathComponent(".config/opencode")
         return [legacy, detection.configurationDirectory].compactMap { $0 }
             .contains { FileManager.default.fileExists(atPath: $0.path) }
     }
+
+    /// Plan a change to agterm's per-user OpenCode hook preference.
+    func planOpenCodePreference(skip: Bool) throws -> IntegrationPlan {
+        guard geteuid() != 0 else {
+            return IntegrationPlan(kind: .hooks, steps: [],
+                                   conflicts: ["Run agent hook setup as the desktop user."], operations: [])
+        }
+        let path = openCodePreferencePath
+        let target = IntegrationFilesystem.resolvedWriteTarget(path)
+        let exists = openCodeOptedOut
+        let contents = "skip\n"
+        if exists {
+            guard IntegrationFilesystem.itemType(path) == .typeRegular,
+                  (try? String(contentsOf: path, encoding: .utf8)) == contents else {
+                return IntegrationPlan(kind: .hooks, steps: [],
+                                       conflicts: ["The OpenCode hook preference at \(path.path) is unrecognized."], operations: [])
+            }
+        }
+        guard skip != exists else { return IntegrationPlan(kind: .hooks, steps: [], operations: []) }
+        try checkHookFile(path: path, target: target)
+        var steps: [IntegrationPlanStep] = []
+        var operations: [IntegrationOperation] = []
+        if skip {
+            steps.append(IntegrationPlanStep(action: "Write", path: path.path, detail: Self.openCodeOptOutDetail))
+            operations.append(.writeText(path: path.path, target: target.path, contents: contents, backup: false,
+                                         expectedPath: .missing, expectedTarget: .missing, expectedBackup: nil, protectedWrite: true))
+        } else {
+            let backup = try hookBackup(path: target, exists: true, steps: &steps,
+                                        detail: "Save the OpenCode hook preference.")
+            steps.append(IntegrationPlanStep(action: "Remove", path: path.path, detail: "Allow future OpenCode hook installs."))
+            let expected = IntegrationFilesystem.fingerprint(path, contents: Data(contents.utf8))
+            operations.append(.removeFile(path: path.path, target: target.path, expected: expected, expectedBackup: backup))
+        }
+        return IntegrationPlan(kind: .hooks, steps: steps, operations: operations)
+    }
 }
 
 extension IntegrationService {
+    static let openCodeOptOutDetail = "OpenCode hook installation is opted out. "
+        + "Run agtermctl integration opencode enable to allow it again."
+    static let duplicateOpenCodeV1Detail = "OpenCode has both the global and override copies of the managed v1 plugin. "
+        + "Run agtermctl integration uninstall hooks --only opencode, then install again."
+    static let openCodeSkipHint = "Use --opencode-version skip to opt out of OpenCode hook installation."
+
+    var openCodePreferencePath: URL { environment.homeDirectory.appendingPathComponent(".config/agterm/opencode-hooks") }
+    var openCodeOptedOut: Bool { IntegrationFilesystem.itemType(openCodePreferencePath) != nil }
+    var skipsOpenCodeInstallation: Bool { skipOpenCode || openCodeOptedOut }
+
     func resolveOpenCode(forActivation: Bool = false, probeVersion: Bool = true) -> OpenCodeDetection {
         if forActivation { return resolveOpenCodeActivation(probeVersion: probeVersion) }
         let legacy = environment.homeDirectory.appendingPathComponent(".config/opencode")
@@ -124,8 +169,7 @@ extension IntegrationService {
         if detection.version == .v1 {
             let v1 = entries.filter { $0.version == .v1 }
             if v1.count > 1 {
-                detection.activationConflict = "OpenCode has both the global and override copies of the managed v1 plugin. "
-                    + "Run agtermctl integration uninstall hooks --only opencode, then install again."
+                detection.activationConflict = Self.duplicateOpenCodeV1Detail
             } else if let existing = v1.first {
                 detection.configurationDirectory = existing.directory
             }
@@ -151,7 +195,8 @@ extension IntegrationService {
             let lookup = activationOpenCodeProbe(resolved, arguments: ["which", "opencode"])
             let command = "opencode --version was skipped because mise which opencode"
             if let failure = lookup.failure {
-                return (nil, "\(command) \(failure).\(lookup.stderrDetail)")
+                let reason: OpenCodeProbeFailure.Reason = lookup.miseReportsMissingTool ? .notInstalled : failure.reason
+                return (nil, "\(reason.rawValue). \(command) \(failure.detail).\(lookup.stderrDetail)")
             }
             let path = lookup.output.trimmingCharacters(in: .whitespacesAndNewlines)
             binary = URL(fileURLWithPath: path)
@@ -159,22 +204,25 @@ extension IntegrationService {
             guard path.hasPrefix("/"), target != resolved,
                   IntegrationFilesystem.itemType(target) == .typeRegular,
                   FileManager.default.isExecutableFile(atPath: target.path) else {
-                return (nil, "\(command) did not return an installed executable (exit status 0).\(lookup.stderrDetail)")
+                return (nil, "not installed. \(command) did not return an installed executable (exit status 0).\(lookup.stderrDetail)")
             }
         } else {
             binary = executable
         }
         let probe = activationOpenCodeProbe(binary, arguments: ["--version"])
-        if let failure = probe.failure { return (nil, "opencode --version \(failure).\(probe.stderrDetail)") }
+        if let failure = probe.failure {
+            return (nil, "\(failure.reason.rawValue). opencode --version \(failure.detail).\(probe.stderrDetail)")
+        }
         guard let major = AgentHooksInstall.OpenCode.majorVersion(in: probe.output) else {
-            return (nil, "opencode --version did not print a version (exit status 0).\(probe.stderrDetail)")
+            return (nil, "unparseable version output. opencode --version did not print a version (exit status 0).\(probe.stderrDetail)")
         }
         return (major, nil)
     }
 
     private func activationOpenCodeProbe(_ executable: URL, arguments: [String]) -> OpenCodeProbeOutput {
         guard let output = Self.openCodeCaptureFile(), let stderr = Self.openCodeCaptureFile() else {
-            return OpenCodeProbeOutput(output: "", stderr: "", failure: "could not capture its output")
+            return OpenCodeProbeOutput(output: "", stderr: "",
+                                       failure: OpenCodeProbeFailure(reason: .launch, detail: "could not capture its output"))
         }
         let process = Process()
         process.executableURL = executable
@@ -212,20 +260,25 @@ extension IntegrationService {
         return String(decoding: buffer.prefix(max(count, 0)), as: UTF8.self)
     }
 
-    private func finishOpenCodeProbe(_ process: Process) -> String? {
+    private func finishOpenCodeProbe(_ process: Process) -> OpenCodeProbeFailure? {
         let ended = DispatchSemaphore(value: 0)
         process.terminationHandler = { _ in ended.signal() }
-        do { try process.run() } catch { return "could not start (\(error.localizedDescription))" }
+        do { try process.run() } catch {
+            return OpenCodeProbeFailure(reason: .launch, detail: "could not start (\(error.localizedDescription))")
+        }
         if ended.wait(timeout: .now() + 3) == .timedOut {
             if process.isRunning { process.terminate() }
             if ended.wait(timeout: .now() + 0.25) == .timedOut, process.isRunning {
                 _ = kill(process.processIdentifier, SIGKILL)
                 process.waitUntilExit()
             }
-            return "timed out after 3 seconds"
+            return OpenCodeProbeFailure(reason: .timeout, detail: "timed out after 3 seconds")
         }
-        if process.terminationReason == .uncaughtSignal { return "was terminated by signal \(process.terminationStatus)" }
-        return process.terminationStatus == 0 ? nil : "failed (exit status \(process.terminationStatus))"
+        if process.terminationReason == .uncaughtSignal {
+            return OpenCodeProbeFailure(reason: .failed, detail: "was terminated by signal \(process.terminationStatus)")
+        }
+        guard process.terminationStatus != 0 else { return nil }
+        return OpenCodeProbeFailure(reason: .failed, detail: "failed (exit status \(process.terminationStatus))")
     }
 
     private func probeOpenCode() -> OpenCodeDetection? {
@@ -271,7 +324,16 @@ extension IntegrationService {
 private struct OpenCodeProbeOutput {
     let output: String
     let stderr: String
-    let failure: String?
+    let failure: OpenCodeProbeFailure?
+
+    var miseReportsMissingTool: Bool {
+        guard failure?.reason == .failed else { return false }
+        return stderr.split(separator: "\n").contains { line in
+            line.contains("opencode") && (
+                line.contains("not installed") || line.contains("not currently active") || line.contains("not a mise bin")
+            )
+        }
+    }
 
     var stderrDetail: String {
         let singleLine = stderr.split(whereSeparator: \.isWhitespace).joined(separator: " ")
@@ -281,4 +343,16 @@ private struct OpenCodeProbeOutput {
         let suffix = printable.count > 240 ? "…" : ""
         return " Stderr reported “\(excerpt)\(suffix)”."
     }
+}
+
+private struct OpenCodeProbeFailure {
+    enum Reason: String {
+        case launch = "version probe could not launch"
+        case timeout = "version probe timed out"
+        case failed = "version probe failed"
+        case notInstalled = "not installed"
+    }
+
+    let reason: Reason
+    let detail: String
 }
