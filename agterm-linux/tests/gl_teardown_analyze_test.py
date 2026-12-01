@@ -25,9 +25,10 @@ def host(call, ctx, arg="0", ret="0"):
     return rec(f"HOST call={call} arg={arg} ret={ret} caller=main", ctx)
 
 
-def new(surface, ctx, gdk, objects=()):
+def new(surface, ctx, gdk, objects=(), *, gate=None):
+    checks = [] if gate is None else [host("get_current", gate[1], ret=gate[0])]
     return [
-        host("area_context", ctx, ret=gdk), host("ref", ctx, arg=gdk), rec("NEW_BEGIN", ctx),
+        host("area_context", ctx, ret=gdk), *checks, host("ref", ctx, arg=gdk), rec("NEW_BEGIN", ctx),
         *[ghostty(f"GL_CREATE kind={kind} name={name}", ctx) for kind, name in objects],
         rec(f"NEW_END surface={surface}", ctx),
     ]
@@ -232,9 +233,25 @@ class Survivors(Case):
 
 
 class Host(Case):
-    def hud(self, **options):
-        return clean_log({"hud": [*new("0xda", OWNER, "0xe9"), "MARK hud begin",
+    def hud(self, *, gate=None, **options):
+        return clean_log({"hud": [*new("0xda", OWNER, "0xe9", gate=gate), "MARK hud begin",
                                   *free("0xda", "0xe9", OWNER, **options), "MARK hud end"]})
+
+    def test_creation_gate_preserves_owner_tracking(self):
+        gate = ("0xe9", OWNER)
+        self.assert_clean(self.hud(gate=gate))
+        self.assert_clean(self.hud(gate=gate, prior_gdk="0", prior_ctx="0"))
+        self.assert_clean(clean_log(extra=new("0xdb", OWNER, "0xea", gate=("0xea", OWNER))))
+
+    def test_creation_gate_must_read_back_the_owner(self):
+        for gate in [("0xe8", OWNER), ("0xe9", SIBLING), ("0xe9", "0")]:
+            with self.subTest(gate=gate):
+                self.assert_diag(self.hud(gate=gate), "HOST_ORDER")
+
+    def test_gated_creation_still_requires_restore_and_owner_unref(self):
+        gate = ("0xe9", OWNER)
+        self.assert_diag(self.hud(gate=gate, restore=False), "RESTORE_MISSED")
+        self.assert_diag(self.hud(gate=gate, unref_owner=False), "REF_IMBALANCE")
 
     def test_nil_prior_passes(self):
         self.assert_clean(self.hud(prior_gdk="0", prior_ctx="0"))

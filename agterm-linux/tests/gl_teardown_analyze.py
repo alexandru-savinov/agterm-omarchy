@@ -289,10 +289,17 @@ class Replay:
 
     def on_new_begin(self, record):
         surface = Surface()
-        tail = self.host[self.free_floor:][-2:]
-        if len(tail) == 2 and tail[0]["call"] == "area_context" and tail[1]["call"] == "ref" \
-                and tail[1]["arg"] == tail[0]["ret"]:
-            surface.gdk_owner = tail[0]["ret"]
+        tail = self.host[max(self.free_floor, len(self.host) - 3):]
+        if len(tail) >= 2:
+            area, retain = tail[-2:]
+            # The GL gate binds the same area context creation already required. Its read-back borrows
+            # the owner without taking a ref. Match it only if the same native context enters NEW_BEGIN.
+            if len(tail) == 3 and area["call"] == "get_current" \
+                    and area["ret"] == tail[0]["ret"] and area["ctx"] == record["ctx"] != "0":
+                area = tail[0]
+            if area["call"] == "area_context" and area["ret"] != "0" \
+                    and retain["call"] == "ref" and retain["arg"] == area["ret"]:
+                surface.gdk_owner = area["ret"]
         self.open_bracket(record, "new", surface)
 
     def on_new_end(self, record):
