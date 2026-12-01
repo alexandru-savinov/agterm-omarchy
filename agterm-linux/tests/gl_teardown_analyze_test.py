@@ -243,6 +243,18 @@ class Host(Case):
         self.assert_clean(self.hud(gate=gate, prior_gdk="0", prior_ctx="0"))
         self.assert_clean(clean_log(extra=new("0xdb", OWNER, "0xea", gate=("0xea", OWNER))))
 
+    def test_creation_gate_cannot_supply_teardowns_saved_prior(self):
+        surface, owner = "0xda", "0xe9"
+        wrong_restore = free(surface, owner, OWNER, prior_gdk=owner, prior_ctx=OWNER)
+        # Skip the save and retain of the prior context, and its matching release.
+        wrong_restore = wrong_restore[2:-2] + wrong_restore[-1:]
+        lines = clean_log({"hud": [
+            *new(surface, OWNER, owner, gate=(owner, OWNER)), "MARK hud begin",
+            rec("GL_CREATE kind=framebuffer name=901 caller=libgtk-4.so.1", GTK),
+            *wrong_restore, "MARK hud end",
+        ]})
+        self.assert_diag(lines, "HOST_ORDER")
+
     def test_creation_gate_must_read_back_the_owner(self):
         for gate in [("0xe8", OWNER), ("0xe9", SIBLING), ("0xe9", "0")]:
             with self.subTest(gate=gate):

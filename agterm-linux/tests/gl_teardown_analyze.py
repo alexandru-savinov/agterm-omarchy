@@ -117,7 +117,7 @@ class Replay:
         self.ended = False
         self.host = []
         self.frees = []
-        self.free_floor = 0
+        self.host_floor = 0
         self.refs = collections.Counter()
 
     def diag(self, code, detail):
@@ -289,7 +289,7 @@ class Replay:
 
     def on_new_begin(self, record):
         surface = Surface()
-        tail = self.host[max(self.free_floor, len(self.host) - 3):]
+        tail = self.host[max(self.host_floor, len(self.host) - 3):]
         if len(tail) >= 2:
             area, retain = tail[-2:]
             # The GL gate binds the same area context creation already required. Its read-back borrows
@@ -300,6 +300,8 @@ class Replay:
             if area["call"] == "area_context" and area["ret"] != "0" \
                     and retain["call"] == "ref" and retain["arg"] == area["ret"]:
                 surface.gdk_owner = area["ret"]
+        # Creation binds its own context. A later free must save and retain the prior context afresh.
+        self.host_floor = len(self.host)
         self.open_bracket(record, "new", surface)
 
     def on_new_end(self, record):
@@ -345,7 +347,7 @@ class Replay:
             if seed.surface is surface and self.path == seed.path:
                 seed.live_at_free = seed.key in self.ledger
         self.open_bracket(record, "free", surface)
-        self.frees.append({"surface": surface, "path": self.path, "pre": self.host[self.free_floor:],
+        self.frees.append({"surface": surface, "path": self.path, "pre": self.host[self.host_floor:],
                            "post": len(self.host)})
 
     def on_free_end(self, record):
@@ -354,7 +356,7 @@ class Replay:
             return
         del self.brackets[record["tid"]]
         surface = opened[1]
-        self.frees[-1]["post"] = self.free_floor = len(self.host)
+        self.frees[-1]["post"] = self.host_floor = len(self.host)
         if self.path:
             self.path_state[self.path]["frees"] += 1
         if surface.pointer == record["surface"]:
