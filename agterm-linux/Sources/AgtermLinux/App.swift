@@ -440,9 +440,7 @@ let appCSS = """
     gtk_style_context_add_provider_for_display(display, provider, 600)
 }
 
-/// Custom symbolic icon search paths, highest priority first. The dist tarball ships them under
-/// `<bundle>/share/icons`; dev runs can point `AGTERM_ICON_RESOURCES` at `agterm-linux/Resources/icons`,
-/// or fall back to the common repo-root / package-root working directories.
+/// App icon search paths for the installed payload and source builds.
 nonisolated private func iconResourceCandidates() -> [String] {
     let env = ProcessInfo.processInfo.environment
     var candidates: [String] = []
@@ -453,16 +451,20 @@ nonisolated private func iconResourceCandidates() -> [String] {
         let executable = raw.path.hasPrefix("/") ? raw : cwd.appendingPathComponent(arg0)
         let bundleRoot = executable.resolvingSymlinksInPath().deletingLastPathComponent().deletingLastPathComponent()
         candidates.append(bundleRoot.appendingPathComponent("share/icons", isDirectory: true).path)
+        // Staging always puts the About dialog's application icon here, even without ImageMagick.
+        candidates.append(bundleRoot.appendingPathComponent("share/pixmaps", isDirectory: true).path)
+        candidates.append(bundleRoot.appendingPathComponent("share/agterm/icon-fallbacks", isDirectory: true).path)
     }
     let cwd = FileManager.default.currentDirectoryPath
-    candidates.append((cwd as NSString).appendingPathComponent("Resources/icons"))
-    candidates.append((cwd as NSString).appendingPathComponent("agterm-linux/Resources/icons"))
+    for package in [cwd, (cwd as NSString).appendingPathComponent("agterm-linux")] {
+        candidates.append((package as NSString).appendingPathComponent("Resources/icons"))
+        candidates.append((package as NSString).appendingPathComponent("Resources/icon-fallbacks"))
+    }
     return candidates
 }
 
-/// Register the custom symbolic icons (the macOS-matching toolbar glyphs: split / scratch / quick /
-/// new-workspace / new-session / flag) by adding their directory to the icon theme. Installed builds
-/// can also resolve them from the user's hicolor theme (see scripts/install-linux.sh).
+/// GTK checks the configured theme before hicolor. Private hicolor icons cover names that can
+/// be missing from GTK's built-in resources, including when the configured theme is absent.
 @MainActor private func installAppIcons() {
     guard let display = gdk_display_get_default() else { return }
     let theme = gtk_icon_theme_get_for_display(display)
