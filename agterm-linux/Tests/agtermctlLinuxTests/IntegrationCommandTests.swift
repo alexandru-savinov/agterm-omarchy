@@ -1,4 +1,5 @@
 import ArgumentParser
+import CoreFoundation
 import Foundation
 import LinuxIntegrations
 import Testing
@@ -328,9 +329,37 @@ struct IntegrationCommandTests {
         #expect(!FileManager.default.fileExists(atPath: fixture.home.appendingPathComponent(".claude").path))
     }
 
-    @Test("status JSON is stable and independent of the control socket")
-    func statusJSONProcess() throws {
-        let fixture = try CLIFixture()
+    @Test("status JSON is stable and independent of the control socket", arguments: [
+        (IntegrationState.notInstalled, false), (.notInstalled, true), (.installed, true), (.installed, false),
+        (.partial, true), (.conflict, true), (.updateAvailable, true), (.unavailable, true),
+    ])
+    func statusJSONProcess(state: IntegrationState, agentInstalled: Bool) throws {
+        let fixture = try CLIFixture(copyResources: state != .unavailable)
+        let install = ["integration", "install", "hooks", "--only", "opencode"]
+        if agentInstalled || state == .installed {
+            try fixture.installAgent("opencode", script: "#!/bin/sh\necho 1.2.3\n")
+        }
+        switch state {
+        case .installed, .partial, .updateAvailable:
+            try #require(try fixture.run(install).status == 0)
+        case .conflict, .unavailable:
+            try fixture.write("user plugin\n", to: fixture.home.appendingPathComponent(".config/opencode/plugins/agterm-status.js"))
+        case .notInstalled:
+            break
+        }
+        if state == .installed, !agentInstalled {
+            try FileManager.default.moveItem(at: fixture.root.appendingPathComponent("agent-bin/opencode"),
+                                             to: fixture.root.appendingPathComponent("offline-opencode"))
+        }
+        if state == .partial {
+            try #require(try fixture.run(install + ["--opencode-version", "skip"]).status == 0)
+        }
+        if state == .updateAvailable {
+            let source = fixture.resources.appendingPathComponent("agent-status/" + AgentHooksInstall.OpenCode.relativePath(version: .v1))
+            let bundled = try String(contentsOf: source, encoding: .utf8)
+            try fixture.write(bundled + "\n// updated bundled plugin\n", to: source)
+        }
+
         let result = try fixture.run(["integration", "status", "--json"])
         #expect(result.status == 0)
         let object = try #require(JSONSerialization.jsonObject(with: Data(result.output.utf8)) as? [String: Any])
@@ -339,11 +368,17 @@ struct IntegrationCommandTests {
         #expect(items.compactMap { $0["kind"] as? String } == [
             "cli", "claude-hooks", "codex-hooks", "pi-hooks", "opencode-plugin", "agent-skill",
         ])
+        let openCode = try #require(items.first { $0["kind"] as? String == "opencode-plugin" })
+        #expect(openCode["state"] as? String == state.rawValue)
+        let presence = try #require(openCode["agentInstalled"] as? NSNumber)
+        #expect(CFGetTypeID(presence) == CFBooleanGetTypeID())
+        #expect(presence.boolValue == agentInstalled)
         #expect(!result.output.contains("socket"))
 
         let text = try fixture.run(["integration", "status"])
         #expect(text.status == 0)
         #expect(text.output.contains("Pi Extension: Not installed"))
+        #expect(text.output.contains("OpenCode Plugin: \(state.label)"))
     }
 
     @Test func openCodeShimFailureDoesNotBlockOtherHooks() throws {

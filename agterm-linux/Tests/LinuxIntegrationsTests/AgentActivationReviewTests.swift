@@ -345,8 +345,8 @@ struct AgentActivationReviewTests {
         #expect(warning.contains("--opencode-version skip"))
     }
 
-    @Test(arguments: [false, true])
-    func openCodeMiseShimIsResolvedWithoutRunningIt(installed: Bool) throws {
+    @Test(arguments: [(false, false), (true, false), (false, true)])
+    func openCodeMiseShimIsResolvedWithoutRunningIt(installed: Bool, standalone: Bool) throws {
         let fixture = try Fixture()
         try fixture.makeHookResources()
         let mise = fixture.bin.appendingPathComponent("mise")
@@ -365,10 +365,22 @@ struct AgentActivationReviewTests {
         if installed { try fixture.write("#!/bin/sh\necho 1.2.3\n", to: agent, mode: 0o755) }
         try FileManager.default.createSymbolicLink(at: fixture.bin.appendingPathComponent("opencode"), withDestinationURL: mise)
 
-        let plan = try serviceFor(fixture).planAgentHooks(only: .opencode)
-        #expect(plan.canApply == installed)
+        let secondShim = fixture.root.appendingPathComponent("second-shim/opencode")
+        let standaloneAgent = fixture.root.appendingPathComponent("standalone/opencode")
+        try FileManager.default.createDirectory(at: secondShim.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: secondShim, withDestinationURL: mise)
+        if standalone {
+            try fixture.write("#!/bin/sh\necho 1.2.3\n", to: standaloneAgent, mode: 0o755)
+        }
+        let service = fixture.service(path: [fixture.bin, secondShim.deletingLastPathComponent(), standaloneAgent.deletingLastPathComponent()])
+        let plan = try service.planAgentHooks(only: .opencode)
+        #expect(plan.canApply == (installed || standalone))
+        if standalone {
+            #expect(plan.steps.contains { $0.path.hasSuffix("/plugins/agterm-status.js") })
+            #expect(!plan.warnings.contains { $0.contains("opencode: skipped") })
+        }
         #expect(!FileManager.default.fileExists(atPath: sentinel.path))
-        if !installed {
+        if !installed, !standalone {
             let warning = try #require(plan.warnings.first)
             #expect(warning.contains("skipped: not installed"))
             #expect(warning.contains("--opencode-version skip"))
@@ -377,6 +389,8 @@ struct AgentActivationReviewTests {
             #expect(warning.contains("exit status 42"))
             #expect(warning.contains("mise: opencode is not installed"))
         }
+        #expect(service.activationStatus(.opencode).agentInstalled == (installed || standalone))
+        #expect(!FileManager.default.fileExists(atPath: sentinel.path))
     }
 
     @Test func openCodeActivationStatusReadsPluginOwnershipAndClearsMissingPath() throws {
@@ -513,15 +527,15 @@ struct AgentActivationReviewTests {
         let executable = fixture.bin.appendingPathComponent("opencode")
         let service = serviceFor(fixture, version: .v1)
         try fixture.write("#!/bin/sh\necho 2.1.0\n", to: executable, mode: 0o755)
-        #expect(service.resolveOpenCode(forActivation: true).version == .v2)
+        #expect(service.resolveOpenCodeActivation().version == .v2)
         for version in AgentHooksInstall.OpenCode.Version.allCases {
             let base = fixture.home.appendingPathComponent(".config/opencode")
             let path = AgentHooksInstall.OpenCode.pluginPath(configurationDirectory: base.path, version: version)
             try fixture.write(AgentHooksInstall.OpenCode.marker(version: version) + "\n", to: URL(fileURLWithPath: path))
         }
         try fixture.write("#!/bin/sh\necho 3.0.0\n", to: executable, mode: 0o755)
-        #expect(service.resolveOpenCode(forActivation: true).version == nil)
-        #expect(serviceFor(fixture).resolveOpenCode(forActivation: true).version == nil)
+        #expect(service.resolveOpenCodeActivation().version == nil)
+        #expect(serviceFor(fixture).resolveOpenCodeActivation().version == nil)
     }
 
     @Test func codexDuplicateExternalHookBlocksInlineInstall() throws {

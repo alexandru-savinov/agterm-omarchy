@@ -16,6 +16,11 @@ struct OpenCodeDetection {
     var activationConflict: String?
 }
 
+struct OpenCodeExecutable {
+    var binary: URL?
+    var failure: String?
+}
+
 public extension IntegrationService {
     var openCodeConfigurationDirectory: URL? { resolveOpenCode().configurationDirectory }
 
@@ -81,11 +86,10 @@ extension IntegrationService {
     var skipsOpenCodeInstallation: Bool { skipOpenCode || openCodeOptedOut }
     var legacyOpenCodeDirectory: URL { environment.homeDirectory.appendingPathComponent(".config/opencode") }
 
-    func resolveOpenCode(forActivation: Bool = false, probeVersion: Bool = true) -> OpenCodeDetection {
-        if forActivation { return resolveOpenCodeActivation(probeVersion: probeVersion) }
+    func resolveOpenCode() -> OpenCodeDetection {
         let legacy = legacyOpenCodeDirectory
         if openCodeVersion == .v1 { return OpenCodeDetection(version: .v1, configurationDirectory: legacy) }
-        let discovery = discoverOpenCodeSettingsProfile(probeVersion: probeVersion)
+        let discovery = discoverOpenCodeSettingsProfile(probeVersion: true)
         let v2Directory = discovery.configurationDirectory
         var version = openCodeVersion ?? discovery.version
         if version == nil {
@@ -138,13 +142,21 @@ extension IntegrationService {
         ).map { URL(fileURLWithPath: $0) }
     }
 
-    private func resolveOpenCodeActivation(probeVersion: Bool) -> OpenCodeDetection {
-        let base = openCodeActivationDirectory
+    func openCodeActivationExecutable(resolveShim: Bool = true) -> OpenCodeExecutable {
         let executable = environment.agentExecutable(.opencode)
+        guard resolveShim, let executable else { return OpenCodeExecutable(binary: executable) }
+        return resolveOpenCodeExecutable(executable, environment: openCodeProbeEnvironment, directory: openCodeProbeDirectory)
+    }
+
+    func resolveOpenCodeActivation(probeVersion: Bool = true, executable resolvedExecutable: OpenCodeExecutable? = nil) -> OpenCodeDetection {
+        let base = openCodeActivationDirectory
+        let executable = resolvedExecutable ?? openCodeActivationExecutable(resolveShim: probeVersion)
+        // An explicit major can still drive hook setup when a PATH shim fails to resolve.
         var detection = OpenCodeDetection(version: openCodeVersion, configurationDirectory: base,
-                                          executableFound: executable != nil, versionProbeDeferred: !probeVersion)
-        if probeVersion, let executable {
-            let probe = probeOpenCodeVersion(executable, environment: openCodeProbeEnvironment)
+                                          executableFound: executable.binary != nil || executable.failure != nil,
+                                          versionProbeDeferred: !probeVersion, activationProbeFailure: executable.failure)
+        if probeVersion, let binary = executable.binary {
+            let probe = probeOpenCodeVersion(binary, environment: openCodeProbeEnvironment, directory: openCodeProbeDirectory)
             detection.activationProbeFailure = probe.failure
             if let major = probe.major {
                 detection.version = AgentHooksInstall.OpenCode.Version(rawValue: "v" + major)
@@ -193,28 +205,41 @@ extension IntegrationService {
         }
     }
 
-    private func probeOpenCodeVersion(
-        _ executable: URL, environment: [String: String], directory: URL? = nil
-    ) -> (major: String?, failure: String?) {
-        let directory = directory ?? URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
-        let binary: URL
-        if let mise = miseLauncher(for: executable, path: environment["PATH"], directory: directory) {
-            // Running the shim itself can install a lazy tool. Look up an existing binary first.
-            let lookup = runOpenCodeProbe(mise, arguments: ["which", "opencode"], environment: environment, directory: directory)
-            let command = "opencode --version was skipped because mise which opencode"
-            if let failure = lookup.failure {
-                let reason: OpenCodeProbeFailure.Reason = lookup.miseReportsMissingTool ? .notInstalled : failure.reason
-                return (nil, "\(reason.rawValue). \(command) \(failure.detail).\(lookup.stderrDetail)")
-            }
-            let path = lookup.output.trimmingCharacters(in: .whitespacesAndNewlines)
-            binary = URL(fileURLWithPath: path)
-            guard path.hasPrefix("/"), isOpenCodeProbeExecutable(binary),
-                  miseLauncher(for: binary, path: environment["PATH"], directory: directory) == nil else {
-                return (nil, "not installed. \(command) did not return an installed executable (exit status 0).\(lookup.stderrDetail)")
-            }
-        } else {
-            binary = executable
+    private func resolveOpenCodeExecutable(
+        _ executable: URL, environment: [String: String], directory: URL
+    ) -> OpenCodeExecutable {
+        let directories = environment["PATH"]?.components(separatedBy: ":").map { entry in
+            URL(fileURLWithPath: entry.isEmpty ? "." : entry, isDirectory: true, relativeTo: directory).absoluteURL
+        } ?? []
+        guard let mise = miseLauncher(for: executable, in: directories) else {
+            return OpenCodeExecutable(binary: executable)
         }
+        // Running the shim itself can install a lazy tool. Look up an existing binary first.
+        let lookup = runOpenCodeProbe(mise, arguments: ["which", "opencode"], environment: environment, directory: directory)
+        let path = lookup.output.trimmingCharacters(in: .whitespacesAndNewlines)
+        if lookup.failure == nil, path.hasPrefix("/") {
+            let binary = URL(fileURLWithPath: path)
+            if isOpenCodeProbeExecutable(binary), miseLauncher(for: binary, in: directories) == nil {
+                return OpenCodeExecutable(binary: binary)
+            }
+        }
+        // mise may defer to a standalone command farther down PATH.
+        if let standalone = directories.lazy.map({ $0.appendingPathComponent("opencode") }).first(where: {
+            isOpenCodeProbeExecutable($0) && miseLauncher(for: $0, in: directories) == nil
+        }) {
+            return OpenCodeExecutable(binary: standalone)
+        }
+        let command = "opencode --version was skipped because mise which opencode"
+        if let failure = lookup.failure {
+            let reason: OpenCodeProbeFailure.Reason = lookup.miseReportsMissingTool ? .notInstalled : failure.reason
+            return OpenCodeExecutable(failure: "\(reason.rawValue). \(command) \(failure.detail).\(lookup.stderrDetail)")
+        }
+        return OpenCodeExecutable(failure: "not installed. \(command) did not return an installed executable (exit status 0).\(lookup.stderrDetail)")
+    }
+
+    private func probeOpenCodeVersion(
+        _ binary: URL, environment: [String: String], directory: URL
+    ) -> (major: String?, failure: String?) {
         let probe = runOpenCodeProbe(binary, arguments: ["--version"], environment: environment, directory: directory)
         if let failure = probe.failure {
             return (nil, "\(failure.reason.rawValue). opencode --version \(failure.detail).\(probe.stderrDetail)")
@@ -225,7 +250,7 @@ extension IntegrationService {
         return (major, nil)
     }
 
-    private func miseLauncher(for executable: URL, path: String?, directory: URL) -> URL? {
+    private func miseLauncher(for executable: URL, in directories: [URL]) -> URL? {
         let resolved = executable.resolvingSymlinksInPath()
         if resolved.lastPathComponent == "mise" { return resolved }
         if let link = try? FileManager.default.destinationOfSymbolicLink(atPath: executable.path) {
@@ -233,9 +258,8 @@ extension IntegrationService {
             if target.lastPathComponent == "mise" { return target.absoluteURL }
         }
         // A dispatcher can have a different filename behind its PATH-visible mise launcher.
-        return path?.components(separatedBy: ":").lazy.map { entry in
-            let folder = URL(fileURLWithPath: entry.isEmpty ? "." : entry, isDirectory: true, relativeTo: directory)
-            return folder.appendingPathComponent("mise").absoluteURL
+        return directories.lazy.map {
+            $0.appendingPathComponent("mise")
         }.first { $0.resolvingSymlinksInPath() == resolved && isOpenCodeProbeExecutable($0) }
     }
 
@@ -249,6 +273,10 @@ extension IntegrationService {
         child["PATH"] = (environment.pathDirectories + [environment.userBinDirectory])
             .map(\.path).joined(separator: ":") + ":/usr/local/bin:/usr/bin:/bin"
         return child
+    }
+
+    private var openCodeProbeDirectory: URL {
+        URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
     }
 
     private func safeOpenCodeProbeEnvironment(_ environment: [String: String]) -> [String: String] {
@@ -348,8 +376,11 @@ extension IntegrationService {
         let directory = URL(fileURLWithPath: String(fields[0]), isDirectory: true)
         let executable = URL(fileURLWithPath: String(fields[1]), relativeTo: directory).absoluteURL
         let found = !fields[1].isEmpty && isOpenCodeProbeExecutable(executable)
-        let major = probeVersion && found
-            ? probeOpenCodeVersion(executable, environment: loginEnvironment, directory: directory).major : nil
+        var major: String?
+        if probeVersion, found,
+           let binary = resolveOpenCodeExecutable(executable, environment: loginEnvironment, directory: directory).binary {
+            major = probeOpenCodeVersion(binary, environment: loginEnvironment, directory: directory).major
+        }
         let path = AgentHooksInstall.OpenCode.configurationDirectory(
             home: loginEnvironment["HOME"] ?? environment.homeDirectory.path,
             opencodeConfigDirectory: loginEnvironment["OPENCODE_CONFIG_DIR"],

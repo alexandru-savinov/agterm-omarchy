@@ -190,12 +190,19 @@ extension IntegrationService {
     }
 
     func activationOpenCodePluginStatus() -> IntegrationItemStatus {
+        let executable = openCodeActivationExecutable()
+        let plugin = activationOpenCodePluginState(executable: executable)
+        return IntegrationItemStatus(kind: plugin.kind, state: plugin.state, path: plugin.path, version: plugin.version,
+                                     detail: plugin.detail, agentInstalled: executable.binary != nil)
+    }
+
+    private func activationOpenCodePluginState(executable: OpenCodeExecutable) -> IntegrationItemStatus {
         let candidates = openCodeActivationPluginPaths()
         guard !openCodeOptedOut, candidates.contains(where: { IntegrationFilesystem.itemType($0.path) != nil }) else {
             return checkedOpenCodePluginStatus(candidates: candidates, agentActivation: true)
         }
         // Use the same probe and profile selection as hook activation. Other majors' entrypoints can remain on disk.
-        let detection = resolveOpenCode(forActivation: true)
+        let detection = resolveOpenCodeActivation(executable: executable)
         if let conflict = detection.activationConflict {
             return IntegrationItemStatus(kind: .opencodePlugin, state: .conflict,
                                          path: detection.configurationDirectory?.path, detail: conflict)

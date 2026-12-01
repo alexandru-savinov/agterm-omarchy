@@ -23,7 +23,7 @@ public extension IntegrationService {
                                        operations: [])
             }
             let detection = agent == .opencode
-                ? resolveOpenCode(forActivation: true, probeVersion: install && probeOpenCodeVersion) : nil
+                ? resolveOpenCodeActivation(probeVersion: install && probeOpenCodeVersion) : nil
             let plan = try planAgent(agent, install: install, openCode: detection)
             if !install, !plan.canApply, plan.conflicts.isEmpty, !agentIsInstalled(agent, openCode: detection) {
                 return IntegrationPlan(kind: .hooks, steps: [],

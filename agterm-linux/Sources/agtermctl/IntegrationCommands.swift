@@ -94,12 +94,12 @@ struct Integration: ParsableCommand {
             for item in snapshot.items {
                 let path = item.path.map { " (\($0))" } ?? ""
                 let label: String
-                switch (item.agentInstalled, item.state) {
-                case (false?, _): label = "Not installed"
-                case (true?, .installed): label = "Installed, hooks current"
-                case (true?, .notInstalled): label = "Installed, hooks missing"
-                case (true?, _): label = "Installed, hooks \(item.state.label.lowercased())"
-                case (nil, _): label = item.state.label
+                switch (item.kind, item.agentInstalled, item.state) {
+                case (.opencodePlugin, _, _), (_, nil, _): label = item.state.label
+                case (_, false?, _): label = "Not installed"
+                case (_, true?, .installed): label = "Installed, hooks current"
+                case (_, true?, .notInstalled): label = "Installed, hooks missing"
+                case (_, true?, _): label = "Installed, hooks \(item.state.label.lowercased())"
                 }
                 print("\(item.kind.title): \(label)\(path)")
                 if !item.detail.isEmpty { print("  \(item.detail)") }
