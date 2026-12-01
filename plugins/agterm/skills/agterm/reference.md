@@ -1611,16 +1611,28 @@ shell (no controlling terminal — `/dev/tty` errors). See examples.md for usage
 
 ## Linux integration management
 
-These Linux-only commands inspect or install local files and never connect to the agterm control
-socket. They work when the app is stopped, ignore `--socket`, and operate separately from the runtime control commands above.
+These Linux-only commands manage local files and work while agterm is stopped.
 
-- `integration status [--json]` — inspect the command-line tool, Claude Code hooks, Codex hooks, Pi hooks, OpenCode plugin, and
-  agent skill in that stable order. JSON is `{"items":[...]}`; each item has `kind`, `state`, `path`,
-  optional `version`, and `detail`. `state` is `not-installed`, `installed`, `update-available`,
-  `partial`, `conflict`, or `unavailable`.
-- `integration install hooks [--dry-run] [--json] [--opencode-version v1|v2|skip]` — preview or safely apply the agent
-  hook plan. OpenCode uses the detected major or an existing managed entrypoint; an unknown major is skipped unless chosen. It preserves settings, symlinks, file modes, and backups; malformed files or unrelated
-  custom hooks are conflicts.
+- `integration status [--json]` — inspect the command-line tool, Claude Code hooks, Codex hooks, Pi hooks,
+  OpenCode plugin, and agent skill in that order.
+  JSON is `{"items":[...]}` with a `kind`, `state`, `detail`, optional `path` and `version`, and `agentInstalled` on each agent hook item.
+  An installed agent has `state: "installed"` for current hooks or `state: "not-installed"` for missing hooks.
+  Protected files and unavailable resources have their own states and details.
+- `integration install hooks [--only claude|codex|pi|opencode] [--dry-run] [--json] [--opencode-version v1|v2|skip]`
+  — install hooks for all detected agents or only the selected one.
+  The command creates missing profiles and respects `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `PI_CODING_AGENT_DIR`, and OpenCode's `OPENCODE_CONFIG_DIR` and `XDG_CONFIG_HOME`.
+  Pi accepts local `file://` URLs, and an empty `OPENCODE_CONFIG_DIR` selects the global config.
+  OpenCode uses its reported major when available, with a fallback from `--opencode-version v1|v2` or one existing managed entrypoint.
+  Choose `--opencode-version` when the probe is unavailable and the two directories contain different managed versions.
+  OpenCode v1 reuses an existing global plugin when the override has no managed v1 copy.
+  An unsupported reported major is skipped.
+  The dry-run preview uses the fallback or an existing entrypoint without running OpenCode or shell startup.
+  Existing files are backed up before the first change and subsequent writes retain that backup and other integrations.
+  Resolve any duplicate agterm command in `hooks.json` or disabled hooks setting before activation.
+  Use Codex's `/hooks` to review and trust new commands.
+- `integration uninstall hooks --only claude|codex|pi|opencode [--dry-run] [--json]` — remove agterm-owned hooks for that agent from the selected profile.
+  This preserves other hooks, backups, and shared agterm scripts.
+  OpenCode removal also checks its global v1 plugin directory, and customized Pi and OpenCode plugins are kept.
 - `integration install skill [--dry-run] [--json]` — preview or safely install/update the bundled
   skill in detected Claude Code and Codex destinations. It replaces only agterm-managed content.
 - `integration install keymap --profile omarchy [--config-dir DIR] [--dry-run] [--json]` — add the opt-in

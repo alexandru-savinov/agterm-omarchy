@@ -413,6 +413,38 @@ struct AgentHooksInstallTests {
         #expect(contents.contains("[[hooks.Stop]]"))
     }
 
+    @Test func codexNotifierWithLegacyFilenameArgumentIsPreserved() {
+        let existing = "notify = [\"herdr\", \"\(scriptDir)/codex-notify.sh\"]\n"
+        let settings = mergedContents(AgentHooksInstall.mergeCodexConfig(existing: existing, scriptDir: scriptDir))
+        let activation = mergedContents(
+            AgentHooksInstall.configureCodexConfig(existing: existing, scriptDir: scriptDir, install: true))
+        #expect(settings.hasPrefix(existing))
+        #expect(activation.hasPrefix(existing))
+    }
+
+    @Test func codexActivationRecognizesCRLFMarkers() {
+        let prefix = "model = \"fixture\"\r\n"
+        let block = mergedContents(
+            AgentHooksInstall.configureCodexConfig(existing: "", scriptDir: scriptDir, install: true))
+        let existing = prefix + "\r\n" + block.replacingOccurrences(of: "\n", with: "\r\n")
+        #expect(AgentHooksInstall.configureCodexConfig(existing: existing, scriptDir: scriptDir, install: true) == .unchanged)
+        #expect(AgentHooksInstall.configureCodexConfig(existing: existing, scriptDir: scriptDir, install: false)
+                == .merged(contents: prefix))
+    }
+
+    @Test(arguments: ["\"\"\"", "'''"])
+    func codexActivationIgnoresMarkersInsideMultilineStrings(delimiter: String) {
+        let block = mergedContents(
+            AgentHooksInstall.configureCodexConfig(existing: "", scriptDir: scriptDir, install: true))
+        let existing = "instructions = \(delimiter)\n\(block)\(delimiter)\n"
+        #expect(AgentHooksInstall.configureCodexConfig(existing: existing, scriptDir: scriptDir, install: false) == .unchanged)
+        let installed = mergedContents(
+            AgentHooksInstall.configureCodexConfig(existing: existing, scriptDir: scriptDir, install: true))
+        #expect(installed.hasPrefix(existing))
+        #expect(AgentHooksInstall.configureCodexConfig(existing: installed, scriptDir: scriptDir, install: false)
+                == .merged(contents: existing))
+    }
+
     @Test func mergeCodexConfigPreservesCommentsAndOtherNotify() {
         let existing = """
         # my codex config

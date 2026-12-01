@@ -70,9 +70,67 @@ including setup's `swift-compat`.
 Because `--purge-state` deletes `swift-compat`, and the build helpers silently skip a missing one,
 run `scripts/setup-omarchy.sh --skip-packages` again before rebuilding from source after a purge.
 
-Uninstalling the application leaves the hooks and skills that **Preferences ▸ Integrations** or
-`agtermctl integration install` added. Remove those edits by hand when you want to remove the integration.
-They stay behind pointing at an `agtermctl` that no longer exists:
+### Agent status hooks
+
+On Omarchy, activate agterm's status hooks for Claude Code, Codex, Pi, and OpenCode with one command:
+
+```sh
+agtermctl integration status
+agtermctl integration install hooks --dry-run
+agtermctl integration install hooks
+```
+
+Run these commands as your desktop user from the agterm installation you want the hooks to use.
+Use `/usr/bin/agtermctl` to select the Arch package when a personal install also appears on your PATH.
+The package leaves activation to you.
+The installer creates missing profiles for detected agent executables and reports skipped agents.
+It keeps existing settings and other integrations such as herdr, saves the first version of each changed configuration file as `.bak`, and can be rerun safely.
+Same-named user-owned plugins and incompatible Codex TOML are reported as conflicts.
+Updates publish complete files and shared assets atomically.
+First backups are independent copies synced before a change.
+An unusable backup path blocks the affected update or removal.
+The CLI checks for edits before replacing a file.
+An editor save made between that check and the replacement rename can be lost.
+
+Use `--only claude`, `--only codex`, `--only pi`, or `--only opencode` to activate an individual agent.
+Claude Code honors `CLAUDE_CONFIG_DIR`, Codex honors `CODEX_HOME`, Pi honors `PI_CODING_AGENT_DIR`, and OpenCode honors `OPENCODE_CONFIG_DIR` and `XDG_CONFIG_HOME`.
+Pi accepts a local `file://` URL, and the OpenCode CLI integration treats an empty `OPENCODE_CONFIG_DIR` as unset.
+The CLI detects OpenCode on `PATH` or in `~/.local/bin` and uses its reported major.
+Use `--opencode-version v1|v2` as a fallback when detection is unavailable, or `--opencode-version skip` to omit OpenCode.
+The CLI requires that choice if detection is unavailable and the global and override directories contain different managed versions.
+OpenCode v1 reuses an existing managed global plugin when the override has no managed v1 copy.
+During a dry run, the CLI reads an existing entrypoint or uses the supplied fallback to preview OpenCode without running the agent or shell startup.
+If Codex hooks are disabled through `features.hooks` or its `features.codex_hooks` alias, or `hooks.json` already registers an agterm command, the CLI reports the setting or conflict for you to resolve.
+Review Codex's new commands with `/hooks` to trust them, then restart OpenCode and restart Pi or run `/reload` there.
+
+To remove an agent's entries, use the same profile environment:
+
+```sh
+agtermctl integration uninstall hooks --only claude
+agtermctl integration uninstall hooks --only codex
+agtermctl integration uninstall hooks --only pi
+agtermctl integration uninstall hooks --only opencode
+```
+
+Removal preserves other hooks, backups, and the shared agterm scripts that other installed agents may use.
+A shared asset refresh replaces a script only when its bytes match a shipped version, including pristine wrappers generated with a previous `agtermctl` path.
+After moving `agtermctl`, rerun hook installation to archive those wrappers and regenerate them for the current path.
+The refresh reports the path of a customized script and leaves it in place.
+It saves recognized older bytes under `.agterm-previous` and keeps retired shipped scripts, Pi and OpenCode plugins, and their backups at their existing paths.
+Only the agent installer creates or updates those plugins, including when an agent's plugin directory points into the shared tree.
+The refresh checks both default and selected agent profiles and reports any configuration file, shell startup file, or CLI that resolves inside the shared tree.
+It also reports a conflict if a profile symlink loops or exceeds the resolution limit.
+If a plugin changes just before removal, agterm restores the moved file or reports the sibling path where it was saved.
+OpenCode removal also checks the global v1 plugin directory because OpenCode v1 loads it alongside an override.
+Customized Pi and OpenCode plugins are kept and reported as conflicts.
+If agterm has already been removed, reinstall it to run the uninstall command or remove the entries by hand.
+Claude's guarded commands exit quietly after package removal.
+With an executable `/usr/bin/timeout`, Claude's packaged launcher gives each control request three seconds, with one extra second before forced termination.
+
+### Other integration files
+
+Remove the following files or entries by hand after using the broader **Preferences ▸ Integrations** plans
+if you want to clean up after uninstalling:
 - the agent-status scripts in `~/.config/agterm/agent-status/`, which carry the `agtermctl` path baked
   in at install time (kept with the rest of `~/.config/agterm`);
 - the hook entries merged into `~/.claude/settings.json` and the agterm hook block in
@@ -81,8 +139,8 @@ They stay behind pointing at an `agtermctl` that no longer exists:
 - the skill copy in `~/.claude/skills/agterm` and `~/.codex/skills/agterm`, plus the Pi extension
   (`~/.pi/agent/extensions/agterm-status.ts`) and the OpenCode plugin when those were installed.
 
-The hooks are no-ops outside an agterm session, so the leftovers are inert rather than failing, but the
-skill still teaches an agent to call `agtermctl`.
+The copied scripts only send status from an agterm session.
+The skill keeps documenting `agtermctl` even after the executable is removed.
 For a VM with the documented EGL failure, add `--software-rendering` when installing; see [Rendering](#rendering).
 The installed runtime includes Swift libraries, libghostty, zmx, themes, shell integration, terminfo,
 and the agent integration resources; the source checkout is not needed to run it.
@@ -204,6 +262,7 @@ The commands work offline and use the configured keymap directory for the CLI's 
 including Debug settings when applicable. Use `--config-dir DIR` on both commands to target a specific directory.
 They preserve user mappings outside the managed block.
 Before replacing an existing keymap, they make an independent byte copy in a sibling `*.omarchy-*.bak`.
+They check that the backup still contains the original bytes in an independent file before publication.
 If uninstalling a pristine keymap created by the installer, they rename it to the backup path.
 If the keymap is a symlink, they update and back up its regular file target.
 Replacements are atomic. The commands check for changes to the keymap and re-resolve its directory immediately before renaming.

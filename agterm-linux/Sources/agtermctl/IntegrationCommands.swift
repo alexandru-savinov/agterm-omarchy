@@ -5,7 +5,7 @@ import agtermCore
 
 struct Integration: ParsableCommand {
     static let configuration = CommandConfiguration(
-        abstract: "Inspect or install local agterm integrations (no running app required).",
+        abstract: "Manage local agterm integrations (no running app required).",
         subcommands: [Status.self, Install.self, Uninstall.self, Omarchy.self]
     )
 
@@ -61,15 +61,23 @@ struct Integration: ParsableCommand {
         var socket: String?
 
         func run() throws {
-            let snapshot = IntegrationService().status()
+            let snapshot = IntegrationService().status(agentActivation: true)
             if json {
                 try printJSON(snapshot)
                 return
             }
             for item in snapshot.items {
                 let path = item.path.map { " (\($0))" } ?? ""
-                print("\(item.kind.title): \(item.state.label)\(path)")
-                print("  \(item.detail)")
+                let label: String
+                switch (item.agentInstalled, item.state) {
+                case (false?, _): label = "Not installed"
+                case (true?, .installed): label = "Installed, hooks current"
+                case (true?, .notInstalled): label = "Installed, hooks missing"
+                case (true?, _): label = "Installed, hooks \(item.state.label.lowercased())"
+                case (nil, _): label = item.state.label
+                }
+                print("\(item.kind.title): \(label)\(path)")
+                if !item.detail.isEmpty { print("  \(item.detail)") }
             }
         }
     }
@@ -82,12 +90,15 @@ struct Integration: ParsableCommand {
         @Argument(help: "Integration to install: hooks, skill, or keymap.")
         var integration: String
 
+        @Option(name: .long, help: "Install hooks for just this agent: claude, codex, pi, or opencode.")
+        var only: IntegrationHookAgent?
+
         @OptionGroup var keymap: KeymapProfileOptions
 
         @Option(name: .long, help: "Choose the OpenCode plugin major when detection is unavailable: v1, v2, or skip.")
         var opencodeVersion: String?
 
-        @Flag(name: .long, help: "Print the exact plan without changing files.")
+        @Flag(name: .long, help: "Preview changes without writing files or running version detection.")
         var dryRun = false
 
         @Flag(name: .long, help: "Print the plan or result as JSON.")
@@ -103,11 +114,12 @@ struct Integration: ParsableCommand {
             guard ["hooks", "skill", "keymap"].contains(integration) else {
                 throw ValidationError("integration must be hooks, skill, or keymap")
             }
-            if integration == "keymap" {
-                try keymap.requireOmarchy()
-                if opencodeVersion != nil { throw ValidationError("--opencode-version applies to hooks") }
-            } else if keymap.profile != nil || keymap.configDir != nil {
-                throw ValidationError("--profile and --config-dir apply to keymap")
+            try keymap.validate(for: integration)
+            if integration != "hooks", only != nil || opencodeVersion != nil {
+                throw ValidationError("--only and --opencode-version require hooks")
+            }
+            if opencodeVersion != nil, let only, only != .opencode {
+                throw ValidationError("--opencode-version requires OpenCode to be selected")
             }
         }
 
@@ -116,36 +128,54 @@ struct Integration: ParsableCommand {
                                              skipOpenCode: opencodeVersion == "skip")
             let plan: IntegrationPlan
             switch integration {
-            case "hooks": plan = try service.planHooks()
+            case "hooks": plan = try service.planAgentHooks(only: only, probeOpenCodeVersion: !dryRun)
             case "skill": plan = try service.planSkill()
             default: plan = try service.planOmarchyKeymap(install: true, configDirectory: keymap.directory)
             }
-            try applyIntegrationPlan(plan, with: service, dryRun: dryRun, json: json)
+            try runIntegrationPlan(plan, service: service, dryRun: dryRun, json: json)
         }
     }
 
     struct Uninstall: ParsableCommand {
-        static let configuration = CommandConfiguration(abstract: "Remove the managed Omarchy keymap profile.")
+        static let configuration = CommandConfiguration(abstract: "Remove agterm-owned agent hooks or the Omarchy keymap profile.")
 
-        @Argument(help: "Integration to uninstall: keymap.") var integration: String
+        @Argument(help: "Integration to uninstall: hooks or keymap.")
+        var integration: String
+
+        @Option(name: .long, help: "Remove hooks for this agent: claude, codex, pi, or opencode.")
+        var only: IntegrationHookAgent?
+
         @OptionGroup var keymap: KeymapProfileOptions
-        @Flag(help: "Print the exact plan without changing files.") var dryRun = false
-        @Flag(help: "Print the plan or result as JSON.") var json = false
+
+        @Flag(name: .long, help: "Print the exact plan without changing files.")
+        var dryRun = false
+
+        @Flag(name: .long, help: "Print the plan or result as JSON.")
+        var json = false
+
         @Option(name: .long, help: "Ignored compatibility option; integrations do not use the control socket.")
         var socket: String?
 
         func validate() throws {
-            guard integration == "keymap" else { throw ValidationError("integration must be keymap") }
-            try keymap.requireOmarchy()
+            guard ["hooks", "keymap"].contains(integration) else {
+                throw ValidationError("integration must be hooks or keymap")
+            }
+            try keymap.validate(for: integration)
+            if integration == "hooks", only == nil { throw ValidationError("uninstall hooks requires --only") }
+            if integration == "keymap", only != nil { throw ValidationError("--only requires hooks") }
         }
 
         func run() throws {
             let service = IntegrationService()
-            let plan = try service.planOmarchyKeymap(install: false, configDirectory: keymap.directory)
-            try applyIntegrationPlan(plan, with: service, dryRun: dryRun, json: json)
+            let plan = try integration == "hooks"
+                ? service.planAgentHooks(only: only, install: false)
+                : service.planOmarchyKeymap(install: false, configDirectory: keymap.directory)
+            try runIntegrationPlan(plan, service: service, dryRun: dryRun, json: json)
         }
     }
 }
+
+extension IntegrationHookAgent: ExpressibleByArgument {}
 
 struct KeymapProfileOptions: ParsableArguments {
     @Option(help: "Keymap profile to manage: omarchy.") var profile: String?
@@ -153,14 +183,18 @@ struct KeymapProfileOptions: ParsableArguments {
 
     var directory: URL? { configDir.map { URL(fileURLWithPath: $0, isDirectory: true) } }
 
-    func requireOmarchy() throws {
-        guard profile == "omarchy" else { throw ValidationError("keymap requires --profile omarchy") }
-        if configDir == "" { throw ValidationError("--config-dir must not be empty") }
+    func validate(for integration: String) throws {
+        if integration == "keymap" {
+            guard profile == "omarchy" else { throw ValidationError("keymap requires --profile omarchy") }
+            if configDir == "" { throw ValidationError("--config-dir must not be empty") }
+        } else if profile != nil || configDir != nil {
+            throw ValidationError("--profile and --config-dir apply to keymap")
+        }
     }
 }
 
-private func applyIntegrationPlan(_ plan: IntegrationPlan, with service: IntegrationService,
-                                  dryRun: Bool, json: Bool) throws {
+private func runIntegrationPlan(_ plan: IntegrationPlan, service: IntegrationService,
+                                dryRun: Bool, json: Bool) throws {
     if dryRun {
         if json { try printJSON(PlanPreview(plan)) } else { print(plan.summary) }
         if !plan.conflicts.isEmpty { throw ExitCode(rawValue: 2) }
@@ -171,7 +205,12 @@ private func applyIntegrationPlan(_ plan: IntegrationPlan, with service: Integra
             if json { try printJSON(PlanPreview(plan)) } else { writeError(plan.summary) }
             throw ExitCode(rawValue: 2)
         }
-        if json { try printJSON(PlanPreview(plan)) } else { print("No changes are needed.") }
+        if json {
+            try printJSON(PlanPreview(plan))
+        } else {
+            print("No changes are needed.")
+            for warning in plan.warnings { print("Warning: \(warning)") }
+        }
         return
     }
     let result = try service.apply(plan)
@@ -182,6 +221,7 @@ private func applyIntegrationPlan(_ plan: IntegrationPlan, with service: Integra
             print("\(operation.success ? "OK" : "FAILED") \(operation.action): \(operation.path)")
             print("  \(operation.message)")
         }
+        for warning in result.warnings { print("Warning: \(warning)") }
         for conflict in result.conflicts { print("SKIPPED conflict: \(conflict)") }
     }
     if !result.results.allSatisfy(\.success) { throw ExitCode(rawValue: 4) }

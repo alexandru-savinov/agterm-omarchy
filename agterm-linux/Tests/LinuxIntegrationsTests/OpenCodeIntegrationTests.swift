@@ -21,7 +21,8 @@ struct OpenCodeIntegrationTests {
         let plugin = fixture.home.appendingPathComponent(
             ".config/opencode/plugins/agterm-status.js")
         try fixture.write(
-            "\(AgentHooksInstall.opencodePluginMarker)\nold\n", to: plugin)
+            "\(AgentHooksInstall.opencodePluginMarker)\nexport const AgtermStatusPlugin = async () => ({ updated: true })\n",
+            to: fixture.resources.appendingPathComponent("agent-status/opencode/agterm-status.js"))
         #expect(service.status()[.opencodePlugin]?.state == .updateAvailable)
         #expect(try service.apply(service.planHooks()).succeeded)
         #expect(service.status()[.opencodePlugin]?.state == .installed)

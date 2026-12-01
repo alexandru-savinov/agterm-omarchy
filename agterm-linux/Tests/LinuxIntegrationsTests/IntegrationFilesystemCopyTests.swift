@@ -242,6 +242,24 @@ struct IntegrationFilesystemCopyTests {
         #expect(abs(controlStamp.timeIntervalSince(backdated)) < 1)
     }
 
+    @Test("an edit during staging survives directory publication")
+    func directoryEditDuringStaging() throws {
+        let fixture = try Fixture()
+        let source = fixture.root.appendingPathComponent("source")
+        let destination = fixture.root.appendingPathComponent("destination")
+        let entry = destination.appendingPathComponent("entry")
+        try fixture.write("bundled", to: source.appendingPathComponent("entry"))
+        try fixture.write("original", to: entry)
+
+        #expect(throws: IntegrationServiceError.self) {
+            try IntegrationFilesystem.apply(replaceDirectory(from: source, to: destination), copyTree: { from, to in
+                try IntegrationFilesystem.installCopy(from: from, to: to)
+                try fixture.write("concurrent edit", to: entry)
+            })
+        }
+        #expect(try contents(of: entry) == "concurrent edit")
+    }
+
     @Test("a failing staging copy leaves neither a destination nor staging residue")
     func stagingCopyFailureLeavesNoResidue() throws {
         struct StageFailure: Error {}

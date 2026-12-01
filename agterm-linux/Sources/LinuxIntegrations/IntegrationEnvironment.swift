@@ -1,4 +1,5 @@
 import Foundation
+import agtermCore
 
 public struct IntegrationEnvironment: Sendable {
     public let homeDirectory: URL
@@ -42,7 +43,7 @@ public struct IntegrationEnvironment: Sendable {
         if rawExecutable.contains("/") {
             executable = URL(fileURLWithPath: rawExecutable, relativeTo: cwd).standardizedFileURL
         } else if let onPath = paths.lazy.map({ $0.appendingPathComponent(rawExecutable) })
-            .first(where: Self.isExecutableCLI) {
+            .first(where: Self.isExecutableCommand) {
             executable = onPath.standardizedFileURL
         } else {
             executable = cwd.appendingPathComponent(rawExecutable).standardizedFileURL
@@ -70,6 +71,70 @@ public struct IntegrationEnvironment: Sendable {
 
     public var hooksDirectory: URL {
         homeDirectory.appendingPathComponent(".config/agterm/agent-status", isDirectory: true)
+    }
+
+    func hasAgentExecutable(_ agent: IntegrationHookAgent) -> Bool {
+        agentExecutable(agent) != nil
+    }
+
+    func agentExecutable(_ agent: IntegrationHookAgent) -> URL? {
+        (pathDirectories + [userBinDirectory]).lazy.map { $0.appendingPathComponent(agent.rawValue) }
+            .first(where: Self.isExecutableCommand)
+    }
+
+    var defaultPiAgentDirectory: URL {
+        homeDirectory.appendingPathComponent(".pi/agent", isDirectory: true)
+    }
+
+    var piAgentDirectory: URL {
+        guard let value = probeEnvironment["PI_CODING_AGENT_DIR"], !value.isEmpty else {
+            return defaultPiAgentDirectory
+        }
+        if value == "~" { return homeDirectory }
+        if value.hasPrefix("~/") {
+            return homeDirectory.appendingPathComponent(String(value.dropFirst(2)), isDirectory: true).standardizedFileURL
+        }
+        if value.hasPrefix("file://"), let file = URL(string: value), !file.path.isEmpty,
+           file.host.map({ $0.isEmpty || $0.lowercased() == "localhost" }) ?? true {
+            return URL(fileURLWithPath: file.path, isDirectory: true).standardizedFileURL
+        }
+        return URL(fileURLWithPath: value, isDirectory: true).standardizedFileURL
+    }
+
+    var piExtensionFile: URL {
+        piAgentDirectory.appendingPathComponent("extensions/agterm-status.ts")
+    }
+
+    var defaultCodexProfile: URL { homeDirectory.appendingPathComponent(".codex", isDirectory: true) }
+
+    var codexSettingsFile: URL {
+        let profile = AgentHooksInstall.Codex.home(
+            codexHome: probeEnvironment["CODEX_HOME"], workingDirectory: FileManager.default.currentDirectoryPath
+        ).map { URL(fileURLWithPath: $0, isDirectory: true) }
+        return (profile ?? defaultCodexProfile).appendingPathComponent("config.toml")
+    }
+
+    var defaultClaudeProfile: URL { homeDirectory.appendingPathComponent(".claude", isDirectory: true) }
+
+    var claudeSettingsFile: URL {
+        let profile = probeEnvironment["CLAUDE_CONFIG_DIR"].flatMap { $0.isEmpty ? nil : $0 }
+            .map { URL(fileURLWithPath: $0, isDirectory: true) }
+            ?? defaultClaudeProfile
+        return profile.appendingPathComponent("settings.json")
+    }
+
+    var claudeHooksExecutable: String {
+        let bin = executableURL.resolvingSymlinksInPath().deletingLastPathComponent()
+        let payload = bin.deletingLastPathComponent().path
+        // The personal archive installer keeps the payload at a fixed path under its prefix.
+        if bin.lastPathComponent == "bin", payload.hasSuffix("/lib/agterm"), payload != "/usr/lib/agterm" {
+            return bin.appendingPathComponent("agterm-agent-status").path
+        }
+        return "/usr/bin/agterm-agent-status"
+    }
+
+    func hasExecutableClaudeLauncher(_ path: String) -> Bool {
+        Self.isExecutableCommand(URL(fileURLWithPath: path))
     }
 
     var launcherOwnershipFile: URL {
@@ -118,7 +183,7 @@ public struct IntegrationEnvironment: Sendable {
         let transientBundleTarget = portableLauncherAllowed ? nil : bundledCLI()?.resolvingSymlinksInPath()
         for directory in pathDirectories {
             let candidate = directory.appendingPathComponent("agtermctl")
-            guard Self.isExecutableCLI(candidate) else { continue }
+            guard Self.isExecutableCommand(candidate) else { continue }
             // linuxdeploy may prepend the mounted AppImage's usr/bin to PATH. That executable disappears
             // after exit, so keep scanning for a persistent host installation in sandboxed builds.
             if candidate.resolvingSymlinksInPath() == transientBundleTarget { continue }
@@ -128,10 +193,10 @@ public struct IntegrationEnvironment: Sendable {
     }
 
     func packageCLI() -> URL? {
-        knownCommandLineTools.first(where: Self.isExecutableCLI)
+        knownCommandLineTools.first(where: Self.isExecutableCommand)
     }
 
-    private static func isExecutableCLI(_ url: URL) -> Bool {
+    private static func isExecutableCommand(_ url: URL) -> Bool {
         FileManager.default.isExecutableFile(atPath: url.path)
             && (try? url.resolvingSymlinksInPath().resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
     }

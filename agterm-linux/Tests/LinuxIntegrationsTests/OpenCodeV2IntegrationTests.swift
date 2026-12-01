@@ -51,6 +51,9 @@ struct OpenCodeV2IntegrationTests {
         try fixture.write("\(marker)\nexport default () => {}\n",
                           to: fixture.resources.appendingPathComponent("agent-status/opencode/agterm-v2/tui.js"))
         try fixture.write("#!/bin/sh\nprintf '2.1.0\\n'\n", to: fixture.bin.appendingPathComponent("opencode"), mode: 0o755)
+        // The system login profile can prepend a real OpenCode installation to the fixture PATH.
+        try fixture.write("export PATH=\(CommandRestore.shellQuotedLine([fixture.bin.path])):$PATH\n",
+                          to: fixture.home.appendingPathComponent(".zshrc"))
         let base = fixture.home.appendingPathComponent(".config/opencode")
         try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
         let service = fixture.service(path: [fixture.bin])
@@ -75,10 +78,10 @@ struct OpenCodeV2IntegrationTests {
         _ = try service.apply(plan)
         #expect(try String(contentsOf: path, encoding: .utf8) == "// my plugin\n")
         let marker = AgentHooksInstall.OpenCode.marker(version: .v2)
-        try fixture.write("\(marker)\nold\n", to: path)
+        try fixture.write(LifecyclePlugin.seal("\(marker)\nold\n"), to: path)
         try fixture.write("\(marker)\nnew\n", to: fixture.resources.appendingPathComponent("agent-status/opencode/agterm-v2/tui.js"))
         #expect(service.detectedOpenCodeVersion() == .v2)
         #expect(try service.apply(service.planHooks()).succeeded)
-        #expect(try String(contentsOf: path, encoding: .utf8) == "\(marker)\nnew\n")
+        #expect(try String(contentsOf: path, encoding: .utf8) == LifecyclePlugin.seal("\(marker)\nnew\n"))
     }
 }

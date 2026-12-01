@@ -127,6 +127,29 @@ struct OmarchyKeymapTests {
         #expect(try Data(contentsOf: path).suffix(original.count) == original)
     }
 
+    @Test(arguments: [true, false])
+    func omarchyKeymapChangedBackupBlocksPublication(replaceWithHardLink: Bool) throws {
+        let fixture = try KeymapFixture()
+        let path = ConfigPaths.keymapPath(configDirectory: fixture.config)
+        let original = Data("# original keymap\n".utf8)
+        let fm = FileManager.default
+        try fm.createDirectory(at: fixture.config, withIntermediateDirectories: false)
+        try original.write(to: path)
+
+        let plan = try fixture.plan(install: true)
+        let backup = URL(fileURLWithPath: try #require(plan.steps.first?.path))
+        let operation = try #require(plan.operations.first)
+        #expect(throws: IntegrationServiceError.self) {
+            try IntegrationFilesystem.apply(operation, keymapCheckpoint: { step in
+                guard step == .beforePublish else { return }
+                try fm.removeItem(at: backup)
+                if replaceWithHardLink { try fm.linkItem(at: path, to: backup) }
+            })
+        }
+        #expect(try Data(contentsOf: path) == original)
+        try #require(fixture.service.apply(fixture.plan(install: true)).succeeded)
+    }
+
     #if compiler(>=6.3)
     @Test(arguments: [true, false], KeymapWriteStep.allCases)
     func omarchyKeymapRewriteSurvivesProcessDeath(install: Bool, step: KeymapWriteStep) async throws {

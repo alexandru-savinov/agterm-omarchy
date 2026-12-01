@@ -189,6 +189,34 @@ exec "$HERE/bin/agtermctl.bin" "$@"
 LAUNCH
 chmod 0755 "$DEST/bin/agtermctl"
 
+cat > "$DEST/bin/agterm-agent-status" <<'LAUNCH'
+#!/usr/bin/env bash
+# Public Claude hook entry point. Resolve the package symlink before finding the bundled adapter.
+exec >/dev/null 2>&1
+[ -n "${AGTERM_SESSION_ID:-}" ] || exit 0
+SELF="$(readlink -f -- "$0")" || exit 0
+BIN_DIR="${SELF%/*}"
+ADAPTER="$BIN_DIR/../share/agterm/agent-status/agterm-claude-status.sh"
+export AGTERMCTL="$BIN_DIR/agterm-agent-status-ctl"
+[[ -x "$BIN_DIR/agtermctl" && -x "$AGTERMCTL" && -x "$ADAPTER" ]] || exit 0
+# The adapter checks its ancestors to distinguish the pane's Claude process from a worker.
+exec "$ADAPTER" "$@"
+LAUNCH
+chmod 0755 "$DEST/bin/agterm-agent-status"
+
+cat > "$DEST/bin/agterm-agent-status-ctl" <<'LAUNCH'
+#!/bin/sh
+# Bound only the control request so the watchdog stays out of the adapter's ancestry.
+watchdog=/usr/bin/timeout
+client="${0%/*}/agtermctl"
+if [ -x "$watchdog" ]; then
+  exec "$watchdog" -k 1s 3s "$client" "$@"
+fi
+# Without coreutils, the control client still enforces its own socket deadline.
+exec "$client" "$@"
+LAUNCH
+chmod 0755 "$DEST/bin/agterm-agent-status-ctl"
+
 python3 "$ROOT/scripts/linux-runpath.py" check "$DEST"/bin/* "$DEST"/lib/*
 
 echo "→ staged agterm-linux payload at $DEST"

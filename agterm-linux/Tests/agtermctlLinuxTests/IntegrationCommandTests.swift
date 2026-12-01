@@ -253,6 +253,81 @@ struct IntegrationCommandTests {
         }
     }
 
+    @Test("Claude-only CLI activation changes only Claude settings and backup")
+    func claudeOnlyProcess() throws {
+        let fixture = try CLIFixture()
+        try fixture.installAgent("claude")
+        let original = "{\"hooks\":{},\"customSetting\":true}\n"
+        let settings = ".claude/settings.json"
+        let backup = settings + ".bak"
+        for path in [".zshrc", ".bashrc", ".config/fish/config.fish", ".codex/config.toml",
+                     ".pi/agent/settings.json", ".config/opencode/opencode.json", settings] {
+            try fixture.write(path == settings ? original : "fixture for \(path)\n",
+                              to: fixture.home.appendingPathComponent(path))
+        }
+        let before = try fixture.homeSnapshot()
+        let install = ["integration", "install", "hooks", "--only", "claude"]
+        let result = try fixture.run(install)
+        #expect(result.status == 0, Comment(rawValue: result.error))
+        let after = try fixture.homeSnapshot()
+        #expect(Set(after.keys).subtracting(before.keys) == [backup])
+        #expect(after.filter { $0.key != settings && $0.key != backup } == before.filter { $0.key != settings })
+        #expect(after[settings] != before[settings])
+        #expect(after[backup] == before[settings])
+        #expect(try fixture.run(install).status == 0)
+        #expect(try fixture.homeSnapshot() == after)
+
+        let uninstall = ["integration", "uninstall", "hooks", "--only", "claude"]
+        let removed = try fixture.run(uninstall)
+        #expect(removed.status == 0, Comment(rawValue: removed.error))
+        let disabled = try fixture.homeSnapshot()
+        #expect(disabled.filter { $0.key != settings && $0.key != backup } == before.filter { $0.key != settings })
+        #expect(disabled[backup] == before[settings])
+        let json = try #require(disabled[settings])
+        let object = try #require(JSONSerialization.jsonObject(with: json) as? [String: Any])
+        #expect(object["customSetting"] as? Bool == true)
+        #expect((object["hooks"] as? [String: Any])?.isEmpty == true)
+        #expect(try fixture.run(uninstall).status == 0)
+        #expect(try fixture.homeSnapshot() == disabled)
+    }
+
+    @Test func claudeInstallRefusesMissingOrNonExecutableLauncher() throws {
+        let fixture = try CLIFixture()
+        try fixture.installAgent("claude")
+        let settings = fixture.home.appendingPathComponent(".claude/settings.json")
+        try fixture.write("{\"legacy\":true}", to: settings)
+        let before = try fixture.homeSnapshot()
+        let statusLauncher = try fixture.claudeCLI().deletingLastPathComponent().appendingPathComponent("agterm-agent-status")
+        try FileManager.default.removeItem(at: statusLauncher)
+        let install = ["integration", "install", "hooks", "--only", "claude"]
+        for present in [false, true] {
+            if present { try fixture.write("not executable", to: statusLauncher) }
+            let result = try fixture.run(install, executable: fixture.claudeCLI(createLauncher: false))
+            #expect(result.status != 0)
+            #expect(result.error.contains("not executable"))
+            #expect(!result.output.contains("OK"))
+            #expect(try fixture.homeSnapshot() == before)
+        }
+    }
+
+    @Test("Claude-only CLI creates the selected profile when Claude is installed")
+    func claudeProfileProcess() throws {
+        let fixture = try CLIFixture()
+        let profile = fixture.home.appendingPathComponent("Claude Profile")
+        let install = ["integration", "install", "hooks", "--only", "claude"]
+        let missing = try fixture.run(install, claudeConfig: profile)
+        #expect(missing.status == 0)
+        #expect(missing.output.contains("claude: skipped: not installed"))
+        #expect(try fixture.homeSnapshot().isEmpty)
+
+        let settings = profile.appendingPathComponent("settings.json")
+        try fixture.installAgent("claude")
+        #expect(try fixture.run(install, claudeConfig: profile).status == 0)
+        #expect(!FileManager.default.fileExists(atPath: settings.path + ".bak"))
+        #expect(try String(contentsOf: settings, encoding: .utf8).contains("PermissionRequest"))
+        #expect(!FileManager.default.fileExists(atPath: fixture.home.appendingPathComponent(".claude").path))
+    }
+
     @Test("status JSON is stable and independent of the control socket")
     func statusJSONProcess() throws {
         let fixture = try CLIFixture()
@@ -268,7 +343,7 @@ struct IntegrationCommandTests {
 
         let text = try fixture.run(["integration", "status"])
         #expect(text.status == 0)
-        #expect(text.output.contains("Pi Extension: Unavailable"))
+        #expect(text.output.contains("Pi Extension: Not installed"))
     }
 
     @Test("dry-run JSON previews without mutating HOME")
@@ -325,8 +400,8 @@ struct IntegrationCommandTests {
     @Test("hooks CLI installs Pi into isolated HOME")
     func piHooksProcess() throws {
         let fixture = try CLIFixture()
+        try fixture.installAgent("pi")
         let piAgent = fixture.home.appendingPathComponent(".pi/agent", isDirectory: true)
-        try FileManager.default.createDirectory(at: piAgent, withIntermediateDirectories: true)
 
         let result = try fixture.run(["integration", "install", "hooks", "--json"])
 
@@ -369,14 +444,46 @@ private final class CLIFixture {
 
     deinit { try? FileManager.default.removeItem(at: root) }
 
-    func run(_ arguments: [String], home selectedHome: URL? = nil, path: String = "") throws -> Result {
+    func claudeCLI(createLauncher: Bool = true) throws -> URL {
+        let cli = root.appendingPathComponent("prefix/lib/agterm/bin/agtermctl")
+        if !FileManager.default.fileExists(atPath: cli.path) {
+            try FileManager.default.createDirectory(at: cli.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try FileManager.default.copyItem(at: testProductsDirectory.appendingPathComponent("agtermctl-linux"), to: cli)
+        }
+        if createLauncher {
+            let launcher = cli.deletingLastPathComponent().appendingPathComponent("agterm-agent-status")
+            if !FileManager.default.fileExists(atPath: launcher.path) {
+                try write("#!/bin/sh\nexit 0\n", to: launcher)
+                try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: launcher.path)
+            }
+        }
+        return cli
+    }
+
+    func installAgent(_ name: String) throws {
+        let binary = root.appendingPathComponent("agent-bin/\(name)")
+        try write("#!/bin/sh\nexit 0\n", to: binary)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: binary.path)
+    }
+
+    func run(_ arguments: [String], home selectedHome: URL? = nil, path: String = "",
+             claudeConfig: URL? = nil, executable: URL? = nil) throws -> Result {
         let process = Process()
-        process.executableURL = testProductsDirectory.appendingPathComponent("agtermctl-linux")
+        if arguments.suffix(2) == ["--only", "claude"] {
+            process.executableURL = try executable ?? claudeCLI()
+        } else {
+            process.executableURL = testProductsDirectory.appendingPathComponent("agtermctl-linux")
+        }
         process.arguments = arguments
         var environment = ProcessInfo.processInfo.environment
         environment["HOME"] = (selectedHome ?? home).path
         environment["XDG_CONFIG_HOME"] = nil
-        environment["PATH"] = path
+        environment["CLAUDE_CONFIG_DIR"] = claudeConfig?.path
+        environment["OPENCODE_CONFIG_DIR"] = nil
+        environment["CODEX_HOME"] = nil
+        environment["SHELL"] = "/bin/sh"
+        environment["PATH"] = [root.appendingPathComponent("agent-bin").path, path]
+            .filter { !$0.isEmpty }.joined(separator: ":")
         environment["AGTERM_RESOURCE_ROOT"] = resources.path
         environment["AGTERM_STATE_DIR"] = root.appendingPathComponent("state").path
         environment["AGTERM_SOCKET"] = root.appendingPathComponent("missing.sock").path
@@ -390,6 +497,15 @@ private final class CLIFixture {
         return Result(status: process.terminationStatus,
                       output: String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self),
                       error: String(decoding: error.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self))
+    }
+
+    func homeSnapshot() throws -> [String: Data] {
+        let paths = try FileManager.default.subpathsOfDirectory(atPath: home.path)
+        return try Dictionary(uniqueKeysWithValues: paths.map { path in
+            let url = home.appendingPathComponent(path)
+            let directory = try url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true
+            return (path, directory ? Data() : try Data(contentsOf: url))
+        })
     }
 
     func write(_ text: String, to url: URL) throws {

@@ -112,15 +112,14 @@ extension IntegrationService {
     }
 
     func piHooksStatus() -> IntegrationItemStatus {
-        let home = environment.homeDirectory.path
-        let base = environment.homeDirectory.appendingPathComponent(".pi/agent", isDirectory: true)
-        let path = URL(fileURLWithPath: AgentHooksInstall.piExtensionPath(home: home))
+        let base = environment.piAgentDirectory
+        let path = environment.piExtensionFile
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: base.path, isDirectory: &isDirectory),
               isDirectory.boolValue else {
             return IntegrationItemStatus(
                 kind: .piHooks, state: .unavailable, path: path.path,
-                detail: "No ~/.pi/agent directory was detected."
+                detail: "No Pi agent directory was detected at \(base.path)."
             )
         }
         guard let package = environment.resource(named: "agent-status") else {
@@ -145,13 +144,11 @@ extension IntegrationService {
             return IntegrationItemStatus(kind: .piHooks, state: .conflict, path: path.path,
                                          detail: "The Pi extension could not be read.")
         }
-        guard AgentHooksInstall.mayOverwritePiExtension(
-            fileExists: true, existingContents: existing
-        ) else {
+        guard LifecyclePlugin.isOwned(existing, bundled: bundled) else {
             return IntegrationItemStatus(kind: .piHooks, state: .conflict, path: path.path,
                                          detail: "A user-owned Pi extension already uses this path.")
         }
-        let state: IntegrationState = bundled == existing ? .installed : .updateAvailable
+        let state: IntegrationState = LifecyclePlugin.isCurrent(existing, bundled: bundled) ? .installed : .updateAvailable
         return IntegrationItemStatus(
             kind: .piHooks, state: state, path: path.path,
             detail: state == .installed
@@ -210,15 +207,13 @@ extension IntegrationService {
                 detail: "The OpenCode plugin could not be read."
             )
         }
-        guard AgentHooksInstall.mayOverwriteOpenCodePlugin(
-            fileExists: true, existingContents: existing, version: version
-        ) else {
+        guard LifecyclePlugin.isOwned(existing, bundled: bundled) else {
             return IntegrationItemStatus(
                 kind: .opencodePlugin, state: .conflict, path: path.path,
                 detail: "A user-owned OpenCode plugin already uses this path."
             )
         }
-        let state: IntegrationState = bundled == existing ? .installed : .updateAvailable
+        let state: IntegrationState = LifecyclePlugin.isCurrent(existing, bundled: bundled) ? .installed : .updateAvailable
         return IntegrationItemStatus(
             kind: .opencodePlugin, state: state, path: path.path,
             detail: state == .installed
@@ -375,11 +370,11 @@ private extension IntegrationService {
             return HookComponentStatus(state: .notInstalled,
                                        detail: "Hook scripts are not installed at \(displayDestination.path).")
         }
-        guard IntegrationFilesystem.hookDirectoryIsManaged(source: source, destination: destination) else {
-            return HookComponentStatus(state: .conflict,
-                                       detail: "\(displayDestination.path) is not an agterm-managed directory.")
-        }
         let bakedCLI = hooksCLI.path
+        if let conflict = IntegrationFilesystem.hookAssetAliasConflict(destination: destination.path, paths: hookAssetPaths(hooksCLI: hooksCLI))
+            ?? IntegrationFilesystem.hookAssetContentConflict(source: source, destination: destination) {
+            return HookComponentStatus(state: .conflict, detail: conflict)
+        }
         if IntegrationFilesystem.directoryMatches(source: source, destination: destination,
                                                   bakedCLI: bakedCLI) {
             return HookComponentStatus(state: .installed,
@@ -465,11 +460,13 @@ private extension IntegrationService {
     }
 
     func claudeConfigurationStatus() -> IntegrationItemStatus {
-        let path = environment.homeDirectory.appendingPathComponent(".claude/settings.json")
+        let path = environment.claudeSettingsFile
         do {
             let existing = try IntegrationFilesystem.read(path)
-            let merge = try AgentHooksInstall.mergeClaudeSettings(existing: existing,
-                                                                   scriptDir: environment.hooksDirectory.path)
+            let merge = try AgentHooksInstall.mergeClaudeSettings(
+                existing: existing, scriptDir: environment.hooksDirectory.path,
+                recognizeGuardedLauncher: true
+            )
             if !merge.changed {
                 return IntegrationItemStatus(kind: .claudeHooks, state: .installed,
                                              path: path.path, detail: "Claude Code hooks are configured.")
@@ -490,9 +487,8 @@ private extension IntegrationService {
     }
 
     func codexConfigurationStatus() -> IntegrationItemStatus {
-        let base = environment.homeDirectory.appendingPathComponent(".codex", isDirectory: true)
-        let path = base.appendingPathComponent("config.toml")
-        guard FileManager.default.fileExists(atPath: base.path) else {
+        let path = environment.codexSettingsFile
+        guard FileManager.default.fileExists(atPath: path.deletingLastPathComponent().path) else {
             return IntegrationItemStatus(kind: .codexHooks, state: .unavailable, path: path.path,
                                          detail: "No ~/.codex directory was detected.")
         }

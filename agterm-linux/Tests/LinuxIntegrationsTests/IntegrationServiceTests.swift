@@ -392,21 +392,21 @@ struct IntegrationServiceTests {
         #expect(plan.steps.contains { $0.path.contains("agent-status") })
     }
 
-    @Test("retired agterm-managed hook scripts do not block upgrades")
+    @Test("upgrades preserve retired hook scripts at their original paths")
     func retiredManagedHookScript() throws {
         let fixture = try Fixture()
         try fixture.makeHookResources()
         let destination = fixture.home.appendingPathComponent(".config/agterm/agent-status")
-        try fixture.write(
-            "#!/bin/sh\n# agterm-agent-status — retired Codex notify chain\n",
-            to: destination.appendingPathComponent("codex-notify.sh"), mode: 0o755
-        )
+        let retired = destination.appendingPathComponent("codex-notify.sh")
+        let original = try sharedHookFixture("codex-notify-v0.3.1.sh")
+        try fixture.write(original, to: retired, mode: 0o755)
 
         let service = fixture.service(path: [])
         let plan = try service.planHooks()
         #expect(plan.canApply)
         #expect(try service.apply(plan).succeeded)
-        #expect(!FileManager.default.fileExists(atPath: destination.appendingPathComponent("codex-notify.sh").path))
+        #expect(try String(contentsOf: retired, encoding: .utf8) == original)
+        #expect(FileManager.default.isExecutableFile(atPath: retired.path))
         #expect(service.status()[.claudeHooks]?.state == .installed)
     }
 
@@ -501,7 +501,7 @@ struct IntegrationServiceTests {
         let service = fixture.service(path: [])
         #expect(service.status()[.claudeHooks]?.state == .conflict)
         let plan = try service.planHooks()
-        #expect(plan.conflicts.contains { $0.contains("not an agterm-managed") })
+        #expect(plan.conflicts.contains { $0.contains("does not match a shipped hook asset") })
         #expect(!plan.canApply)
         #expect(plan.steps.isEmpty)
         #expect(throws: IntegrationServiceError.self) { try service.apply(plan) }
@@ -532,20 +532,25 @@ struct IntegrationServiceTests {
         #expect(FileManager.default.fileExists(atPath: real.path + ".bak"))
     }
 
-    @Test("a backup changed after preview is never overwritten")
-    func hookBackupStalePlan() throws {
+    @Test("an existing or concurrently created first backup is never overwritten", arguments: [true, false])
+    func hookBackupStalePlan(alreadyPresent: Bool) throws {
         let fixture = try Fixture()
         try fixture.makeHookResources()
         let settings = fixture.home.appendingPathComponent(".claude/settings.json")
         let backup = URL(fileURLWithPath: AgentHooksInstall.backupPath(for: settings.path))
         try fixture.write("{\"permissions\":{}}", to: settings)
-        try fixture.write("older backup", to: backup)
+        if alreadyPresent { try fixture.write("older backup", to: backup) }
 
         let service = fixture.service(path: [])
         let plan = try service.planHooks()
+        #expect(plan.steps.contains { $0.action == "Backup" && $0.path == backup.path } == !alreadyPresent)
         try fixture.write("newer backup", to: backup)
 
-        #expect(throws: IntegrationServiceError.self) { try service.apply(plan) }
+        if alreadyPresent {
+            #expect(try service.apply(plan).succeeded)
+        } else {
+            #expect(throws: IntegrationServiceError.self) { try service.apply(plan) }
+        }
         #expect(try String(contentsOf: backup, encoding: .utf8) == "newer backup")
     }
 
@@ -641,9 +646,9 @@ struct IntegrationServiceTests {
         #expect(!FileManager.default.fileExists(atPath: third.path))
     }
 
-    @Test("failed directory rollback preserves the prior installation as a recovery backup")
-    func failedDirectoryRollbackPreservesBackup() throws {
-        struct MoveFailure: Error {}
+    @Test("an interrupted directory publication leaves the prior installation live")
+    func failedDirectoryPublicationLeavesPriorInstallationLive() throws {
+        struct PublicationFailure: Error {}
 
         let fixture = try Fixture()
         let source = fixture.root.appendingPathComponent("source", isDirectory: true)
@@ -659,21 +664,17 @@ struct IntegrationServiceTests {
             expectedDisplayPath: IntegrationFilesystem.fingerprint(destination),
             bakedCLI: nil
         )
-        var moveCount = 0
-
-        #expect(throws: IntegrationServiceError.self) {
-            try IntegrationFilesystem.apply(operation, moveItem: { from, to in
-                moveCount += 1
-                if moveCount >= 2 { throw MoveFailure() }
-                try FileManager.default.moveItem(at: from, to: to)
+        #expect(throws: PublicationFailure.self) {
+            try IntegrationFilesystem.apply(operation, hookCheckpoint: { step in
+                if step == .beforePublish { throw PublicationFailure() }
             })
         }
 
-        let recovery = try FileManager.default.contentsOfDirectory(
+        let staged = try FileManager.default.contentsOfDirectory(
             at: fixture.root, includingPropertiesForKeys: nil
-        ).first { $0.lastPathComponent.hasPrefix(".destination.agterm-old-") }
-        let recoveryURL = try #require(recovery)
-        #expect(try String(contentsOf: recoveryURL.appendingPathComponent("value"), encoding: .utf8) == "old")
+        ).filter { $0.lastPathComponent.hasPrefix(".destination.agterm-") }
+        #expect(staged.isEmpty)
+        #expect(try String(contentsOf: destination.appendingPathComponent("value"), encoding: .utf8) == "old")
     }
 
     @Test("a missing write path cannot become a symlink after preview")

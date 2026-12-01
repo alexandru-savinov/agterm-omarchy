@@ -13,8 +13,12 @@ public struct IntegrationService: Sendable {
         self.skipOpenCode = skipOpenCode
     }
 
-    public func status() -> IntegrationSnapshot {
-        IntegrationSnapshot(items: [
+    public func status(agentActivation: Bool = false) -> IntegrationSnapshot {
+        if agentActivation {
+            return IntegrationSnapshot(items: [cliStatus()] + IntegrationHookAgent.allCases.map(activationStatus)
+                                       + [skillStatus()])
+        }
+        return IntegrationSnapshot(items: [
             cliStatus(), claudeHooksStatus(), codexHooksStatus(), piHooksStatus(),
             opencodePluginStatus(), skillStatus(),
         ])
@@ -39,7 +43,7 @@ public struct IntegrationService: Sendable {
                 break
             }
         }
-        return IntegrationApplyResult(kind: plan.kind, results: results, conflicts: plan.conflicts)
+        return IntegrationApplyResult(kind: plan.kind, results: results, conflicts: plan.conflicts, warnings: plan.warnings)
     }
 }
 
@@ -47,9 +51,10 @@ private extension IntegrationOperation {
     var actionAndPath: (String, String) {
         switch self {
         case .validate(let path, _): return ("Verify", path)
+        case .replaceDirectory(_, let destination, _, _, _, _, _, _): return ("Copy", destination)
+        case .writeText(let path, _, _, _, _, _, _, _): return ("Write", path)
+        case .removeFile(let path, _, _, _): return ("Remove", path)
         case .editKeymap(let edit): return (edit.contents == nil ? "Remove" : "Write", edit.path.path)
-        case .replaceDirectory(_, let destination, _, _, _, _, _): return ("Copy", destination)
-        case .writeText(let path, _, _, _, _, _, _): return ("Write", path)
         case .copyFile(_, let path, _, _, _, _): return ("Copy", path)
         case .symlink(let path, _, _, _): return ("Link", path)
         }
