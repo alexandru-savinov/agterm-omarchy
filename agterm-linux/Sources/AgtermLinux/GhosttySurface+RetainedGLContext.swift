@@ -16,12 +16,44 @@ private func logRetainedGL(_ line: String) {
 let gSurfaceQuarantine = LinuxSurfaceQuarantine<GhosttySurfaceQuarantineRecord>(log: logRetainedGL)
 
 extension GhosttySurface: LinuxEngineSurfaceOwner {
-    /// The ref covers exactly this creation. A re-realize never replaces it: old objects must not be drawn in a new context.
-    func newSurfaceRetainingGLContext(_ app: ghostty_app_t, _ config: inout ghostty_surface_config_s) -> ghostty_surface_t? {
-        guard let owner = gtk_gl_area_get_context(GLA(glArea)) else {
-            logRetainedGL("agterm: GLArea has no GL context; surface not created")
+    /// Run on each creation, including a paced spawn that resumes after GtkGLArea's realize signal.
+    func prepareGLContext() -> OpaquePointer? {
+        let area = GLA(glArea)
+        if let error = gtk_gl_area_get_error(area) {
+            reportGLContextFailure(message: error.pointee.message.map { String(cString: $0) })
             return nil
         }
+        let owner = gtk_gl_area_get_context(area)
+        if let owner {
+            guard gdk_display_is_closed(gdk_gl_context_get_display(owner)) == 0 else {
+                reportGLContextFailure(message: "GtkGLArea's display is closed")
+                return nil
+            }
+            gtk_gl_area_make_current(area)
+        }
+        if let failure = LinuxSurfaceGLContext.failure(owner: owner, current: gdk_gl_context_get_current(), readVersion: {
+            guard gdk_gl_context_get_api($0) == GDK_GL_API_GL else { return nil }
+            var major: Int32 = 0
+            var minor: Int32 = 0
+            guard agterm_get_current_gl_version(&major, &minor) != 0 else { return nil }
+            return (major, minor)
+        }) {
+            reportGLContextFailure(message: failure)
+            return nil
+        }
+        return owner
+    }
+
+    func reportGLContextFailure(message: String?) {
+        logRetainedGL(LinuxGdkPolicy.glContextErrorLine(message: message))
+        // The window's content may still be under construction at realize time.
+        runOnMain { [weak controller] in MainActor.assumeIsolated { controller?.showGLError() } }
+    }
+
+    /// The ref covers exactly this creation. A re-realize never replaces it: old objects must not be drawn in a new context.
+    func newSurfaceRetainingGLContext(
+        _ app: ghostty_app_t, _ config: inout ghostty_surface_config_s, owner: OpaquePointer
+    ) -> ghostty_surface_t? {
         g_object_ref(RAW(owner))
         let unsets = configurationStorage?.environmentUnsets
         guard let created = ghostty_surface_new_with_env_unset(app, &config, unsets?.baseAddress,

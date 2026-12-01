@@ -104,6 +104,10 @@ paths:
   `ghostty_surface_set_occlusion(false)` therefore pauses render-thread updates and draw requests while
   a hidden pane keeps its swap chain; terminal visibility and mode 2033 reports still apply.
   Enabling the release needs an explicit host-thread path with that context current, and its own tests.
+- Before creating a Linux surface, `GhosttySurface` makes its `GtkGLArea` context current and checks
+  the current context and driver-reported desktop OpenGL version on the same thread.
+  The host passes no `make_current` callback, so the validated context stays current into the embedded loader.
+  Missing, noncurrent, and pre-4.3 contexts take the existing GL failure path.
 - Linux frees every surface under its own retained GL context; no engine patch is involved.
   `ghostty_surface_free` reaches `renderer.deinit`, which deletes on whatever context is current: on the unfixed code that
   was GTK's on a session close, none after `closeQuick` unparented, and the replacement's in `replacePane`.
@@ -136,7 +140,7 @@ paths:
   `DESKTOP_NOTIFICATION`, `RING_BELL` and `RELOAD_CONFIG` use none), `wrapper(from:)`, `wrapper(fromTarget:)`, the top of
   `writeClipboard`, and `RetainedGhosttySurface.init`. A hop queued past those rechecks as it runs: the write prompt's
   `writeAnswer` and the closing `exitHop`, since `finishExitCodeCapture` can mutate the store before `onExit`. `wakeup_cb` is
-  app-level and the platform `make_current` runs before any quarantine. A new callback or hop owes the same check.
+  app-level. A new callback or hop owes the same check.
 
 ## Theme and sidebar
 
