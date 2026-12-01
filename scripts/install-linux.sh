@@ -56,7 +56,7 @@ if ! command -v python3 >/dev/null; then
 fi
 # Files written outside lib/agterm: recorded in the payload at install, removed exactly at uninstall.
 read -r -d '' DESKTOP_PY <<'PY' || true
-import json, os, pathlib, shutil, sys
+import json, os, pathlib, shutil, subprocess, sys
 prefix = pathlib.Path(sys.argv[2])
 payload = prefix / 'lib/agterm'
 manifest_name = 'share/agterm/INSTALLED_FILES'
@@ -214,7 +214,52 @@ def uninstall():
         shutil.rmtree(payload)
     prune(names + ['lib/agterm'], created)
 
-def snapshot(work):
+def check_shared_libraries(staged, caller_library_path):
+    ldd = shutil.which('ldd')
+    if ldd is None:
+        print('warning: ldd is unavailable; skipping the shared library check', file=sys.stderr)
+        return
+
+    # Match the launcher: load bundled libraries before looking in the caller's library path.
+    library_dirs = [str(staged / 'lib')]
+    if caller_library_path:
+        library_dirs.append(caller_library_path)
+    env = dict(os.environ, LC_ALL='C', LD_LIBRARY_PATH=':'.join(library_dirs))
+    arch_packages = {
+        'libwebkitgtk-6.0': 'webkitgtk-6.0',
+        'libjavascriptcoregtk-6.0': 'webkitgtk-6.0',
+        'libgtk-4': 'gtk4',
+        'libadwaita-1': 'libadwaita',
+        'libepoxy': 'libepoxy',
+        'libcurl': 'curl',
+        'libgdk_pixbuf-2.0': 'gdk-pixbuf2',
+        'libsoup-3.0': 'libsoup3',
+        'libvulkan': 'vulkan-icd-loader',
+    }
+    failed = False
+    for binary in ('agterm-linux.bin', 'agtermctl.bin'):
+        result = subprocess.run([ldd, str(staged / 'bin' / binary)], env=env, text=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, errors='replace')
+        missing = []
+        for line in result.stdout.splitlines():
+            library, _, resolution = line.partition('=>')
+            if resolution.split() == ['not', 'found']:
+                missing.append(library.strip())
+        if missing:
+            failed = True
+            print(f'{binary} has missing shared libraries:', file=sys.stderr)
+            for library in missing:
+                package = arch_packages.get(library.partition('.so')[0])
+                hint = f' (Arch/Omarchy package: {package})' if package else ''
+                print(f'  {library}{hint}', file=sys.stderr)
+        elif result.returncode:
+            failed = True
+            print(f'ldd could not check {binary} (exit {result.returncode}):\n{result.stdout.rstrip()}',
+                  file=sys.stderr)
+    if failed:
+        sys.exit(1)
+
+def snapshot(work, caller_library_path):
     staged = (work / 'payload').resolve()
     for name in ('agterm-linux', 'agterm-linux.bin', 'agtermctl', 'agtermctl.bin', 'zmx'):
         path = staged / 'bin' / name
@@ -225,6 +270,7 @@ def snapshot(work):
             sys.exit(f'incomplete payload: missing directory {name}')
     desktop = staged / 'share/applications/io.github.melonamin.agterm.desktop'
     desktop.read_text()
+    check_shared_libraries(staged, caller_library_path)
     names = sorted(set(derived(staged) + (recorded(payload, strict=False) if payload.exists() else [])))
     # Record, before anything is created, which directories this attempt adds below the prefix.
     candidates = {'bin', 'share/applications', 'share/icons', 'share/pixmaps'}
@@ -258,7 +304,7 @@ def restore(work):
     prune(names + ['lib/agterm'], set(json.loads(created_file.read_text())) if created_file.is_file() else set())
 
 if sys.argv[1] == 'snapshot':
-    snapshot(pathlib.Path(sys.argv[3]))
+    snapshot(pathlib.Path(sys.argv[3]), sys.argv[4])
 elif sys.argv[1] == 'restore':
     restore(pathlib.Path(sys.argv[3]))
 elif sys.argv[1] == 'install':
@@ -310,6 +356,8 @@ case "$RENDERER_MODE" in
   software|default) ;;
   *) echo "invalid installed renderer mode; select --software-rendering or --default-rendering" >&2; exit 2 ;;
 esac
+# Build and staging helpers may add Swift compatibility libraries the launchers do not add.
+CALLER_LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}"
 # shellcheck source=../linux/swift-env.sh
 if $BUILD; then
   source "$ROOT/linux/swift-env.sh"
@@ -360,7 +408,7 @@ if [[ -n "$PAYLOAD" ]]; then
 else
   "$ROOT/scripts/stage-linux.sh" "$WORK/payload"
 fi
-python3 -I -c "$DESKTOP_PY" snapshot "$PREFIX" "$WORK"
+python3 -I -c "$DESKTOP_PY" snapshot "$PREFIX" "$WORK" "$CALLER_LD_LIBRARY_PATH"
 rm -f "$WORK/payload/share/agterm/RENDERER"
 printf '%s\n' "$RENDERER_MODE" > "$WORK/payload/share/agterm/RENDERER"
 # Finish staging before replacing an installed payload, so a failed build leaves it usable.

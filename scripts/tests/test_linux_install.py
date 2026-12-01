@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import socket
@@ -56,6 +57,22 @@ Exec=agterm-linux --desktop-action=quick-terminal
 DESKTOP
 ''')
         self.stage.chmod(0o755)
+
+        # The staged executables are fixtures, so never pass them to the host's real ldd.
+        tools = self.work / 'ldd-tools'
+        tools.mkdir()
+        ldd = tools / 'ldd'
+        ldd.write_text(r"""#!/bin/sh
+printf '%s|%s|%s\n' "$1" "$LC_ALL" "$LD_LIBRARY_PATH" >> "$LDD_LOG"
+if [ "${1##*/}" = "${LDD_FAIL_BINARY:-}" ]; then
+    printf '%s\n' "$LDD_OUTPUT"
+    exit "${LDD_STATUS:-0}"
+fi
+printf '\tlibswiftCore.so => %s/libswiftCore.so (0x1000)\n' "${LD_LIBRARY_PATH%%:*}"
+""")
+        ldd.chmod(0o755)
+        self.ldd_log = self.work / 'ldd.log'
+        self.env.update(PATH=f'{tools}:{self.env["PATH"]}', LDD_LOG=str(self.ldd_log))
 
     def install(self, *args, success=True):
         result = subprocess.run(['bash', str(self.repo / 'scripts/install-linux.sh'),
@@ -405,8 +422,18 @@ DESKTOP
         archive = self.work / 'extracted/agterm-stage'
         subprocess.run(['bash', str(self.stage), str(archive)], check=True)
         (archive / 'bin/agterm-linux').chmod(0o755)
-        self.env.update(FAIL_STAGE='1', SWIFT=str(self.work / 'missing-swift'))
-        self.install('--payload', str(archive), '--software-rendering')
+        self.env.update(FAIL_STAGE='1', SWIFT=str(self.work / 'missing-swift'), LD_LIBRARY_PATH='/existing/library')
+        (Path(self.env['XDG_DATA_HOME']) / 'agterm/swift-compat').mkdir(parents=True)
+        result = self.install('--payload', str(archive), '--software-rendering')
+        self.assertIn('Installed agterm-linux and agtermctl', result.stdout)
+        checks = [line.split('|') for line in self.ldd_log.read_text().splitlines()]
+        self.assertEqual([Path(binary).name for binary, _, _ in checks], ['agterm-linux.bin', 'agtermctl.bin'])
+        for binary, locale, library_path in checks:
+            staged = Path(binary).parents[1]
+            self.assertEqual(staged.name, 'payload')
+            self.assertEqual(staged.parent.parent, self.prefix / 'lib')
+            self.assertEqual(locale, 'C')
+            self.assertEqual(library_path, f'{staged}/lib:/existing/library')
         payload = self.prefix / 'lib/agterm'
         self.assertEqual((payload / 'bin/zmx').read_bytes(), (archive / 'bin/zmx').read_bytes())
         self.assertEqual((payload / 'share/agterm/RENDERER').read_text(), 'software\n')
@@ -415,6 +442,55 @@ DESKTOP
                       (self.prefix / 'share/applications/io.github.melonamin.agterm.desktop').read_text())
         self.install('--uninstall')
         self.assertEqual(self.files(), [])
+
+    def test_payload_with_missing_libraries_leaves_no_install(self):
+        archive = self.work / 'archive'
+        subprocess.run(['bash', str(self.stage), str(archive)], check=True)
+        self.env.update(LDD_FAIL_BINARY='agterm-linux.bin', LDD_OUTPUT=(
+            '\tlibwebkitgtk-6.0.so.4 => not found\n'
+            '\tlibjavascriptcoregtk-6.0.so.1 => not found\n'
+            '\tlibgtk-4.so.1 => not found\n'
+            '\tlibunknown.so.2 => not found'))
+        result = self.install('--payload', str(archive), success=False)
+        for library in ('libwebkitgtk-6.0.so.4', 'libjavascriptcoregtk-6.0.so.1'):
+            self.assertRegex(result.stderr, rf'{re.escape(library)}[^\n]+webkitgtk-6\.0')
+        self.assertRegex(result.stderr, r'libgtk-4\.so\.1[^\n]+gtk4')
+        self.assertIn('libunknown.so.2\n', result.stderr)
+        self.assertNotIn('Installed agterm-linux', result.stdout)
+        self.assertFalse((self.prefix / 'lib/agterm').exists())
+        self.assertFalse((self.prefix / 'bin').exists())
+        self.assertFalse((self.prefix / 'share/applications').exists())
+        self.assertEqual(list((self.prefix / 'lib').glob('.agterm-install.*')), [])
+
+    def test_payload_loader_failure_preserves_existing_install(self):
+        self.install('--no-build', '--software-rendering')
+        marker = self.prefix / 'lib/agterm/keep'
+        marker.write_text('old installation')
+        desktop = self.prefix / 'share/applications/io.github.melonamin.agterm.desktop'
+        before = desktop.stat()
+        archive = self.work / 'archive'
+        subprocess.run(['bash', str(self.stage), str(archive)], check=True)
+        self.env.update(LDD_FAIL_BINARY='agtermctl.bin', LDD_OUTPUT='not a dynamic executable', LDD_STATUS='1')
+        result = self.install('--payload', str(archive), '--default-rendering', success=False)
+        self.assertIn('agtermctl.bin', result.stderr)
+        self.assertIn('not a dynamic executable', result.stderr)
+        self.assertEqual(marker.read_text(), 'old installation')
+        self.assertEqual((self.prefix / 'lib/agterm/share/agterm/RENDERER').read_text(), 'software\n')
+        self.assertEqual(desktop.stat().st_ino, before.st_ino)
+        self.assert_still_installed()
+        self.assertEqual(list((self.prefix / 'lib').glob('.agterm-install.*')), [])
+
+    def test_payload_without_ldd_warns_and_installs(self):
+        archive = self.work / 'archive'
+        subprocess.run(['bash', str(self.stage), str(archive)], check=True)
+        tools = self.work / 'no-ldd'
+        tools.mkdir()
+        for name in ('bash', 'dirname', 'python3', 'mkdir', 'mktemp', 'cp', 'rm', 'mv'):
+            (tools / name).symlink_to(shutil.which(name))
+        self.env['PATH'] = str(tools)
+        result = self.install('--payload', str(archive))
+        self.assertIn('warning: ldd', result.stderr)
+        self.assert_still_installed()
 
     def test_payload_must_be_an_agterm_payload(self):
         for args in (('--payload', str(self.work)), ('--payload',), ('--payload', str(self.work), '--no-build')):
