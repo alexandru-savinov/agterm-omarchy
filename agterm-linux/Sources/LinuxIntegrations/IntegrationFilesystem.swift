@@ -1,23 +1,31 @@
 import Foundation
 import agtermCore
+#if canImport(Glibc)
+import Glibc
+#else
+import Darwin
+#endif
+
+enum KeymapWriteStep: String, CaseIterable {
+    case backupStaged, backupPublished, beforePublish, published
+}
 
 enum IntegrationFilesystem {
     static func validate(_ operation: IntegrationOperation) throws {
         switch operation {
         case .validate(let path, let expected):
             try check(URL(fileURLWithPath: path), expected: expected)
+        case .editKeymap(let edit):
+            try validateKeymapEdit(edit)
         case .replaceDirectory(let source, let destination, let displayPath, let expectedSource,
                                let expectedDestination, let expectedDisplayPath, _):
             try check(URL(fileURLWithPath: source, isDirectory: true), expected: expectedSource)
             try check(URL(fileURLWithPath: destination, isDirectory: true), expected: expectedDestination)
             try check(URL(fileURLWithPath: displayPath, isDirectory: true), expected: expectedDisplayPath)
-        case .writeText(let path, let target, _, _, let expectedPath, let expectedTarget,
-                        let expectedBackup):
+        case .writeText(let path, let target, _, _, let expectedPath, let expectedTarget, let expectedBackup):
             try check(URL(fileURLWithPath: path), expected: expectedPath)
             try check(URL(fileURLWithPath: target), expected: expectedTarget)
-            if let expectedBackup {
-                try check(backupURL(forTarget: target), expected: expectedBackup)
-            }
+            if let expectedBackup { try check(backupURL(forTarget: target), expected: expectedBackup) }
         case .copyFile(let source, let path, let target, let expectedSource, let expectedPath,
                        let expectedTarget):
             try check(URL(fileURLWithPath: source), expected: expectedSource)
@@ -29,10 +37,10 @@ enum IntegrationFilesystem {
         }
     }
 
-    static func fingerprint(_ url: URL) -> FileFingerprint {
+    static func fingerprint(_ url: URL, contents: Data? = nil) -> FileFingerprint {
         let fm = FileManager.default
         guard let attrs = try? fm.attributesOfItem(atPath: url.path) else {
-            return FileFingerprint(value: "missing")
+            return .missing
         }
         let type = attrs[.type] as? FileAttributeType
         let mode = (attrs[.posixPermissions] as? NSNumber)?.intValue ?? 0
@@ -50,7 +58,7 @@ enum IntegrationFilesystem {
             }
             return FileFingerprint(value: "dir:\(digest.hex)")
         }
-        guard let data = try? Data(contentsOf: url) else {
+        guard type == .typeRegular, let data = contents ?? (try? Data(contentsOf: url)) else {
             return FileFingerprint(value: "unreadable")
         }
         var digest = StableDigest()
@@ -223,6 +231,7 @@ enum IntegrationFilesystem {
     /// staging copies through `installCopy` so neither arm can preserve source ownership. Both seams are
     /// defaulted closures of the same type, so pass either one as a *labeled* argument — an unlabeled
     /// trailing closure binds by declaration order, and the compiler warns about neither choice.
+    /// `keymapCheckpoint` lets tests interrupt a keymap edit between filesystem operations.
     static func apply(
         _ operation: IntegrationOperation,
         moveItem: (URL, URL) throws -> Void = { source, destination in
@@ -230,7 +239,8 @@ enum IntegrationFilesystem {
         },
         copyTree: (URL, URL) throws -> Void = { source, destination in
             try IntegrationFilesystem.installCopy(from: source, to: destination)
-        }
+        },
+        keymapCheckpoint: (KeymapWriteStep) throws -> Void = { _ in }
     ) throws -> IntegrationOperationResult {
         switch operation {
         case .validate(let path, let expected):
@@ -281,19 +291,21 @@ enum IntegrationFilesystem {
             return IntegrationOperationResult(action: "Copy", path: destinationPath, success: true,
                                               message: "installed bundled resources")
 
-        case .writeText(let path, let target, let contents, let backup,
-                        let expectedPath, let expectedTarget, let expectedBackup):
-            let displayURL = URL(fileURLWithPath: path)
-            let url = URL(fileURLWithPath: target)
-            try check(displayURL, expected: expectedPath)
-            try check(url, expected: expectedTarget)
-            if let expectedBackup {
-                try check(backupURL(forTarget: target), expected: expectedBackup)
+        case .editKeymap(let edit):
+            try applyKeymapEdit(edit, checkpoint: keymapCheckpoint)
+            if edit.contents == nil {
+                return IntegrationOperationResult(action: "Remove", path: edit.path.path, success: true,
+                                                  message: "removed profile-only keymap with backup")
             }
+            return IntegrationOperationResult(action: "Write", path: edit.path.path, success: true,
+                                              message: edit.expectedTarget == .missing ? "updated" : "updated with backup")
+
+        case .writeText(let path, let target, let contents, let backup, _, _, _):
+            try validate(operation)
+            let url = URL(fileURLWithPath: target)
             let existing = try read(url)
             if backup, let existing {
-                let backup = backupURL(forTarget: target)
-                try AgentHooksInstall.writeFile(existing, toPath: backup.path,
+                try AgentHooksInstall.writeFile(existing, toPath: backupURL(forTarget: target).path,
                                                 posixMode: AgentHooksInstall.posixMode(ofFile: url.path))
             }
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
@@ -369,6 +381,102 @@ enum IntegrationFilesystem {
         guard fingerprint(url) == expected else { throw IntegrationServiceError.stalePlan(url.path) }
     }
 
+    private static func validateKeymapSource(_ edit: KeymapFileEdit) throws {
+        if edit.path.path != edit.target.path { try check(edit.path, expected: edit.expectedPath) }
+        try check(edit.target, expected: edit.expectedTarget)
+        guard resolvedDirectoryTarget(edit.path.deletingLastPathComponent()).path == edit.directoryTarget.path,
+              resolvedWriteTarget(edit.path).path == edit.target.path else {
+            throw IntegrationServiceError.stalePlan(edit.path.path)
+        }
+    }
+
+    private static func validateKeymapEdit(_ edit: KeymapFileEdit) throws {
+        if edit.expectedTarget != .missing { try check(edit.backup, expected: .missing) }
+        try validateKeymapSource(edit)
+    }
+
+    private static func applyKeymapEdit(_ edit: KeymapFileEdit, checkpoint: (KeymapWriteStep) throws -> Void) throws {
+        let fm = FileManager.default
+        let target = edit.target
+        try validateKeymapEdit(edit)
+        let parent = target.deletingLastPathComponent()
+        guard let contents = edit.contents else {
+            try checkpoint(.beforePublish)
+            try validateKeymapEdit(edit)
+            try renameKeymapFile(target, to: edit.backup)
+            try checkpoint(.published)
+            try syncKeymapDirectory(parent)
+            return
+        }
+
+        let attributes: [FileAttributeKey: Any]?
+        if edit.expectedTarget == .missing {
+            attributes = nil
+            try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+        } else {
+            let existing = try Data(contentsOf: target)
+            guard fingerprint(target, contents: existing) == edit.expectedTarget else {
+                throw IntegrationServiceError.stalePlan(edit.path.path)
+            }
+            attributes = try fm.attributesOfItem(atPath: target.path)
+            try writeKeymapBytes(existing, to: edit.backup, attributes: attributes) {
+                try checkpoint(.backupStaged)
+                try validateKeymapEdit(edit)
+            }
+            try checkpoint(.backupPublished)
+            try syncKeymapDirectory(parent)
+        }
+
+        try writeKeymapBytes(Data(contents.utf8), to: target, attributes: attributes) {
+            try checkpoint(.beforePublish)
+            try validateKeymapSource(edit)
+        }
+        try checkpoint(.published)
+        try syncKeymapDirectory(parent)
+    }
+
+    private static func writeKeymapBytes(_ bytes: Data, to destination: URL, attributes: [FileAttributeKey: Any]?,
+                                         beforeRename: () throws -> Void) throws {
+        if let attributes, (attributes[.ownerAccountID] as? NSNumber)?.uint32Value != geteuid() {
+            throw IntegrationServiceError.conflicts(["The keymap must be owned by the user running agtermctl."])
+        }
+        let staged = destination.deletingLastPathComponent().appendingPathComponent(".agterm-keymap-\(UUID().uuidString)")
+        let fd = open(staged.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw posixWriteError() }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+        do {
+            try handle.write(contentsOf: bytes)
+            if let group = (attributes?[.groupOwnerAccountID] as? NSNumber)?.uint32Value,
+               fchown(fd, uid_t.max, group) != 0 {
+                throw posixWriteError()
+            }
+            let mode = (attributes?[.posixPermissions] as? NSNumber)?.uint16Value ?? 0o600
+            guard fchmod(fd, mode_t(mode)) == 0 else { throw posixWriteError() }
+            try handle.synchronize()
+            try beforeRename()
+            try renameKeymapFile(staged, to: destination)
+        } catch {
+            try? FileManager.default.removeItem(at: staged)
+            throw error
+        }
+    }
+
+    private static func renameKeymapFile(_ source: URL, to destination: URL) throws {
+        guard rename(source.path, destination.path) == 0 else { throw posixWriteError() }
+    }
+
+    private static func syncKeymapDirectory(_ directory: URL) throws {
+        let fd = open(directory.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard fd >= 0 else { throw posixWriteError() }
+        defer { _ = close(fd) }
+        guard fsync(fd) == 0 else { throw posixWriteError() }
+    }
+
+    private static func posixWriteError() -> POSIXError {
+        POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+    }
+
     private static func backupURL(forTarget target: String) -> URL {
         URL(fileURLWithPath: AgentHooksInstall.backupPath(for: target))
     }
@@ -377,7 +485,7 @@ enum IntegrationFilesystem {
         (try? FileManager.default.attributesOfItem(atPath: url.path)) != nil
     }
 
-    private static func itemType(_ url: URL) -> FileAttributeType? {
+    static func itemType(_ url: URL) -> FileAttributeType? {
         (try? FileManager.default.attributesOfItem(atPath: url.path)[.type]) as? FileAttributeType
     }
 
@@ -417,7 +525,7 @@ enum IntegrationFilesystem {
     }
 }
 
-private struct StableDigest {
+struct StableDigest {
     private var value: UInt64 = 14_695_981_039_346_656_037
 
     mutating func add(_ string: String) { add(Data(string.utf8)) }

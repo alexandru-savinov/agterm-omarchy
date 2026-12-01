@@ -96,6 +96,8 @@ public struct IntegrationEnvironment: Sendable {
         let checkout: URL
         if name == "agent-skill" {
             checkout = root.appendingPathComponent("plugins/agterm/skills/agterm", isDirectory: true)
+        } else if name == "keymaps" {
+            checkout = root.appendingPathComponent("packaging/linux/keymaps", isDirectory: true)
         } else {
             checkout = root.appendingPathComponent("agterm/Resources/\(name)", isDirectory: true)
         }

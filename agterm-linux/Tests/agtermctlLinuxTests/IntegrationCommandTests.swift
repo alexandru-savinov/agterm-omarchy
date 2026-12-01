@@ -1,10 +1,171 @@
 import ArgumentParser
 import Foundation
+import LinuxIntegrations
 import Testing
+import agtermCore
 @testable import agtermctlLinux
 
 @Suite("agtermctl integration command")
 struct IntegrationCommandTests {
+    @Test func omarchyKeymapInstallAndUninstallPreserveUserContent() throws {
+        let fixture = try CLIFixture(copyResources: false)
+        try fixture.copyKeymapProfile()
+        let config = fixture.root.appendingPathComponent("custom config", isDirectory: true)
+        let keymap = config.appendingPathComponent("keymap.conf")
+        let original = "# user keymap\r\nmap ctrl+shift+e new_session"
+        try fixture.write(original, to: keymap)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: keymap.path)
+        let args = ["keymap", "--profile", "omarchy", "--config-dir", config.path]
+        let install = ["integration", "install"] + args
+        let uninstall = ["integration", "uninstall"] + args
+        let preview = try fixture.run(install + ["--dry-run"])
+        try #require(preview.status == 0, "\(preview.error)")
+        #expect(try String(contentsOf: keymap, encoding: .utf8) == original)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: config.path) == ["keymap.conf"])
+
+        let installed = try fixture.run(install)
+        try #require(installed.status == 0, "\(installed.error)")
+        let merged = try String(contentsOf: keymap, encoding: .utf8)
+        #expect(merged.contains("ctrl+space>h"))
+        #expect(merged.hasSuffix(original))
+        let files = try FileManager.default.contentsOfDirectory(atPath: config.path)
+        let backup = try #require(files.first(where: { $0.hasPrefix("keymap.conf.omarchy-") }))
+        #expect(try String(contentsOf: config.appendingPathComponent(backup), encoding: .utf8) == original)
+        #expect(try FileManager.default.attributesOfItem(atPath: keymap.path)[.posixPermissions] as? Int == 0o600)
+        #expect(try fixture.run(install).status == 0)
+        #expect(try Set(FileManager.default.contentsOfDirectory(atPath: config.path)) == Set(files))
+        let added = "\n# edited while installed\n"
+        try fixture.write(merged + added, to: keymap)
+        #expect(try fixture.run(uninstall).status == 0)
+        #expect(try String(contentsOf: keymap, encoding: .utf8) == original + added)
+        let afterRemoval = try FileManager.default.contentsOfDirectory(atPath: config.path)
+        #expect(try fixture.run(uninstall).status == 0)
+        #expect(try Set(FileManager.default.contentsOfDirectory(atPath: config.path)) == Set(afterRemoval))
+        #expect(try String(contentsOf: config.appendingPathComponent(backup), encoding: .utf8) == original)
+    }
+
+    @Test func omarchyKeymapFreshInstallIsReversibleAndGuardsEdits() throws {
+        let fixture = try CLIFixture(copyResources: false)
+        try fixture.copyKeymapProfile()
+        let keymap = fixture.root.appendingPathComponent("state/config/keymap.conf")
+        let install = ["integration", "install", "keymap", "--profile", "omarchy"]
+        let uninstall = ["integration", "uninstall", "keymap", "--profile", "omarchy"]
+        let installed = try fixture.run(install)
+        try #require(installed.status == 0, "\(installed.error)")
+        let merged = try String(contentsOf: keymap, encoding: .utf8)
+        let edited = merged.replacingOccurrences(of: "ctrl+space>h", with: "ctrl+space>g")
+        try fixture.write(edited, to: keymap)
+        #expect(try fixture.run(uninstall).status != 0)
+        #expect(try String(contentsOf: keymap, encoding: .utf8) == edited)
+        try fixture.write(merged, to: keymap)
+        #expect(try fixture.run(uninstall).status == 0)
+        #expect(!FileManager.default.fileExists(atPath: keymap.path))
+        let config = keymap.deletingLastPathComponent()
+        let backup = try #require(FileManager.default.contentsOfDirectory(atPath: config.path)
+            .first(where: { $0.hasPrefix("keymap.conf.omarchy-") }))
+        #expect(try String(contentsOf: config.appendingPathComponent(backup), encoding: .utf8) == merged)
+        #expect(try fixture.run(uninstall).status == 0)
+    }
+
+    @Test func omarchyKeymapInstallRefusesAUserShortcutCollision() throws {
+        let fixture = try CLIFixture(copyResources: false)
+        try fixture.copyKeymapProfile()
+        let keymap = fixture.root.appendingPathComponent("state/config/keymap.conf")
+        let original = "command \"my split\" ctrl+space>h echo retained\n"
+        try fixture.write(original, to: keymap)
+        let result = try fixture.run(["integration", "install", "keymap", "--profile", "omarchy"])
+        #expect(result.status != 0)
+        #expect(result.error.contains("conflict"))
+        #expect(try String(contentsOf: keymap, encoding: .utf8) == original)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: keymap.deletingLastPathComponent().path) == ["keymap.conf"])
+    }
+
+    @Test func omarchyKeymapRefusesAnEditedOwnershipFlag() throws {
+        let fixture = try CLIFixture(copyResources: false)
+        try fixture.copyKeymapProfile()
+        let keymap = fixture.root.appendingPathComponent("state/config/keymap.conf")
+        let profile = ["keymap", "--profile", "omarchy"]
+        try fixture.write("", to: keymap)
+        let installed = try fixture.run(["integration", "install"] + profile)
+        try #require(installed.status == 0, "\(installed.error)")
+        let merged = try String(contentsOf: keymap, encoding: .utf8)
+        let edited = merged.replacingOccurrences(of: "omarchy existing ", with: "omarchy new ")
+        try #require(edited != merged)
+        try fixture.write(edited, to: keymap)
+
+        #expect(try fixture.run(["integration", "uninstall"] + profile).status == 2)
+        #expect(try String(contentsOf: keymap, encoding: .utf8) == edited)
+    }
+
+    @Test func omarchyKeymapPreservesADotfilesSymlinkAndBacksUpItsTarget() throws {
+        let fixture = try CLIFixture(copyResources: false)
+        try fixture.copyKeymapProfile()
+        let config = fixture.root.appendingPathComponent("state/config")
+        let keymap = config.appendingPathComponent("keymap.conf")
+        let target = fixture.root.appendingPathComponent("dotfiles/agterm.conf")
+        let original = "# dotfiles keymap\n"
+        try fixture.write(original, to: target)
+        let fm = FileManager.default
+        try fm.createDirectory(at: config, withIntermediateDirectories: true)
+        let link = "../../dotfiles/agterm.conf"
+        try fm.createSymbolicLink(atPath: keymap.path, withDestinationPath: link)
+        let profile = ["keymap", "--profile", "omarchy"]
+
+        let installed = try fixture.run(["integration", "install"] + profile)
+        try #require(installed.status == 0, "\(installed.error)")
+        let merged = try String(contentsOf: target, encoding: .utf8)
+        #expect(merged.hasSuffix(original))
+        #expect(try fm.destinationOfSymbolicLink(atPath: keymap.path) == link)
+        let dotfiles = target.deletingLastPathComponent()
+        let backups = try fm.contentsOfDirectory(atPath: dotfiles.path).filter { $0.hasPrefix("agterm.conf.omarchy-") }
+        let backup = try #require(backups.first)
+        #expect(try String(contentsOf: dotfiles.appendingPathComponent(backup), encoding: .utf8) == original)
+
+        #expect(try fixture.run(["integration", "uninstall"] + profile).status == 0)
+        #expect(try String(contentsOf: target, encoding: .utf8) == original)
+        #expect(try fm.destinationOfSymbolicLink(atPath: keymap.path) == link)
+    }
+
+    @Test(arguments: ["command \"Mine\" ctrl+shift+t|alt+x echo hi\n", "map ctrl+shift+t toggle_flag\n"])
+    func omarchyKeymapAcceptsAnExistingLinuxDefaultConflict(original: String) throws {
+        let fixture = try CLIFixture(copyResources: false)
+        try fixture.copyKeymapProfile()
+        let keymap = fixture.root.appendingPathComponent("state/config/keymap.conf")
+        try fixture.write(original, to: keymap)
+        let arguments = ["integration", "install", "keymap", "--profile", "omarchy"]
+        let preview = try fixture.run(arguments + ["--dry-run"])
+        try #require(preview.status == 0, "\(preview.output) \(preview.error)")
+        try #require(fixture.run(arguments).status == 0)
+        let merged = try String(contentsOf: keymap, encoding: .utf8)
+        try #require(merged.hasSuffix(original))
+        let baseline = parseLinuxKeymap(original)
+        let installed = parseLinuxKeymap(merged)
+        #expect(baseline.diagnostics.count == 1)
+        let profileLineCount = merged.dropLast(original.count).utf8.filter { $0 == 10 }.count
+        let shiftedDiagnostics = baseline.diagnostics.map { diagnostic in
+            KeymapDiagnostic(line: diagnostic.line == 0 ? 0 : diagnostic.line + profileLineCount,
+                             message: diagnostic.message)
+        }
+        #expect(installed.diagnostics == shiftedDiagnostics)
+        if original.hasPrefix("command") {
+            #expect(installed.keymap.commands.first(where: { $0.name == "Mine" })?.shortcut == "alt+x")
+        } else {
+            #expect(installed.keymap.builtinOverrides[.toggleFlag] == nil)
+            #expect(installed.keymap.builtinOverrides[.newSession] == BuiltinAction.newSession.linuxDefaultChord)
+            #expect(installed.keymap.builtinSequences[.newSession] == [try #require(parseKeybind("ctrl+space>c"))])
+        }
+    }
+
+    @Test func omarchyKeymapUninstallAcceptsAnIgnoredSocket() throws {
+        let fixture = try CLIFixture(copyResources: false)
+        try fixture.copyKeymapProfile()
+        let profile = ["keymap", "--profile", "omarchy", "--socket", fixture.root.appendingPathComponent("unused.sock").path]
+        try #require(fixture.run(["integration", "install"] + profile).status == 0)
+        let result = try fixture.run(["integration", "uninstall"] + profile)
+        #expect(result.status == 0, "\(result.error)")
+        #expect(!FileManager.default.fileExists(atPath: fixture.root.appendingPathComponent("state/config/keymap.conf").path))
+    }
+
     @Test(arguments: ["enable", "status", "disable"])
     func omarchyActionsParse(action: String) throws {
         let command = try AgtermctlLinux.parseAsRoot(["integration", "omarchy", action, "--json"])
@@ -235,6 +396,11 @@ private final class CLIFixture {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
                                                 withIntermediateDirectories: true)
         try text.write(to: url, atomically: true, encoding: .utf8)
+    }
+
+    func copyKeymapProfile() throws {
+        let source = packageRoot.deletingLastPathComponent().appendingPathComponent("packaging/linux/keymaps")
+        try FileManager.default.copyItem(at: source, to: resources.appendingPathComponent("keymaps"))
     }
 
     private var packageRoot: URL {
