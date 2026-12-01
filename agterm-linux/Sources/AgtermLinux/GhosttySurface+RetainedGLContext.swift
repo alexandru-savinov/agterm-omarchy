@@ -1,6 +1,7 @@
 // `.claude/rules/libghostty.md` owns this contract.
 import CGtk
 import Foundation
+import Glibc
 
 struct GhosttySurfaceQuarantineRecord: @unchecked Sendable {
     let wrapper: GhosttySurface
@@ -15,28 +16,47 @@ private func logRetainedGL(_ line: String) {
 
 let gSurfaceQuarantine = LinuxSurfaceQuarantine<GhosttySurfaceQuarantineRecord>(log: logRetainedGL)
 
+private enum GLGateEvent: Int32 {
+    case begin = 0
+    case passed = 1
+    case rejected = 2
+}
+
+// Only the teardown test's preload shim exports this symbol.
+private typealias GLGateTrace = @convention(c) (Int32) -> Void
+private let traceGLGate = dlsym(nil, "agterm_trace_gl_gate").map { unsafeBitCast($0, to: GLGateTrace.self) }
+
 extension GhosttySurface: LinuxEngineSurfaceOwner {
     /// Run on each creation, including a paced spawn that resumes after GtkGLArea's realize signal.
     func prepareGLContext(readVersion: (OpaquePointer) -> (Int32, Int32)?) -> OpaquePointer? {
+        traceGLGate?(GLGateEvent.begin.rawValue)
+        let (owner, failure) = checkGLContext(readVersion: readVersion)
+        traceGLGate?((owner == nil ? GLGateEvent.rejected : .passed).rawValue)
+        if owner == nil { reportGLContextFailure(message: failure) }
+        return owner
+    }
+
+    private func checkGLContext(readVersion: (OpaquePointer) -> (Int32, Int32)?) -> (OpaquePointer?, String?) {
         let area = GLA(glArea)
         if let error = gtk_gl_area_get_error(area) {
-            reportGLContextFailure(message: error.pointee.message.map { String(cString: $0) })
-            return nil
+            return (nil, error.pointee.message.map { String(cString: $0) })
         }
         let owner = gtk_gl_area_get_context(area)
-        if let owner {
-            guard gdk_display_is_closed(gdk_gl_context_get_display(owner)) == 0 else {
-                reportGLContextFailure(message: "GtkGLArea's display is closed")
-                return nil
-            }
-            gtk_gl_area_make_current(area)
+        if let owner, gdk_display_is_closed(gdk_gl_context_get_display(owner)) != 0 {
+            return (nil, "GtkGLArea's display is closed")
         }
+        let prior = gdk_gl_context_get_current()
+        if let prior { g_object_ref(RAW(prior)) }
+        defer { if let prior { g_object_unref(RAW(prior)) } }
+        if owner != nil { gtk_gl_area_make_current(area) }
         if let failure = LinuxSurfaceGLContext.failure(owner: owner, current: gdk_gl_context_get_current(),
                                                        readVersion: readVersion) {
-            reportGLContextFailure(message: failure)
-            return nil
+            if owner != nil {
+                if let prior { gdk_gl_context_make_current(prior) } else { gdk_gl_context_clear_current() }
+            }
+            return (nil, failure)
         }
-        return owner
+        return (owner, nil)
     }
 
     func reportGLContextFailure(message: String?) {

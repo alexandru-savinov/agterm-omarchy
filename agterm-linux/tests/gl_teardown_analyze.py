@@ -14,6 +14,7 @@ base name of the calling object with the main executable spelled `main`.
     GL_CREATE kind= name=                  GL_DELETE kind= name= err=<hex|none>      GL_ERROR value=
     TEX_IMAGE width= height= name=         NEW_BEGIN / NEW_END surface=              DRAW_BEGIN / DRAW_END surface=
     FREE_BEGIN / FREE_END surface=         SYMBOL_MISSING name=                      END
+    GATE_BEGIN gdk=                       GATE_END gdk= ok=<0|1>
     HOST call=<area_context|get_current|make_current|clear_current|ref|unref> arg= ret=
 
 From the harness, written with O_APPEND between shim records:
@@ -24,6 +25,8 @@ Replay state: a generation per context create, so a reused handle is a new conte
 argument; each surface's owner is the context current at its NEW_END, rechecked at every DRAW_BEGIN. A Ghostty object
 belongs to the surface whose bracket created it, keyed (generation, kind, name) for the LOCAL_KINDS and (group, kind,
 name) otherwise. GTK's objects are ledgered for name accounting only and carry no rule.
+The creation gate has its own host records and reference balance. Its end supplies the GDK owner for NEW_BEGIN on
+success. On rejection, both the GDK slot and the native context must match the gate's entry snapshots.
 
 Harness faults, failing in every mode:
     LOG_EMPTY, LOG_TRUNCATED (no END), LOG_MALFORMED, SYMBOL_MISSING, RENDERER_MISSING, GTK_TRAFFIC_MISSING (no create
@@ -43,6 +46,8 @@ Violations:
     SHARED_SURVIVOR            a shared-kind Ghostty object alive after its surface's free
     SEED_NOT_DELETED           a seeded texture left alive by its surface's free
     OWNER_API                  --require-api saw an owner from another API
+    GATE_BINDING               a gate rejected without restoring the caller or passed without verifying its owner
+    GATE_REF_IMBALANCE         a gate did not balance its temporary GDK context refs
 
 Normal mode only, because the unfixed baseline has no host sequence:
     OWNER_GONE_AT_FREE         the owner generation was destroyed before its free
@@ -70,7 +75,7 @@ HARNESS_FAULTS = frozenset((
     "BRACKET_MISSING", "PATH_NOT_EXERCISED", "SEED_NOT_UPLOADED", "SEED_GONE_BEFORE_FREE", "UNKNOWN_CONTEXT"))
 KEYED_TYPES = frozenset((
     "GL_RENDERER", "CONTEXT_CREATE", "CONTEXT_DESTROY", "GL_CREATE", "GL_DELETE", "GL_ERROR", "TEX_IMAGE", "NEW_BEGIN",
-    "NEW_END", "DRAW_BEGIN", "DRAW_END", "FREE_BEGIN", "FREE_END", "SYMBOL_MISSING", "HOST"))
+    "NEW_END", "DRAW_BEGIN", "DRAW_END", "FREE_BEGIN", "FREE_END", "GATE_BEGIN", "GATE_END", "SYMBOL_MISSING", "HOST"))
 
 
 class Context:
@@ -85,6 +90,13 @@ class Surface:
         self.sampler_created = False
         self.drawn = False
         self.freed_in = None
+
+
+class Gate:
+    def __init__(self, binding):
+        self.binding = binding
+        self.host = []
+        self.refs = collections.Counter()
 
 
 class Seed:
@@ -107,6 +119,7 @@ class Replay:
         self.next_group = 0
         self.live_surfaces = {}
         self.brackets = {}
+        self.gates = {}
         self.ledger = {}
         self.path = None
         self.path_state = {path: collections.Counter() for path in PATHS}
@@ -142,9 +155,12 @@ class Replay:
         return opened
 
     def open_bracket(self, record, kind, surface):
-        if record["tid"] in self.brackets:
-            self.diag("BRACKET_MISSING", f"{record['_type']} inside {self.brackets[record['tid']][0]}")
-        self.brackets[record["tid"]] = (kind, surface)
+        tid = record["tid"]
+        if tid in self.gates:
+            self.diag("BRACKET_MISSING", f"{record['_type']} inside a creation gate")
+        if tid in self.brackets:
+            self.diag("BRACKET_MISSING", f"{record['_type']} inside {self.brackets[tid][0]}")
+        self.brackets[tid] = (kind, surface)
 
     def feed(self, line):
         tokens = line.split()
@@ -287,19 +303,54 @@ class Replay:
                     seed.surface, seed.key = opened[1], key
                     self.seed_surfaces.add(opened[1])
 
+    def on_gate_begin(self, record):
+        tid = record["tid"]
+        if tid in self.brackets or tid in self.gates:
+            self.diag("BRACKET_MISSING", "GATE_BEGIN inside an open bracket")
+            return
+        self.gates[tid] = Gate((record["gdk"], record["ctx"]))
+
+    def on_gate_end(self, record):
+        tid = record["tid"]
+        gate = self.gates.pop(tid, None)
+        if gate is None:
+            self.diag("BRACKET_MISSING", "GATE_END without GATE_BEGIN")
+            return
+        binding = (record["gdk"], record["ctx"])
+        owner = "0"
+        if record["ok"] == "1":
+            area = next((row for row in gate.host if row["call"] == "area_context"), None)
+            current = next((row for row in reversed(gate.host) if row["call"] == "get_current"), None)
+            if area and current and "0" not in binding and area["ret"] == binding[0] \
+                    and (current["ret"], current["ctx"]) == binding:
+                owner = binding[0]
+            else:
+                self.diag("GATE_BINDING", f"gate passed without verifying owner {binding}")
+        elif record["ok"] == "0":
+            if binding != gate.binding:
+                self.diag("GATE_BINDING", f"rejected gate left {binding}, entered with {gate.binding}")
+        else:
+            self.diag("LOG_MALFORMED", f"GATE_END ok={record['ok']}")
+        for handle, balance in gate.refs.items():
+            if balance:
+                self.diag("GATE_REF_IMBALANCE", f"context {handle} off by {balance}")
+        # A free's save and restore must each stay on their side of the gate. Keep one boundary in
+        # the host sequence so skipping gate calls cannot join unrelated calls into a restore.
+        self.host_floor = len(self.host)
+        self.host.append(dict(record, call="gate_end", arg=owner))
+
     def on_new_begin(self, record):
         surface = Surface()
-        tail = self.host[max(self.host_floor, len(self.host) - 3):]
-        if len(tail) >= 2:
-            area, retain = tail[-2:]
-            # The GL gate binds the same area context creation already required. Its read-back borrows
-            # the owner without taking a ref. Match it only if the same native context enters NEW_BEGIN.
-            if len(tail) == 3 and area["call"] == "get_current" \
-                    and area["ret"] == tail[0]["ret"] and area["ctx"] == record["ctx"] != "0":
-                area = tail[0]
-            if area["call"] == "area_context" and area["ret"] != "0" \
-                    and retain["call"] == "ref" and retain["arg"] == area["ret"]:
-                surface.gdk_owner = area["ret"]
+        tail = self.host[max(self.host_floor, len(self.host) - 2):]
+        if len(tail) == 2:
+            area, retain = tail
+            owner = "0"
+            if area["call"] == "area_context":
+                owner = area["ret"]  # Traces made before the creation gate.
+            elif area["call"] == "gate_end" and area["ctx"] == record["ctx"]:
+                owner = area["arg"]
+            if owner != "0" and retain["call"] == "ref" and retain["arg"] == owner:
+                surface.gdk_owner = owner
         # Creation binds its own context. A later free must save and retain the prior context afresh.
         self.host_floor = len(self.host)
         self.open_bracket(record, "new", surface)
@@ -367,11 +418,13 @@ class Replay:
                 del self.ledger[key]
 
     def on_host(self, record):
-        self.host.append(record)
+        gate = self.gates.get(record["tid"])
+        rows, refs = (gate.host, gate.refs) if gate else (self.host, self.refs)
+        rows.append(record)
         if record["call"] == "ref":
-            self.refs[record["arg"]] += 1
+            refs[record["arg"]] += 1
         elif record["call"] == "unref":
-            self.refs[record["arg"]] -= 1
+            refs[record["arg"]] -= 1
 
     def finish(self, baseline, stderr_lines):
         if not self.ended:
@@ -382,6 +435,8 @@ class Replay:
             self.diag("GTK_TRAFFIC_MISSING", "no create tagged libgtk-4 or libepoxy")
         for tid, opened in self.brackets.items():
             self.diag("BRACKET_MISSING", f"{opened[0]} bracket open at END on tid {tid}")
+        for tid in self.gates:
+            self.diag("BRACKET_MISSING", f"creation gate open at END on tid {tid}")
         for path, state in self.path_state.items():
             if not (state["begin"] and state["end"] and state["frees"]):
                 self.path = path

@@ -108,6 +108,9 @@ paths:
   the current context and driver-reported desktop OpenGL version on the same thread.
   The host passes no `make_current` callback, so the validated context stays current into the embedded loader.
   Missing, noncurrent, and pre-4.3 contexts leave the launch seed pending for exit capture.
+  A rejected gate restores the caller's GL binding before reporting the error.
+  The teardown preload tracer brackets every gate, and the analyzer checks the GDK and native bindings on rejection.
+  Gate reads and temporary refs supply no evidence for a later teardown.
   The GL failure path shows a window-wide notice in managed windows and a surface-local notice in standalone terminals.
 - Linux frees every surface under its own retained GL context; no engine patch is involved.
   `ghostty_surface_free` reaches `renderer.deinit`, which deletes on whatever context is current: on the unfixed code that

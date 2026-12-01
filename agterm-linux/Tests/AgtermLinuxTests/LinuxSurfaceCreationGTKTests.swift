@@ -7,8 +7,8 @@ import agtermCore
 @MainActor
 @Suite(.enabled(if: ProcessInfo.processInfo.environment["AGTERM_GTK_TESTS"] == "1"))
 struct LinuxSurfaceCreationGTKTests {
-    @Test(arguments: [Int32(2), Int32(3)])
-    func desktopOpenGLVersionGatesCreation(minor: Int32) throws {
+    @Test(arguments: [Int32(2), Int32(3)], [false, true])
+    func desktopOpenGLVersionGatesCreation(minor: Int32, withBoundCaller: Bool) throws {
         try #require(gtk_init_check() != 0)
         adw_init()
         let session = Session(initialCwd: "/tmp")
@@ -29,11 +29,27 @@ struct LinuxSurfaceCreationGTKTests {
         gtk_widget_realize(W(window))
         pane.realizeWidgetIfNeeded()
         let owner = try #require(gtk_gl_area_get_context(GLA(pane.glArea)))
+        gdk_gl_context_clear_current()
+        var prior: OpaquePointer?
+        defer {
+            gdk_gl_context_clear_current()
+            if let prior { g_object_unref(RAW(prior)) }
+        }
+        if withBoundCaller {
+            let native = try #require(gtk_widget_get_native(W(window)))
+            let windowSurface = try #require(gtk_native_get_surface(native))
+            let context = try #require(gdk_surface_create_gl_context(windowSurface, nil))
+            prior = context
+            try #require(context != owner)
+            gdk_gl_context_make_current(context)
+        }
+        try #require(gdk_gl_context_get_current() == prior)
 
         var versionReads = 0
         var constructorCalls = 0
         pane.createSurface(app: UnsafeMutableRawPointer(bitPattern: 1), readGLVersion: {
             #expect($0 == owner)
+            #expect(gdk_gl_context_get_current() == owner)
             versionReads += 1
             return (4, minor)
         }, construct: { _, _, _, _ in
@@ -42,6 +58,7 @@ struct LinuxSurfaceCreationGTKTests {
         })
 
         let rejected = minor == 2
+        #expect(gdk_gl_context_get_current() == (rejected ? prior : owner))
         #expect(versionReads == 1)
         #expect(constructorCalls == (rejected ? 0 : 1))
         #expect(session.pendingForegroundCommand == (rejected ? argv : nil))
