@@ -25,9 +25,15 @@ def host(call, ctx, arg="0", ret="0"):
     return rec(f"HOST call={call} arg={arg} ret={ret} caller=main", ctx)
 
 
-def new(surface, ctx, gdk, objects=()):
+def new(surface, ctx, gdk, objects=(), *, gate=None):
+    area = host("area_context", ctx, ret=gdk)
+    if gate is None:
+        context = [area]
+    else:
+        context = [rec("GATE_BEGIN gdk=0"), area, host("get_current", gate[1], ret=gate[0]),
+                   rec(f"GATE_END gdk={gdk} ok=1", ctx)]
     return [
-        host("area_context", ctx, ret=gdk), host("ref", ctx, arg=gdk), rec("NEW_BEGIN", ctx),
+        *context, host("ref", ctx, arg=gdk), rec("NEW_BEGIN", ctx),
         *[ghostty(f"GL_CREATE kind={kind} name={name}", ctx) for kind, name in objects],
         rec(f"NEW_END surface={surface}", ctx),
     ]
@@ -232,9 +238,108 @@ class Survivors(Case):
 
 
 class Host(Case):
-    def hud(self, **options):
-        return clean_log({"hud": [*new("0xda", OWNER, "0xe9"), "MARK hud begin",
+    def hud(self, *, gate=None, **options):
+        return clean_log({"hud": [*new("0xda", OWNER, "0xe9", gate=gate), "MARK hud begin",
                                   *free("0xda", "0xe9", OWNER, **options), "MARK hud end"]})
+
+    def test_creation_gate_preserves_owner_tracking(self):
+        gate = ("0xe9", OWNER)
+        self.assert_clean(self.hud(gate=gate))
+        self.assert_clean(self.hud(gate=gate, prior_gdk="0", prior_ctx="0"))
+        self.assert_clean(clean_log(extra=new("0xdb", OWNER, "0xea", gate=("0xea", OWNER))))
+
+    def test_creation_gate_cannot_supply_teardowns_saved_prior(self):
+        surface, owner = "0xda", "0xe9"
+        wrong_restore = free(surface, owner, OWNER, prior_gdk=owner, prior_ctx=OWNER)
+        # Skip the save and retain of the prior context, and its matching release.
+        wrong_restore = wrong_restore[2:-2] + wrong_restore[-1:]
+        lines = clean_log({"hud": [
+            *new(surface, OWNER, owner, gate=(owner, OWNER)), "MARK hud begin",
+            rec("GL_CREATE kind=framebuffer name=901 caller=libgtk-4.so.1", GTK),
+            *wrong_restore, "MARK hud end",
+        ]})
+        self.assert_diag(lines, "HOST_ORDER")
+
+    def test_creation_gate_must_read_back_the_owner(self):
+        for gate in [("0xe8", OWNER), ("0xe9", SIBLING), ("0xe9", "0")]:
+            with self.subTest(gate=gate):
+                self.assert_diag(self.hud(gate=gate), "HOST_ORDER")
+
+    def quick_exit_after_failed_gate(self, intervening=()):
+        surface, owner = "0xda", "0xe9"
+        failed_gate = [rec("GATE_BEGIN gdk=0"), host("area_context", "0"), host("get_current", "0"),
+                       rec("GATE_END gdk=0 ok=0")]
+        teardown = free(surface, owner, OWNER, prior_gdk="0", prior_ctx="0")
+        return clean_log({"quick-exit": [
+            *new(surface, OWNER, owner), "MARK quick-exit begin", *failed_gate, *intervening,
+            *teardown[1:], "MARK quick-exit end",
+        ]})
+
+    def test_failed_creation_cannot_supply_teardown_nil_save(self):
+        self.assert_diag(self.quick_exit_after_failed_gate(), "HOST_ORDER")
+
+    def test_failed_creation_cannot_hide_clearing_a_new_gtk_binding(self):
+        # GTK binds its own context without a main-executable HOST call.
+        gtk_draw = rec("GL_CREATE kind=framebuffer name=901 caller=libgtk-4.so.1", GTK)
+        self.assert_diag(self.quick_exit_after_failed_gate([gtk_draw]), "HOST_ORDER")
+
+    def test_rejected_gate_accepts_a_restored_caller_and_checks_both_bindings(self):
+        prior, owner = "0xf", "0xe9"
+        gate = [
+            rec(f"GATE_BEGIN gdk={prior}", GTK),
+            host("area_context", GTK, ret=owner),
+            host("get_current", GTK, ret=prior),
+            host("ref", GTK, arg=prior),
+            host("get_current", OWNER, ret=owner),
+            host("make_current", GTK, arg=prior),
+            host("unref", GTK, arg=prior),
+        ]
+        self.assert_clean(clean_log(extra=[*gate, rec(f"GATE_END gdk={prior} ok=0", GTK)]))
+        for gdk, ctx in [(prior, OWNER), (owner, GTK), ("0", "0")]:
+            with self.subTest(gdk=gdk, ctx=ctx):
+                self.assert_diag(clean_log(extra=[*gate, rec(f"GATE_END gdk={gdk} ok=0", ctx)]), "GATE_BINDING")
+
+    def test_rejected_gate_bracket_must_balance(self):
+        begin, end = rec("GATE_BEGIN gdk=0"), rec("GATE_END gdk=0 ok=0")
+        for markers in [(begin,), (end,), (begin, begin, end)]:
+            with self.subTest(markers=markers):
+                self.assert_diag(clean_log(extra=markers), "BRACKET_MISSING")
+
+    def test_teardown_save_cannot_span_a_gate(self):
+        surface, owner = "0xda", "0xe9"
+        teardown = free(surface, owner, OWNER, prior_gdk="0", prior_ctx="0")
+        gate = [rec("GATE_BEGIN gdk=0"), rec("GATE_END gdk=0 ok=0")]
+        lines = clean_log({"quick-exit": [
+            *new(surface, OWNER, owner), "MARK quick-exit begin", teardown[0], *gate,
+            *teardown[1:], "MARK quick-exit end",
+        ]})
+        self.assert_diag(lines, "HOST_ORDER")
+
+    def test_gate_calls_cannot_supply_a_teardown_restore(self):
+        surface, owner = "0xda", "0xe9"
+        teardown = free(surface, owner, OWNER, prior_gdk="0", prior_ctx="0")
+        lines = clean_log({"quick-exit": [
+            *new(surface, OWNER, owner), "MARK quick-exit begin", *teardown[:-3],
+            rec(f"GATE_BEGIN gdk={owner}", OWNER), *teardown[-3:-1],
+            host("make_current", OWNER, arg=owner), rec(f"GATE_END gdk={owner} ok=0", OWNER),
+            teardown[-1], "MARK quick-exit end",
+        ]})
+        self.assert_diag(lines, "RESTORE_MISSED")
+
+    def test_gate_refs_cannot_balance_teardown_refs(self):
+        owner = "0xe9"
+        gate = [rec("GATE_BEGIN gdk=0"), host("unref", "0", arg=owner), rec("GATE_END gdk=0 ok=0")]
+        lines = clean_log({"hud": [
+            *new("0xda", OWNER, owner), "MARK hud begin",
+            *free("0xda", owner, OWNER, unref_owner=False), *gate, "MARK hud end",
+        ]})
+        self.assert_diag(lines, "GATE_REF_IMBALANCE")
+        self.assert_diag(lines, "REF_IMBALANCE")
+
+    def test_gated_creation_still_requires_restore_and_owner_unref(self):
+        gate = ("0xe9", OWNER)
+        self.assert_diag(self.hud(gate=gate, restore=False), "RESTORE_MISSED")
+        self.assert_diag(self.hud(gate=gate, unref_owner=False), "REF_IMBALANCE")
 
     def test_nil_prior_passes(self):
         self.assert_clean(self.hud(prior_gdk="0", prior_ctx="0"))

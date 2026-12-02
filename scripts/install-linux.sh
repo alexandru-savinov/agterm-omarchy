@@ -27,6 +27,7 @@ while (( $# )); do
       echo "       scripts/install-linux.sh [--prefix DIR] --uninstall [--purge-state]"
       echo "Renderer selection persists across reinstalls; new installs use the inherited renderer environment."
       echo "--payload installs an extracted archive (its agterm-stage or agterm-linux directory) without building."
+      echo "ldd may execute code from the payload. Use only trusted archives and verify SHA256SUMS and the attestation first."
       echo "--uninstall removes the files the installer recorded; --purge-state also deletes agterm's state directory."
       exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
@@ -56,7 +57,7 @@ if ! command -v python3 >/dev/null; then
 fi
 # Files written outside lib/agterm: recorded in the payload at install, removed exactly at uninstall.
 read -r -d '' DESKTOP_PY <<'PY' || true
-import json, os, pathlib, shutil, sys
+import json, os, pathlib, re, shutil, subprocess, sys
 prefix = pathlib.Path(sys.argv[2])
 payload = prefix / 'lib/agterm'
 manifest_name = 'share/agterm/INSTALLED_FILES'
@@ -214,6 +215,64 @@ def uninstall():
         shutil.rmtree(payload)
     prune(names + ['lib/agterm'], created)
 
+def check_shared_libraries(staged):
+    ldd = shutil.which('ldd')
+    if ldd is None:
+        print('warning: ldd is unavailable; skipping the shared library check', file=sys.stderr)
+        return
+
+    # Check the bundled libraries and the host loader defaults for a desktop launch.
+    # An explicit environment keeps installer-shell overrides such as LD_PRELOAD out of ldd.
+    env = {'LC_ALL': 'C', 'LD_LIBRARY_PATH': str(staged / 'lib')}
+    arch_packages = {
+        'libwebkitgtk-6.0': 'webkitgtk-6.0',
+        'libjavascriptcoregtk-6.0': 'webkitgtk-6.0',
+        'libgtk-4': 'gtk4',
+        'libadwaita-1': 'libadwaita',
+        'libepoxy': 'libepoxy',
+        'libcurl': 'curl',
+        'libgdk_pixbuf-2.0': 'gdk-pixbuf2',
+        'libsoup-3.0': 'libsoup3',
+        'libvulkan': 'vulkan-icd-loader',
+    }
+    # glibc's ldd merges loader diagnostics into its trace, which can still exit zero.
+    resolved = re.compile(r'.+ \(0x[0-9a-fA-F]+\)')
+    no_version_info = re.compile(r'.+: no version information available \(required by .+\)')
+    ignored_object = re.compile(
+        r"ERROR: ld\.so: object '.+' (?:from .+ cannot be preloaded \(.+\):"
+        r"|cannot be loaded as audit interface: .+;) ignored\."
+    )
+    failed = False
+    # ldd may execute code from the payload; --payload archives must be trusted (verify SHA256SUMS/attestation first), same as installing them.
+    for binary in ('agterm-linux.bin', 'agtermctl.bin'):
+        result = subprocess.run([ldd, str(staged / 'bin' / binary)], env=env, text=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, errors='replace')
+        missing = []
+        diagnostics = []
+        for line in result.stdout.splitlines():
+            entry = line.strip()
+            library, separator, resolution = entry.partition('=>')
+            if separator and resolution.split() == ['not', 'found']:
+                missing.append(library.rstrip())
+            elif entry and entry != 'statically linked' and not (
+                resolved.fullmatch(entry) or no_version_info.fullmatch(entry) or ignored_object.fullmatch(entry)
+            ):
+                diagnostics.append(entry)
+        if missing:
+            failed = True
+            print(f'{binary} has missing shared libraries:', file=sys.stderr)
+            for library in missing:
+                package = arch_packages.get(library.partition('.so')[0])
+                hint = f' (Arch/Omarchy package: {package})' if package else ''
+                print(f'  {library}{hint}', file=sys.stderr)
+        if result.returncode or diagnostics:
+            failed = True
+            exit_status = f' (exit {result.returncode})' if result.returncode else ''
+            detail = result.stdout.rstrip() if result.returncode else '\n'.join(diagnostics)
+            print(f'ldd could not check {binary}{exit_status}:\n{detail}', file=sys.stderr)
+    if failed:
+        sys.exit(1)
+
 def snapshot(work):
     staged = (work / 'payload').resolve()
     for name in ('agterm-linux', 'agterm-linux.bin', 'agtermctl', 'agtermctl.bin', 'zmx'):
@@ -225,6 +284,7 @@ def snapshot(work):
             sys.exit(f'incomplete payload: missing directory {name}')
     desktop = staged / 'share/applications/io.github.melonamin.agterm.desktop'
     desktop.read_text()
+    check_shared_libraries(staged)
     names = sorted(set(derived(staged) + (recorded(payload, strict=False) if payload.exists() else [])))
     # Record, before anything is created, which directories this attempt adds below the prefix.
     candidates = {'bin', 'share/applications', 'share/icons', 'share/pixmaps'}

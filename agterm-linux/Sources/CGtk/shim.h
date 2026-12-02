@@ -3,12 +3,22 @@
 #include <pango/pangocairo.h>
 #include <glib-unix.h>
 #include <epoxy/gl.h>
+#include <stdio.h>
 #include "ghostty.h"
 #include "linux_socket_diag.h"
 
 #ifdef GDK_WINDOWING_X11
 #include <gdk/x11/gdkx.h>
 #endif
+
+/* Call after GDK confirms the desktop context is current. Read the driver version
+ * because GDK's EGL backend can report the version requested at creation. */
+static inline gboolean
+agterm_get_current_gl_version(GLint *major, GLint *minor)
+{
+    const char *version = (const char *) glGetString(GL_VERSION);
+    return version != NULL && sscanf(version, "%d.%d", major, minor) == 2;
+}
 
 static inline gboolean
 agterm_display_is_x11(GdkDisplay *display)

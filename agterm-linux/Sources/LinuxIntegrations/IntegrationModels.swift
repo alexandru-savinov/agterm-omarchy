@@ -193,7 +193,8 @@ enum IntegrationOperation: Sendable {
     case writeText(path: String, target: String, contents: String, backup: Bool,
                    expectedPath: FileFingerprint, expectedTarget: FileFingerprint,
                    expectedBackup: FileFingerprint?, protectedWrite: Bool = false)
-    case removeFile(path: String, target: String, expected: FileFingerprint, expectedBackup: FileFingerprint?)
+    case removeFile(path: String, target: String, expected: FileFingerprint,
+                    expectedBackup: FileFingerprint?, freshBackupName: String? = nil)
     case editKeymap(KeymapFileEdit)
     case copyFile(source: String, path: String, target: String,
                   expectedSource: FileFingerprint, expectedPath: FileFingerprint,
