@@ -1,5 +1,10 @@
 import ArgumentParser
 import CoreFoundation
+#if canImport(Darwin)
+import Darwin
+#else
+import Glibc
+#endif
 import Foundation
 import LinuxIntegrations
 import Testing
@@ -211,8 +216,9 @@ struct IntegrationCommandTests {
         let fixture = try CLIFixture(copyResources: false)
         try fixture.write("-- user config\n", to: fixture.home.appendingPathComponent(".config/hypr/hyprland.lua"))
         let oldCLI = fixture.home.appendingPathComponent(".local/bin/agtermctl")
-        try fixture.write("#!/bin/sh\nexit 97\n", to: oldCLI)
-        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: oldCLI.path)
+        try fixture.writeExecutable(to: oldCLI, mode: 0o700) {
+            try $0.write(contentsOf: Data("#!/bin/sh\nexit 97\n".utf8))
+        }
         let command = ["integration", "omarchy"]
         let path = oldCLI.deletingLastPathComponent().path
 
@@ -327,6 +333,26 @@ struct IntegrationCommandTests {
         #expect(!FileManager.default.fileExists(atPath: settings.path + ".bak"))
         #expect(try String(contentsOf: settings, encoding: .utf8).contains("PermissionRequest"))
         #expect(!FileManager.default.fileExists(atPath: fixture.home.appendingPathComponent(".claude").path))
+    }
+
+    @Test("fixture executable is staged with a close-on-exec descriptor")
+    func executablePublication() throws {
+        let fixture = try CLIFixture(copyResources: false)
+        let executable = fixture.root.appendingPathComponent("bin/probe")
+        let original = "#!/bin/sh\nexit 1\n"
+        let replacement = "#!/bin/sh\nexit 0\n"
+        try fixture.write(original, to: executable)
+
+        try fixture.writeExecutable(to: executable) { handle in
+            let flags = fcntl(handle.fileDescriptor, F_GETFD)
+            try #require(flags >= 0)
+            #expect(flags & FD_CLOEXEC != 0)
+            try handle.write(contentsOf: Data(replacement.utf8))
+            #expect(try String(contentsOf: executable, encoding: .utf8) == original)
+        }
+
+        #expect(try String(contentsOf: executable, encoding: .utf8) == replacement)
+        #expect(FileManager.default.isExecutableFile(atPath: executable.path))
     }
 
     @Test("status JSON is stable and independent of the control socket", arguments: [
@@ -643,14 +669,14 @@ private final class CLIFixture {
     func claudeCLI(createLauncher: Bool = true) throws -> URL {
         let cli = root.appendingPathComponent("prefix/lib/agterm/bin/agtermctl")
         if !FileManager.default.fileExists(atPath: cli.path) {
-            try FileManager.default.createDirectory(at: cli.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try FileManager.default.copyItem(at: testProductsDirectory.appendingPathComponent("agtermctl-linux"), to: cli)
+            let source = testProductsDirectory.appendingPathComponent("agtermctl-linux")
+            let contents = try Data(contentsOf: source, options: .mappedIfSafe)
+            try writeExecutable(to: cli) { try $0.write(contentsOf: contents) }
         }
         if createLauncher {
             let launcher = cli.deletingLastPathComponent().appendingPathComponent("agterm-agent-status")
             if !FileManager.default.fileExists(atPath: launcher.path) {
-                try write("#!/bin/sh\nexit 0\n", to: launcher)
-                try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: launcher.path)
+                try writeExecutable(to: launcher) { try $0.write(contentsOf: Data("#!/bin/sh\nexit 0\n".utf8)) }
             }
         }
         return cli
@@ -658,8 +684,7 @@ private final class CLIFixture {
 
     func installAgent(_ name: String, script: String = "#!/bin/sh\nexit 0\n") throws {
         let binary = root.appendingPathComponent("agent-bin/\(name)")
-        try write(script, to: binary)
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: binary.path)
+        try writeExecutable(to: binary) { try $0.write(contentsOf: Data(script.utf8)) }
     }
 
     func run(_ arguments: [String], home selectedHome: URL? = nil, path: String = "",
@@ -708,6 +733,22 @@ private final class CLIFixture {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
                                                 withIntermediateDirectories: true)
         try text.write(to: url, atomically: true, encoding: .utf8)
+    }
+
+    func writeExecutable(to url: URL, mode: mode_t = 0o755, contents: (FileHandle) throws -> Void) throws {
+        let directory = url.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let staged = directory.appendingPathComponent(".fixture-\(UUID().uuidString)").path
+        // A subprocess from a parallel test could otherwise keep the copy writable and cause ETXTBSY.
+        let fd = open(staged, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        defer { _ = unlink(staged) }
+
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        try contents(handle)
+        guard fchmod(fd, mode) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        try handle.close()
+        guard rename(staged, url.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
     }
 
     func copyKeymapProfile() throws {
