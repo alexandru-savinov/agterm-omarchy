@@ -213,12 +213,17 @@ struct IntegrationCommandTests {
     }
 
     @Test func omarchyEnableWarnsWhenPATHSelectsADifferentCLI() throws {
-        let fixture = try CLIFixture(copyResources: false)
+        var installed: [URL] = []
+        let fixture = try CLIFixture(copyResources: false) { process, destination in
+            try checkExecutableStage(process, destination: destination)
+            #expect(!FileManager.default.fileExists(atPath: destination.path))
+            installed.append(destination)
+        }
         try fixture.write("-- user config\n", to: fixture.home.appendingPathComponent(".config/hypr/hyprland.lua"))
         let oldCLI = fixture.home.appendingPathComponent(".local/bin/agtermctl")
-        try fixture.writeExecutable(to: oldCLI, mode: 0o700) {
-            try $0.write(contentsOf: Data("#!/bin/sh\nexit 97\n".utf8))
-        }
+        try fixture.writeExecutable("#!/bin/sh\nexit 97\n", to: oldCLI, mode: 0o700)
+        #expect(installed == [oldCLI])
+        #expect(try FileManager.default.attributesOfItem(atPath: oldCLI.path)[.posixPermissions] as? Int == 0o700)
         let command = ["integration", "omarchy"]
         let path = oldCLI.deletingLastPathComponent().path
 
@@ -335,24 +340,45 @@ struct IntegrationCommandTests {
         #expect(!FileManager.default.fileExists(atPath: fixture.home.appendingPathComponent(".claude").path))
     }
 
-    @Test("fixture executable is staged with a close-on-exec descriptor")
+    @Test("Claude fixture executables are staged by a child before publication")
     func executablePublication() throws {
-        let fixture = try CLIFixture(copyResources: false)
-        let executable = fixture.root.appendingPathComponent("bin/probe")
         let original = "#!/bin/sh\nexit 1\n"
         let replacement = "#!/bin/sh\nexit 0\n"
-        try fixture.write(original, to: executable)
-
-        try fixture.writeExecutable(to: executable) { handle in
-            let flags = fcntl(handle.fileDescriptor, F_GETFD)
-            try #require(flags >= 0)
-            #expect(flags & FD_CLOEXEC != 0)
-            try handle.write(contentsOf: Data(replacement.utf8))
-            #expect(try String(contentsOf: executable, encoding: .utf8) == original)
+        var installed: [String] = []
+        let fixture = try CLIFixture(copyResources: false) { process, destination in
+            try checkExecutableStage(process, destination: destination)
+            let name = destination.lastPathComponent
+            if installed.contains(name) {
+                #expect(try String(contentsOf: destination, encoding: .utf8) == original)
+            } else {
+                #expect(!FileManager.default.fileExists(atPath: destination.path))
+            }
+            installed.append(name)
         }
 
+        let cli = try fixture.claudeCLI()
+        let launcher = cli.deletingLastPathComponent().appendingPathComponent("agterm-agent-status")
+        #expect(installed.contains(cli.lastPathComponent))
+        #expect(installed.contains(launcher.lastPathComponent))
+        #expect(FileManager.default.isExecutableFile(atPath: cli.path))
+        #expect(FileManager.default.isExecutableFile(atPath: launcher.path))
+
+        let executable = fixture.root.appendingPathComponent("agent-bin/claude")
+        try fixture.installAgent("claude", script: original)
+        try fixture.installAgent("claude", script: replacement)
+        #expect(installed.filter { $0 == executable.lastPathComponent }.count == 2)
         #expect(try String(contentsOf: executable, encoding: .utf8) == replacement)
         #expect(FileManager.default.isExecutableFile(atPath: executable.path))
+    }
+
+    private func checkExecutableStage(_ process: Process, destination: URL) throws {
+        #expect(process.executableURL?.path == "/usr/bin/install")
+        #expect(process.terminationReason == .exit)
+        #expect(process.terminationStatus == 0)
+        let staged = URL(fileURLWithPath: try #require(process.arguments?.last))
+        #expect(staged.deletingLastPathComponent().path == destination.deletingLastPathComponent().path)
+        #expect(staged.path != destination.path)
+        #expect(FileManager.default.isExecutableFile(atPath: staged.path))
     }
 
     @Test("status JSON is stable and independent of the control socket", arguments: [
@@ -645,8 +671,10 @@ private final class CLIFixture {
     let root: URL
     let home: URL
     let resources: URL
+    private let didStageExecutable: ((Process, URL) throws -> Void)?
 
-    init(copyResources: Bool = true) throws {
+    init(copyResources: Bool = true, didStageExecutable: ((Process, URL) throws -> Void)? = nil) throws {
+        self.didStageExecutable = didStageExecutable
         root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString,
                                                                              isDirectory: true)
         home = root.appendingPathComponent("home", isDirectory: true)
@@ -670,13 +698,12 @@ private final class CLIFixture {
         let cli = root.appendingPathComponent("prefix/lib/agterm/bin/agtermctl")
         if !FileManager.default.fileExists(atPath: cli.path) {
             let source = testProductsDirectory.appendingPathComponent("agtermctl-linux")
-            let contents = try Data(contentsOf: source, options: .mappedIfSafe)
-            try writeExecutable(to: cli) { try $0.write(contentsOf: contents) }
+            try publishExecutable(from: source, to: cli)
         }
         if createLauncher {
             let launcher = cli.deletingLastPathComponent().appendingPathComponent("agterm-agent-status")
             if !FileManager.default.fileExists(atPath: launcher.path) {
-                try writeExecutable(to: launcher) { try $0.write(contentsOf: Data("#!/bin/sh\nexit 0\n".utf8)) }
+                try writeExecutable("#!/bin/sh\nexit 0\n", to: launcher)
             }
         }
         return cli
@@ -684,7 +711,7 @@ private final class CLIFixture {
 
     func installAgent(_ name: String, script: String = "#!/bin/sh\nexit 0\n") throws {
         let binary = root.appendingPathComponent("agent-bin/\(name)")
-        try writeExecutable(to: binary) { try $0.write(contentsOf: Data(script.utf8)) }
+        try writeExecutable(script, to: binary)
     }
 
     func run(_ arguments: [String], home selectedHome: URL? = nil, path: String = "",
@@ -735,20 +762,34 @@ private final class CLIFixture {
         try text.write(to: url, atomically: true, encoding: .utf8)
     }
 
-    func writeExecutable(to url: URL, mode: mode_t = 0o755, contents: (FileHandle) throws -> Void) throws {
+    func writeExecutable(_ script: String, to url: URL, mode: Int = 0o755) throws {
+        // This input is only ever read by install. Its inode is never executed.
+        let source = root.appendingPathComponent("fixture-\(UUID().uuidString).txt")
+        defer { _ = unlink(source.path) }
+        try Data(script.utf8).write(to: source)
+        try publishExecutable(from: source, to: url, mode: mode)
+    }
+
+    private func publishExecutable(from source: URL, to url: URL, mode: Int = 0o755) throws {
         let directory = url.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let staged = directory.appendingPathComponent(".fixture-\(UUID().uuidString)").path
-        // A subprocess from a parallel test could otherwise keep the copy writable and cause ETXTBSY.
-        let fd = open(staged, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
-        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-        defer { _ = unlink(staged) }
+        let staged = directory.appendingPathComponent(".fixture-\(UUID().uuidString)")
+        defer { _ = unlink(staged.path) }
 
-        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-        try contents(handle)
-        guard fchmod(fd, mode) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-        try handle.close()
-        guard rename(staged, url.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        // Keep the executable's writer in a separate process. A parallel fork could inherit a
+        // writer opened here and cause ETXTBSY until exec, even with O_CLOEXEC.
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/install")
+        process.arguments = ["-m", String(mode, radix: 8), source.path, staged.path]
+        try process.run()
+        process.waitUntilExit()
+        guard process.terminationReason == .exit, process.terminationStatus == 0 else {
+            throw NSError(domain: "Fixture executable installer", code: Int(process.terminationStatus),
+                          userInfo: [NSFilePathErrorKey: url.path])
+        }
+
+        try didStageExecutable?(process, url)
+        guard rename(staged.path, url.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
     }
 
     func copyKeymapProfile() throws {
