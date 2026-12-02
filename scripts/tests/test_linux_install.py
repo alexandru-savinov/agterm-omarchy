@@ -3,8 +3,10 @@
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -56,12 +58,41 @@ DESKTOP
 ''')
         self.stage.chmod(0o755)
 
+        # The staged executables are fixtures, so never pass them to the host's real ldd.
+        tools = self.work / 'ldd-tools'
+        tools.mkdir()
+        self.ldd_log = self.work / 'ldd.log'
+        self.env['PATH'] = f'{tools}:{self.env["PATH"]}'
+        self.stub_ldd()
+
+    def stub_ldd(self, probe=''):
+        ldd = self.work / 'ldd-tools/ldd'
+        replacement = ldd.with_suffix('.new')
+        replacement.write_text(
+            '#!/bin/sh\n'
+            'printf "%s|%s|%s|%s|%s|%s\\n" "$1" "$LC_ALL" "$LD_LIBRARY_PATH" '
+            '"${LD_PRELOAD-unset}" "${LD_AUDIT-unset}" "${GLIBC_TUNABLES-unset}" '
+            f'>> {shlex.quote(str(self.ldd_log))}\n'
+            + probe
+            + r"""printf '\tlibswiftCore.so => %s/libswiftCore.so (0x1000)\n' "${LD_LIBRARY_PATH%%:*}"
+""")
+        replacement.chmod(0o755)
+        replacement.replace(ldd)
+
     def install(self, *args, success=True):
         result = subprocess.run(['bash', str(self.repo / 'scripts/install-linux.sh'),
                                  '--prefix', str(self.prefix), *args],
                                 env=self.env, text=True, capture_output=True)
         self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
         return result
+
+    def test_removal_prints_recovery_for_configured_claude_hooks(self):
+        self.install('--no-build')
+        launcher = self.prefix / 'lib/agterm/bin/agterm-agent-status'
+        launcher.write_text('#!/bin/sh\nexit 0\n')
+        launcher.chmod(0o755)
+        result = self.install('--uninstall')
+        self.assertIn('reinstall agterm or delete the entries by hand', result.stdout)
 
     def test_complete_payload_survives_checkout_removal(self):
         self.install('--no-build')
@@ -396,8 +427,20 @@ DESKTOP
         archive = self.work / 'extracted/agterm-stage'
         subprocess.run(['bash', str(self.stage), str(archive)], check=True)
         (archive / 'bin/agterm-linux').chmod(0o755)
-        self.env.update(FAIL_STAGE='1', SWIFT=str(self.work / 'missing-swift'))
-        self.install('--payload', str(archive), '--software-rendering')
+        self.env.update(FAIL_STAGE='1', SWIFT=str(self.work / 'missing-swift'), LD_LIBRARY_PATH='/existing/library',
+                        LD_PRELOAD='', LD_AUDIT='', GLIBC_TUNABLES='')
+        (Path(self.env['XDG_DATA_HOME']) / 'agterm/swift-compat').mkdir(parents=True)
+        result = self.install('--payload', str(archive), '--software-rendering')
+        self.assertIn('Installed agterm-linux and agtermctl', result.stdout)
+        checks = [line.split('|') for line in self.ldd_log.read_text().splitlines()]
+        self.assertEqual([Path(binary).name for binary, *_ in checks], ['agterm-linux.bin', 'agtermctl.bin'])
+        for binary, locale, library_path, preload, audit, tunables in checks:
+            staged = Path(binary).parents[1]
+            self.assertEqual(staged.name, 'payload')
+            self.assertEqual(staged.parent.parent, self.prefix / 'lib')
+            self.assertEqual(locale, 'C')
+            self.assertEqual(library_path, str(staged / 'lib'))
+            self.assertEqual((preload, audit, tunables), ('unset', 'unset', 'unset'))
         payload = self.prefix / 'lib/agterm'
         self.assertEqual((payload / 'bin/zmx').read_bytes(), (archive / 'bin/zmx').read_bytes())
         self.assertEqual((payload / 'share/agterm/RENDERER').read_text(), 'software\n')
@@ -406,6 +449,141 @@ DESKTOP
                       (self.prefix / 'share/applications/io.github.melonamin.agterm.desktop').read_text())
         self.install('--uninstall')
         self.assertEqual(self.files(), [])
+
+    def test_payload_with_missing_libraries_leaves_no_install(self):
+        archive = self.work / 'archive'
+        subprocess.run(['bash', str(self.stage), str(archive)], check=True)
+        self.stub_ldd(r"""
+if [ "${1##*/}" = agterm-linux.bin ]; then
+    printf '\t%s => not found\n' \
+        libwebkitgtk-6.0.so.4 libjavascriptcoregtk-6.0.so.1 libgtk-4.so.1 libunknown.so.2
+    exit 0
+fi
+""")
+        result = self.install('--payload', str(archive), success=False)
+        for library in ('libwebkitgtk-6.0.so.4', 'libjavascriptcoregtk-6.0.so.1'):
+            self.assertRegex(result.stderr, rf'{re.escape(library)}[^\n]+webkitgtk-6\.0')
+        self.assertRegex(result.stderr, r'libgtk-4\.so\.1[^\n]+gtk4')
+        self.assertIn('libunknown.so.2\n', result.stderr)
+        self.assertNotIn('Installed agterm-linux', result.stdout)
+        self.assertFalse((self.prefix / 'lib/agterm').exists())
+        self.assertFalse((self.prefix / 'bin').exists())
+        self.assertFalse((self.prefix / 'share/applications').exists())
+        self.assertEqual(list((self.prefix / 'lib').glob('.agterm-install.*')), [])
+
+    def test_payload_rejects_webkit_available_only_on_callers_library_path(self):
+        archive = self.work / 'archive'
+        subprocess.run(['bash', str(self.stage), str(archive)], check=True)
+        caller_lib = self.work / 'caller lib'
+        caller_lib.mkdir()
+        library = 'libwebkitgtk-6.0.so.4'
+        (caller_lib / library).touch()
+        self.env['LD_LIBRARY_PATH'] = str(caller_lib)
+
+        self.stub_ldd(f"""
+if [ "${{1##*/}}" = agterm-linux.bin ]; then
+    IFS=:
+    set -f
+    for dir in $LD_LIBRARY_PATH; do
+        if [ -f "$dir/{library}" ]; then
+            printf '%s => %s/%s (0x1000)\\n' '{library}' "$dir" '{library}'
+            exit 0
+        fi
+    done
+    printf '%s => not found\\n' '{library}'
+fi
+""")
+
+        result = self.install('--payload', str(archive), success=False)
+        self.assertIn(f'{library} (Arch/Omarchy package: webkitgtk-6.0)', result.stderr)
+        self.assertFalse((self.prefix / 'lib/agterm').exists())
+        self.assertFalse((self.prefix / 'bin').exists())
+        self.assertFalse((self.prefix / 'share/applications').exists())
+
+    def test_payload_loader_failure_preserves_existing_install(self):
+        self.install('--no-build', '--software-rendering')
+        marker = self.prefix / 'lib/agterm/keep'
+        marker.write_text('old installation')
+        desktop = self.prefix / 'share/applications/io.github.melonamin.agterm.desktop'
+        before = desktop.stat()
+        archive = self.work / 'archive'
+        subprocess.run(['bash', str(self.stage), str(archive)], check=True)
+        self.stub_ldd(r"""
+if [ "${1##*/}" = agtermctl.bin ]; then
+    printf '%s\n' 'not a dynamic executable'
+    exit 1
+fi
+""")
+        result = self.install('--payload', str(archive), '--default-rendering', success=False)
+        self.assertIn('agtermctl.bin', result.stderr)
+        self.assertIn('not a dynamic executable', result.stderr)
+        self.assertEqual(marker.read_text(), 'old installation')
+        self.assertEqual((self.prefix / 'lib/agterm/share/agterm/RENDERER').read_text(), 'software\n')
+        self.assertEqual(desktop.stat().st_ino, before.st_ino)
+        self.assert_still_installed()
+        self.assertEqual(list((self.prefix / 'lib').glob('.agterm-install.*')), [])
+
+    def test_payload_rejects_fatal_loader_diagnostics_at_exit_zero(self):
+        archive = self.work / 'archive'
+        subprocess.run(['bash', str(self.stage), str(archive)], check=True)
+        diagnostics = (
+            ('version', 1, "/usr/lib/libc.so.6: version `GLIBC_2.99' not found (required by the executable)", ''),
+            ('loading', 2, 'error while loading shared libraries: libfixture.so: invalid ELF header', ''),
+            ('other', 1, 'ld.so: failed to map segment from shared object', ''),
+            ('mixed', 2, 'symbol lookup error: undefined symbol: fixture_symbol',
+             '\tlibwebkitgtk-6.0.so.4 => not found'),
+        )
+        for case, stream, diagnostic, missing in diagnostics:
+            with self.subTest(case=case):
+                self.stub_ldd()
+                self.install('--no-build', '--software-rendering')
+                payload = self.prefix / 'lib/agterm'
+                marker = payload / 'keep'
+                marker.write_text('old installation')
+                desktop = self.prefix / 'share/applications/io.github.melonamin.agterm.desktop'
+                before = desktop.stat()
+                self.stub_ldd(f"""
+if [ "${{1##*/}}" = agtermctl.bin ]; then
+    printf '%s\\n' {shlex.quote(missing)}
+    printf '%s: %s\\n' "$1" {shlex.quote(diagnostic)} >&{stream}
+    printf '\\tlibc.so.6 => /usr/lib/libc.so.6 (0x2000)\\n'
+    exit 0
+fi
+""")
+                result = self.install('--payload', str(archive), '--default-rendering', success=False)
+                self.assertIn('agtermctl.bin', result.stderr)
+                self.assertIn(diagnostic, result.stderr)
+                if missing:
+                    self.assertIn('libwebkitgtk-6.0.so.4 (Arch/Omarchy package: webkitgtk-6.0)', result.stderr)
+                self.assertNotIn('Installed agterm-linux', result.stdout)
+                self.assertEqual(marker.read_text(), 'old installation')
+                self.assertEqual((payload / 'share/agterm/RENDERER').read_text(), 'software\n')
+                self.assertEqual(desktop.stat().st_ino, before.st_ino)
+                self.assert_still_installed()
+                self.assertEqual(list((self.prefix / 'lib').glob('.agterm-install.*')), [])
+
+    def test_payload_accepts_resolved_libraries_with_nonfatal_loader_warnings(self):
+        archive = self.work / 'archive'
+        subprocess.run(['bash', str(self.stage), str(archive)], check=True)
+        self.stub_ldd(r"""
+printf '\tlinux-vdso.so.1 (0x2000)\n\t/lib64/ld-linux-x86-64.so.2 (0x3000)\n'
+printf '%s\n' "ERROR: ld.so: object '/usr/lib/optional.so' from /etc/ld.so.preload cannot be preloaded (cannot open shared object file): ignored."
+printf '%s\n' "$1: /usr/lib/libfixture.so: no version information available (required by $1)" >&2
+""")
+        self.install('--payload', str(archive))
+        self.assert_still_installed()
+
+    def test_payload_without_ldd_warns_and_installs(self):
+        archive = self.work / 'archive'
+        subprocess.run(['bash', str(self.stage), str(archive)], check=True)
+        tools = self.work / 'no-ldd'
+        tools.mkdir()
+        for name in ('bash', 'dirname', 'python3', 'mkdir', 'mktemp', 'cp', 'rm', 'mv'):
+            (tools / name).symlink_to(shutil.which(name))
+        self.env['PATH'] = str(tools)
+        result = self.install('--payload', str(archive))
+        self.assertIn('warning: ldd', result.stderr)
+        self.assert_still_installed()
 
     def test_payload_must_be_an_agterm_payload(self):
         for args in (('--payload', str(self.work)), ('--payload',), ('--payload', str(self.work), '--no-build')):
@@ -438,9 +616,14 @@ class PayloadStageTests(unittest.TestCase):
         self.repo = self.work / 'repo'
         (self.repo / 'scripts').mkdir(parents=True)
         shutil.copy2(ROOT / 'scripts/stage-linux.sh', self.repo / 'scripts/stage-linux.sh')
+        self.icon_fallbacks = Path('agterm-linux/Resources/icon-fallbacks')
+        shutil.copytree(ROOT / self.icon_fallbacks, self.repo / self.icon_fallbacks)
         shutil.copy2(ROOT / 'scripts/linux-notices.py', self.repo / 'scripts/linux-notices.py')
         shutil.copytree(ROOT / 'packaging/linux/notices', self.repo / 'packaging/linux/notices')
         shutil.copytree(ROOT / 'packaging/linux/licenses', self.repo / 'packaging/linux/licenses')
+        profile = self.repo / 'packaging/linux/keymaps/omarchy.conf'
+        profile.parent.mkdir()
+        profile.write_text('# inert package fixture\n')
         (self.repo / 'linux').mkdir()
         for name in ('ghostty-resources.env', 'egl-compat.c'):
             shutil.copy2(ROOT / 'linux' / name, self.repo / 'linux' / name)
@@ -497,6 +680,73 @@ pathlib.Path(sys.argv[sys.argv.index('-o') + 1]).write_text('fixture EGL shim')
         return subprocess.run(['bash', str(self.repo / 'scripts/stage-linux.sh'), str(self.destination)],
                               env=self.env, text=True, capture_output=True)
 
+    def test_staged_claude_adapter_sees_the_hook_callers_process(self):
+        result = self.stage()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        adapter = self.destination / 'share/agterm/agent-status/agterm-claude-status.sh'
+        adapter.write_text('#!/bin/bash\nprintf "%s %s\n" "$PPID" "$FIXTURE_CALLER" > "$HOME/parent"\n')
+        adapter.chmod(0o755)
+        result = subprocess.run(
+            ['bash', '-c', 'export FIXTURE_CALLER=$$; "$@"; :', '_',
+             str(self.destination / 'bin/agterm-agent-status'), 'blocked'],
+            env=dict(self.env, HOME=str(self.work), AGTERM_SESSION_ID='fixture'),
+            text=True, capture_output=True, timeout=6,
+        )
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, '', ''))
+        actual, caller = (self.work / 'parent').read_text().split()
+        self.assertEqual(actual, caller)
+
+    def test_staged_claude_launcher_bounds_an_unresponsive_socket(self):
+        result = self.stage()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        adapter = self.destination / 'share/agterm/agent-status/agterm-claude-status.sh'
+        shutil.copy2(ROOT / 'agterm/Resources/agent-status/agterm-claude-status.sh', adapter)
+        shutil.copy2(ROOT / 'agterm/Resources/agent-status/agterm-agent-status.sh', adapter.parent)
+        adapter.chmod(0o755)
+        (adapter.parent / 'agterm-agent-status.sh').chmod(0o755)
+        cli = self.destination / 'bin/agtermctl'
+        cli.write_text(f'#!{sys.executable}\n' + '''import os, socket
+with socket.socket(socket.AF_UNIX) as peer:
+    peer.connect(os.environ['AGTERM_SOCKET'])
+    peer.sendall(b'fixture status')
+    peer.recv(1)
+''')
+        cli.chmod(0o755)
+        with tempfile.TemporaryDirectory(dir='/tmp') as directory, socket.socket(socket.AF_UNIX) as server:
+            address = str(Path(directory) / 'control.sock')
+            server.bind(address)
+            server.listen()
+            server.settimeout(1)
+            result = subprocess.run([str(self.destination / 'bin/agterm-agent-status'), 'blocked'],
+                                    env=dict(self.env, HOME=directory, AGTERM_SESSION_ID='fixture', AGTERM_SOCKET=address),
+                                    input='{}', text=True, capture_output=True, timeout=6)
+            with server.accept()[0] as peer:
+                peer.settimeout(1)
+                self.assertEqual(peer.recv(100), b'fixture status')
+                self.assertEqual(peer.recv(100), b'')
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, '', ''))
+
+    def test_staged_claude_launcher_sends_status_without_timeout(self):
+        result = self.stage()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        adapter = self.destination / 'share/agterm/agent-status/agterm-claude-status.sh'
+        adapter.write_text('#!/bin/sh\nexec "$AGTERMCTL" "$@"\n')
+        adapter.chmod(0o755)
+        client = self.destination / 'bin/agtermctl'
+        client.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$HOME/status"\n')
+        client.chmod(0o755)
+        watchdog = self.destination / 'bin/agterm-agent-status-ctl'
+        # Exercise a missing system binary without changing /usr/bin on the test host.
+        missing = shlex.quote(str(self.work / 'missing-timeout'))
+        watchdog.write_text(watchdog.read_text().replace('/usr/bin/timeout', missing))
+        result = subprocess.run(
+            [str(self.destination / 'bin/agterm-agent-status'), 'blocked'],
+            env=dict(self.env, HOME=str(self.work), AGTERM_SESSION_ID='fixture'),
+            text=True, capture_output=True, timeout=6,
+        )
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, '', ''))
+        self.assertEqual((self.work / 'status').read_text(), 'blocked\n')
+
     def test_hidden_prefill_resource_is_staged_and_required(self):
         result = self.stage()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -507,6 +757,29 @@ pathlib.Path(sys.argv[sys.argv.index('-o') + 1]).write_text('fixture EGL shim')
         result = self.stage()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('no agterm-linux resource bundle', result.stderr)
+
+    def test_stages_omarchy_keymap_as_an_inert_resource(self):
+        result = self.stage()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        profile = self.destination / 'share/agterm/keymaps/omarchy.conf'
+        self.assertEqual(profile.read_bytes(),
+                         (self.repo / 'packaging/linux/keymaps/omarchy.conf').read_bytes())
+        self.assertFalse((self.destination / 'keymap.conf').exists())
+
+    def test_stages_icon_fallbacks_inside_the_app_payload(self):
+        relative = Path('hicolor/scalable/actions')
+        result = self.stage()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        staged = self.destination / 'share/agterm/icon-fallbacks' / relative
+        for name in (
+            'application-x-addon', 'applications-graphics', 'folder-open', 'go-down', 'go-up',
+            'input-keyboard', 'preferences-desktop-display', 'preferences-system-notifications',
+            'preferences-system', 'starred', 'utilities-terminal', 'view-restore', 'web-browser',
+        ):
+            with self.subTest(icon=name):
+                file = f'{name}-symbolic.svg'
+                self.assertEqual((staged / file).read_bytes(), (ROOT / self.icon_fallbacks / relative / file).read_bytes())
+                self.assertFalse((self.destination / 'share/icons' / relative / file).exists())
 
     def test_bundles_compatibility_library(self):
         result = self.stage()

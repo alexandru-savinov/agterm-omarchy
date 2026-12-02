@@ -3,6 +3,13 @@ import Foundation
 import LinuxIntegrations
 import agtermCore
 
+// Omarchy keymap profiles are managed through agtermctl.
+enum SettingsIntegrationAction: Sendable {
+    case commandLineTool
+    case hooks
+    case skill
+}
+
 @MainActor
 extension AppController {
     func makeIntegrationsSettingsPage() -> OpaquePointer? {
@@ -13,18 +20,18 @@ extension AppController {
         integrationButtons.removeAll()
 
         let cli = preferencesGroup("Command Line")
-        addIntegrationRow(.commandLineTool, plan: .commandLineTool, to: cli)
+        addIntegrationRow(.commandLineTool, action: .commandLineTool, to: cli)
         adw_preferences_page_add(cast(page), cast(cli))
 
         let hooks = preferencesGroup("Agent Status Hooks")
-        addIntegrationRow(.claudeHooks, plan: .hooks, to: hooks)
-        addIntegrationRow(.codexHooks, plan: .hooks, to: hooks)
-        addIntegrationRow(.piHooks, plan: .hooks, to: hooks)
-        addIntegrationRow(.opencodePlugin, plan: .hooks, to: hooks)
+        addIntegrationRow(.claudeHooks, action: .hooks, to: hooks)
+        addIntegrationRow(.codexHooks, action: .hooks, to: hooks)
+        addIntegrationRow(.piHooks, action: .hooks, to: hooks)
+        addIntegrationRow(.opencodePlugin, action: .hooks, to: hooks)
         adw_preferences_page_add(cast(page), cast(hooks))
 
         let skill = preferencesGroup("Agent Skill")
-        addIntegrationRow(.agentSkill, plan: .skill, to: skill)
+        addIntegrationRow(.agentSkill, action: .skill, to: skill)
         adw_preferences_page_add(cast(page), cast(skill))
 
         let actions = preferencesGroup("Status")
@@ -43,7 +50,7 @@ extension AppController {
     }
 
     private func addIntegrationRow(
-        _ kind: IntegrationKind, plan: IntegrationPlanKind,
+        _ kind: IntegrationKind, action: SettingsIntegrationAction,
         to group: OpaquePointer?
     ) {
         let row = OpaquePointer(adw_action_row_new())
@@ -57,7 +64,7 @@ extension AppController {
         integrationRows[kind] = row
         if let button {
             integrationKindButtons[kind] = button
-            integrationButtons[button] = plan
+            integrationButtons[button] = action
         }
     }
 
@@ -105,7 +112,7 @@ extension AppController {
         }
     }
 
-    func prepareIntegration(_ kind: IntegrationPlanKind, openCodeSelection: String? = nil) {
+    func prepareIntegration(_ action: SettingsIntegrationAction, openCodeSelection: String? = nil) {
         guard !integrationOperationInFlight else {
             showToast("Finish the current integration change first")
             return
@@ -118,13 +125,13 @@ extension AppController {
                 environment: .process(environment: gdkEnvironment.restoringChildEnvironment(ProcessInfo.processInfo.environment)),
                 openCodeVersion: openCodeSelection.flatMap(AgentHooksInstall.OpenCode.Version.init(rawValue:)),
                 skipOpenCode: openCodeSelection == "skip")
-            if kind == .hooks, openCodeSelection == nil, service.needsOpenCodeVersionChoice {
+            if action == .hooks, openCodeSelection == nil, service.needsOpenCodeVersionChoice {
                 runOnMain { MainActor.assumeIsolated { gWindows[id]?.chooseOpenCodeVersion() } }
                 return
             }
             do {
                 let plan: IntegrationPlan
-                switch kind {
+                switch action {
                 case .commandLineTool: plan = try service.planCommandLineTool()
                 case .hooks: plan = try service.planHooks()
                 case .skill: plan = try service.planSkill()
@@ -229,8 +236,8 @@ private let onRefreshIntegrations: @MainActor @convention(c) (OpaquePointer?, gp
 private let onIntegrationAction: @MainActor @convention(c) (OpaquePointer?, gpointer?) -> Void = { button, _ in
     MainActor.assumeIsolated {
         guard let button, let controller = controllerForWidget(button),
-              let kind = controller.integrationButtons[button] else { return }
-        controller.prepareIntegration(kind)
+              let action = controller.integrationButtons[button] else { return }
+        controller.prepareIntegration(action)
     }
 }
 private let onIntegrationPlanResponse: @MainActor @convention(c) (OpaquePointer?, UnsafePointer<CChar>?, gpointer?) -> Void = { dialog, response, _ in

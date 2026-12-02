@@ -1,23 +1,45 @@
 import Foundation
 import agtermCore
+#if canImport(Glibc)
+import Glibc
+#else
+import Darwin
+#endif
+
+enum KeymapWriteStep: String, CaseIterable {
+    case backupStaged, backupPublished, beforePublish, published
+}
 
 enum IntegrationFilesystem {
+    private static let hookArchiveName = ".agterm-previous"
+    private static let hookWrappers = [AgentHooksInstall.wrapperName, AgentHooksInstall.codexWrapperName]
+    private static let bakedCLIMarker = "# >>> agterm agtermctl path (installer-baked) >>>"
+    private static let bakedCLIAssignment = "[ -n \"${AGTERMCTL:-}\" ] || AGTERMCTL="
+    private static let hookAliasHopLimit = 40
+    private static let hookPluginPaths = [AgentHooksInstall.piExtensionRelativePath]
+        + AgentHooksInstall.OpenCode.Version.allCases.map { AgentHooksInstall.OpenCode.relativePath(version: $0) }
+    private static let hookPluginEntries = Set(hookPluginPaths.flatMap { [$0, AgentHooksInstall.backupPath(for: $0)] })
+
     static func validate(_ operation: IntegrationOperation) throws {
         switch operation {
         case .validate(let path, let expected):
             try check(URL(fileURLWithPath: path), expected: expected)
+        case .editKeymap(let edit):
+            try validateKeymapEdit(edit)
         case .replaceDirectory(let source, let destination, let displayPath, let expectedSource,
-                               let expectedDestination, let expectedDisplayPath, _):
+                               let expectedDestination, let expectedDisplayPath, _, let hookPaths):
             try check(URL(fileURLWithPath: source, isDirectory: true), expected: expectedSource)
             try check(URL(fileURLWithPath: destination, isDirectory: true), expected: expectedDestination)
             try check(URL(fileURLWithPath: displayPath, isDirectory: true), expected: expectedDisplayPath)
-        case .writeText(let path, let target, _, _, let expectedPath, let expectedTarget,
-                        let expectedBackup):
-            try check(URL(fileURLWithPath: path), expected: expectedPath)
-            try check(URL(fileURLWithPath: target), expected: expectedTarget)
-            if let expectedBackup {
-                try check(backupURL(forTarget: target), expected: expectedBackup)
+            if let conflict = hookAssetAliasConflict(destination: destination, paths: hookPaths) {
+                throw IntegrationServiceError.conflicts([conflict])
             }
+        case .writeText(let path, let target, _, _, let expectedPath, let expectedTarget,
+                        let expectedBackup, let protectedWrite):
+            try validateWrite((path, expectedPath), (target, expectedTarget), expectedBackup,
+                              protectedWrite: protectedWrite)
+        case .removeFile(let path, let target, let expected, let expectedBackup, let freshBackupName):
+            try validateWrite((path, expected), (target, expected), expectedBackup, protectedWrite: true, backupName: freshBackupName)
         case .copyFile(let source, let path, let target, let expectedSource, let expectedPath,
                        let expectedTarget):
             try check(URL(fileURLWithPath: source), expected: expectedSource)
@@ -29,10 +51,10 @@ enum IntegrationFilesystem {
         }
     }
 
-    static func fingerprint(_ url: URL) -> FileFingerprint {
+    static func fingerprint(_ url: URL, contents: Data? = nil) -> FileFingerprint {
         let fm = FileManager.default
         guard let attrs = try? fm.attributesOfItem(atPath: url.path) else {
-            return FileFingerprint(value: "missing")
+            return .missing
         }
         let type = attrs[.type] as? FileAttributeType
         let mode = (attrs[.posixPermissions] as? NSNumber)?.intValue ?? 0
@@ -50,9 +72,16 @@ enum IntegrationFilesystem {
             }
             return FileFingerprint(value: "dir:\(digest.hex)")
         }
-        guard let data = try? Data(contentsOf: url) else {
+        guard type == .typeRegular else {
+            return FileFingerprint(value: "item:\(type?.rawValue ?? "unknown"):\(mode)")
+        }
+        guard let data = contents ?? (try? Data(contentsOf: url)) else {
             return FileFingerprint(value: "unreadable")
         }
+        return regularFingerprint(mode: mode, data: data)
+    }
+
+    static func regularFingerprint(mode: Int, data: Data) -> FileFingerprint {
         var digest = StableDigest()
         digest.add("file:\(mode)")
         digest.add(data)
@@ -110,9 +139,16 @@ enum IntegrationFilesystem {
     static func directoryMatches(source: URL, destination: URL, bakedCLI: String?) -> Bool {
         let fm = FileManager.default
         guard itemType(source) == .typeDirectory, itemType(destination) == .typeDirectory,
-              let sourceEntries = try? fm.subpathsOfDirectory(atPath: source.path).sorted(),
-              let destinationEntries = try? fm.subpathsOfDirectory(atPath: destination.path).sorted(),
-              sourceEntries == destinationEntries else { return false }
+              var sourceEntries = try? fm.subpathsOfDirectory(atPath: source.path).sorted(),
+              var destinationEntries = try? fm.subpathsOfDirectory(atPath: destination.path).sorted() else { return false }
+        if bakedCLI != nil {
+            sourceEntries.removeAll(where: hookPluginEntries.contains)
+            // The safety check already accepted any carried entries. Only active bundled assets
+            // determine whether the shared tree needs an upgrade.
+            let activeEntries = Set(sourceEntries)
+            destinationEntries = destinationEntries.filter(activeEntries.contains)
+        }
+        guard sourceEntries == destinationEntries else { return false }
 
         for relative in sourceEntries {
             let sourceItem = source.appendingPathComponent(relative)
@@ -135,30 +171,140 @@ enum IntegrationFilesystem {
         return true
     }
 
-    static func hookDirectoryIsManaged(source: URL, destination: URL) -> Bool {
+    static func hookAssetContentConflict(source: URL, destination: URL) -> String? {
         let fm = FileManager.default
+        guard itemType(destination) != nil else { return nil }
         guard itemType(destination) == .typeDirectory,
-              let sourceEntries = try? fm.subpathsOfDirectory(atPath: source.path),
               let destinationEntries = try? fm.subpathsOfDirectory(atPath: destination.path) else {
+            return "Cannot inspect the shared hooks directory at \(destination.path)."
+        }
+        for relative in destinationEntries.sorted() {
+            let item = destination.appendingPathComponent(relative)
+            let bundled = source.appendingPathComponent(relative)
+            guard mayCarryOrReplaceHookAsset(item, bundled: bundled, relative: relative) else {
+                return "\(item.path) does not match a shipped hook asset or a supported backup. Move it before refreshing hooks."
+            }
+        }
+        return nil
+    }
+
+    static func isOwnedHookWrapper(_ wrapper: URL, bundled: URL) -> Bool {
+        itemType(wrapper) == .typeRegular
+            && mayCarryOrReplaceHookAsset(wrapper, bundled: bundled, relative: AgentHooksInstall.wrapperName)
+    }
+
+    static func hookWrapperMatches(_ wrapper: URL, bundled: URL, bakedCLI: String) -> Bool {
+        guard let expected = preparedData(at: bundled, relative: AgentHooksInstall.wrapperName, bakedCLI: bakedCLI) else {
             return false
         }
-        if destinationEntries.isEmpty { return true }
-        let allowed = Set(sourceEntries)
-        for relative in destinationEntries {
-            let item = destination.appendingPathComponent(relative)
-            if !allowed.contains(relative) {
-                // Older agterm releases may leave a retired script behind (for example v0.11's
-                // codex-notify.sh). Accept only regular text files carrying the durable package marker;
-                // arbitrary extra content still makes the directory a protected conflict.
-                guard itemType(item) == .typeRegular,
-                      let text = try? String(contentsOf: item, encoding: .utf8),
-                      text.localizedCaseInsensitiveContains("agterm-agent-status") else { return false }
-                continue
+        return (try? Data(contentsOf: wrapper)) == expected
+    }
+
+    private static func mayCarryOrReplaceHookAsset(_ item: URL, bundled: URL, relative: String) -> Bool {
+        let type = itemType(item)
+        if hookPluginEntries.contains(relative) {
+            // The agent installer owns these files. The shared refresh only carries them.
+            return type == .typeRegular
+        }
+        if relative == hookArchiveName { return type == .typeDirectory }
+        if relative.hasPrefix(hookArchiveName + "/") { return type == .typeRegular || type == .typeDirectory }
+        let bundledType = itemType(bundled)
+        if type == .typeDirectory { return bundledType == nil || bundledType == type }
+        guard type == .typeRegular, !relative.hasSuffix(".bak"), bundledType == nil || bundledType == type,
+              let bytes = try? Data(contentsOf: item) else { return false }
+        let current = bundledType == .typeRegular ? try? Data(contentsOf: bundled) : nil
+        if bytes == current { return true }
+        let original = hookWrappers.contains(relative) ? unbakedWrapper(bytes) ?? bytes : bytes
+        return original == current || SharedHookAssetHistory.contains(original, at: relative)
+    }
+
+    static func hookAssetAliasConflict(destination: String, paths: [HookAssetPath]) -> String? {
+        for path in paths {
+            guard let target = resolvedHookAlias(path.url)?.path else {
+                return "Cannot resolve the symlink for \(path.url.path). Check for a loop or a chain longer than \(hookAliasHopLimit) hops."
             }
-            if itemType(item) == .typeDirectory { continue }
-            guard itemType(item) == .typeRegular,
-                  let text = try? String(contentsOf: item, encoding: .utf8),
-                  text.localizedCaseInsensitiveContains("agterm") else { return false }
+            guard target == destination || target.hasPrefix(destination + "/") else { continue }
+            if let plugin = path.pluginRelativePath, target == destination + "/" + plugin { continue }
+            return "\(path.url.path) resolves to \(target) inside the shared hooks directory. Move it or change its alias before refreshing hooks."
+        }
+        return nil
+    }
+
+    private static func resolvedHookAlias(_ url: URL) -> URL? {
+        var target = resolvedWriteTarget(url)
+        var remainingHops = hookAliasHopLimit
+        // A dangling link can start resolving as soon as this refresh supplies a missing asset.
+        while true {
+            let anchor = nearestExistingAncestor(of: target)
+            guard isDanglingSymbolicLink(anchor) else { return target }
+            guard remainingHops > 0,
+                  let link = try? FileManager.default.destinationOfSymbolicLink(atPath: anchor.path) else { return nil }
+            remainingHops -= 1
+            var resolved = URL(fileURLWithPath: link, relativeTo: anchor.deletingLastPathComponent())
+            for component in target.pathComponents.dropFirst(anchor.pathComponents.count) {
+                resolved.appendPathComponent(component)
+            }
+            target = resolvedWriteTarget(resolved)
+        }
+    }
+
+    private static func carryHookState(from current: URL, to staged: URL, archive: String) throws {
+        let fm = FileManager.default
+        guard itemType(staged.appendingPathComponent(hookArchiveName)) == nil else {
+            throw IntegrationServiceError.invalidResource("The hook bundle contains the reserved directory \(hookArchiveName).")
+        }
+        // Profile aliases can point to these paths, including an absent plugin awaiting installation.
+        for relative in hookPluginEntries.sorted() {
+            let stagedFile = staged.appendingPathComponent(relative)
+            if itemType(stagedFile) != nil {
+                guard itemType(stagedFile) == .typeRegular, resolvedWriteTarget(stagedFile).path == stagedFile.path else {
+                    throw IntegrationServiceError.invalidResource("The bundled plugin is not a regular staged file: \(stagedFile.path)")
+                }
+                try fm.removeItem(at: stagedFile)
+            }
+        }
+        guard itemType(current) == .typeDirectory else { return }
+
+        let previous = staged.appendingPathComponent(archive, isDirectory: true)
+        for relative in try fm.subpathsOfDirectory(atPath: current.path).sorted() {
+            let original = current.appendingPathComponent(relative)
+            let updated = staged.appendingPathComponent(relative)
+            switch (itemType(original), itemType(updated)) {
+            case (.typeDirectory, .typeDirectory):
+                continue
+            case (.typeDirectory, nil), (.typeRegular, nil):
+                // Keep retired files at their original names for aliases from any profile.
+                try installCopy(from: original, to: updated)
+            case (.typeRegular, .typeRegular):
+                guard try Data(contentsOf: original) != Data(contentsOf: updated) else { continue }
+                if itemType(previous) == nil {
+                    try fm.createDirectory(at: previous, withIntermediateDirectories: true,
+                                           attributes: [.posixPermissions: 0o700])
+                }
+                let saved = previous.appendingPathComponent(relative)
+                try fm.createDirectory(at: saved.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try fm.copyItem(at: original, to: saved)
+            default:
+                throw IntegrationServiceError.conflicts(["Cannot carry \(original.path) into the refreshed hook directory."])
+            }
+        }
+    }
+
+    private static func hookTreeWasCarried(from displaced: URL, into live: URL, archive: String) throws -> Bool {
+        guard itemType(displaced) == .typeDirectory, itemType(live) == .typeDirectory else { return false }
+        for relative in try FileManager.default.subpathsOfDirectory(atPath: displaced.path).sorted() {
+            let original = displaced.appendingPathComponent(relative)
+            let current = live.appendingPathComponent(relative)
+            let type = itemType(original)
+            guard type == itemType(current) else { return false }
+            if type == .typeDirectory { continue }
+            guard type == .typeRegular else { return false }
+
+            let bytes = try Data(contentsOf: original)
+            if try Data(contentsOf: current) == bytes { continue }
+            let saved = live.appendingPathComponent(archive).appendingPathComponent(relative)
+            guard itemType(saved) == .typeRegular, resolvedWriteTarget(saved).path == saved.path,
+                  try Data(contentsOf: saved) == bytes else { return false }
         }
         return true
     }
@@ -219,165 +365,283 @@ enum IntegrationFilesystem {
         try applyMode(mode, destination.path)
     }
 
-    /// `copyTree` is the injectable staging-copy seam, mirroring `moveItem`; the default routes both
-    /// staging copies through `installCopy` so neither arm can preserve source ownership. Both seams are
-    /// defaulted closures of the same type, so pass either one as a *labeled* argument — an unlabeled
-    /// trailing closure binds by declaration order, and the compiler warns about neither choice.
     static func apply(
         _ operation: IntegrationOperation,
-        moveItem: (URL, URL) throws -> Void = { source, destination in
-            try FileManager.default.moveItem(at: source, to: destination)
-        },
         copyTree: (URL, URL) throws -> Void = { source, destination in
             try IntegrationFilesystem.installCopy(from: source, to: destination)
-        }
+        },
+        keymapCheckpoint: (KeymapWriteStep) throws -> Void = { _ in },
+        hookCheckpoint: HookFilesystemCheckpoint = { _ in }
     ) throws -> IntegrationOperationResult {
         switch operation {
         case .validate(let path, let expected):
             try check(URL(fileURLWithPath: path), expected: expected)
             return IntegrationOperationResult(action: "Verify", path: path, success: true,
                                               message: "previewed path is unchanged")
-        case .replaceDirectory(let sourcePath, let destinationPath, let displayPath, let expectedSource,
-                               let expectedDestination, let expectedDisplayPath, let bakedCLI):
+        case .replaceDirectory(let sourcePath, let destinationPath, _, _, let expected, _, let bakedCLI, _):
             let source = URL(fileURLWithPath: sourcePath, isDirectory: true)
             let destination = URL(fileURLWithPath: destinationPath, isDirectory: true)
-            try check(source, expected: expectedSource)
-            try check(destination, expected: expectedDestination)
-            try check(URL(fileURLWithPath: displayPath, isDirectory: true), expected: expectedDisplayPath)
-            let fm = FileManager.default
-            let parent = destination.deletingLastPathComponent()
-            try fm.createDirectory(at: parent, withIntermediateDirectories: true)
-            let token = UUID().uuidString
-            let staged = parent.appendingPathComponent(".\(destination.lastPathComponent).agterm-new-\(token)")
-            let previous = parent.appendingPathComponent(".\(destination.lastPathComponent).agterm-old-\(token)")
-            var preservePrevious = false
-            defer {
-                if itemExists(staged) { try? fm.removeItem(at: staged) }
-                if !preservePrevious, itemExists(previous) { try? fm.removeItem(at: previous) }
+            try validate(operation)
+            if bakedCLI != nil, let conflict = hookAssetContentConflict(source: source, destination: destination) {
+                throw IntegrationServiceError.conflicts([conflict])
             }
-            try copyTree(source, staged)
-            if let bakedCLI { try bakeCLIPath(bakedCLI, in: staged) }
-            let hadPrevious = itemExists(destination)
-            if hadPrevious { try moveItem(destination, previous) }
-            do {
-                try moveItem(staged, destination)
-            } catch let installError {
-                if hadPrevious {
-                    do {
-                        try moveItem(previous, destination)
-                    } catch let rollbackError {
-                        preservePrevious = true
-                        throw IntegrationServiceError.rollbackFailed(
-                            destination: destination.path,
-                            backup: previous.path,
-                            detail: "install failed: \(installError.localizedDescription); "
-                                + "rollback failed: \(rollbackError.localizedDescription)"
-                        )
-                    }
+            let archive = bakedCLI.map { _ in "\(hookArchiveName)/\(UUID().uuidString)" }
+            // Legacy installations are real, nonempty directories. Exchange both names in one
+            // operation so aliases into the installed tree have a complete tree throughout.
+            try publishItem(for: operation, at: destination, mode: expected.value == "missing" ? .exclusive : .exchange,
+                            hookArchive: archive, checkpoint: hookCheckpoint) { staged in
+                try copyTree(source, staged)
+                if let bakedCLI, let archive {
+                    try bakeCLIPath(bakedCLI, in: staged)
+                    try carryHookState(from: destination, to: staged, archive: archive)
                 }
-                throw installError
             }
-            if hadPrevious { try? fm.removeItem(at: previous) }
             return IntegrationOperationResult(action: "Copy", path: destinationPath, success: true,
                                               message: "installed bundled resources")
 
-        case .writeText(let path, let target, let contents, let backup,
-                        let expectedPath, let expectedTarget, let expectedBackup):
-            let displayURL = URL(fileURLWithPath: path)
-            let url = URL(fileURLWithPath: target)
-            try check(displayURL, expected: expectedPath)
-            try check(url, expected: expectedTarget)
-            if let expectedBackup {
-                try check(backupURL(forTarget: target), expected: expectedBackup)
+        case .editKeymap(let edit):
+            try applyKeymapEdit(edit, checkpoint: keymapCheckpoint)
+            if edit.contents == nil {
+                return IntegrationOperationResult(action: "Remove", path: edit.path.path, success: true,
+                                                  message: "removed profile-only keymap with backup")
             }
-            let existing = try read(url)
-            if backup, let existing {
-                let backup = backupURL(forTarget: target)
-                try AgentHooksInstall.writeFile(existing, toPath: backup.path,
-                                                posixMode: AgentHooksInstall.posixMode(ofFile: url.path))
-            }
-            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
-                                                    withIntermediateDirectories: true)
-            try AgentHooksInstall.writeFile(contents, toPath: url.path,
-                                            posixMode: AgentHooksInstall.posixMode(ofFile: url.path))
-            return IntegrationOperationResult(action: "Write", path: path, success: true,
-                                              message: backup && existing != nil ? "updated with backup" : "updated")
+            return IntegrationOperationResult(action: "Write", path: edit.path.path, success: true,
+                                              message: edit.expectedTarget == .missing ? "updated" : "updated with backup")
 
-        case .copyFile(let sourcePath, let path, let targetPath, let expectedSource,
-                       let expectedPath, let expectedTarget):
+        case .writeText(let path, let target, let contents, let backup,
+                        let expectedPath, let expectedTarget, let expectedBackup, let protectedWrite):
+            let url = URL(fileURLWithPath: target)
+            try validateWrite((path, expectedPath), (target, expectedTarget), expectedBackup,
+                              protectedWrite: protectedWrite)
+            let backupPath = backupURL(forTarget: target)
+            var backedUp = false
+            if protectedWrite {
+                let directory = try ProtectedIntegrationDirectory(url.deletingLastPathComponent(), create: true,
+                                                                  checkpoint: hookCheckpoint)
+                let name = url.lastPathComponent
+                let existing = try directory.read(name)
+                try directory.check(existing, expected: expectedTarget, name: name)
+                if backup, let existing {
+                    try directory.write(existing.data, to: backupPath.lastPathComponent, preserving: existing,
+                                        backup: true, checkpoint: hookCheckpoint)
+                    backedUp = true
+                } else if existing != nil {
+                    // A first backup left by a stopped invocation may still need its name synced.
+                    try directory.synchronize()
+                }
+                try directory.write(Data(contents.utf8), to: name, preserving: existing, checkpoint: hookCheckpoint) {
+                    try validateHookTarget((path, expectedPath), (target, expectedTarget))
+                    if existing != nil { try directory.requireUsableBackup(backupPath.lastPathComponent) }
+                }
+            } else {
+                let existing = try read(url)
+                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
+                                                        withIntermediateDirectories: true)
+                let mode = AgentHooksInstall.posixMode(ofFile: url.path)
+                if backup, let existing {
+                    try AgentHooksInstall.writeFile(existing, toPath: backupPath.path, posixMode: mode)
+                    backedUp = true
+                }
+                try AgentHooksInstall.writeFile(contents, toPath: target, posixMode: mode)
+            }
+            return IntegrationOperationResult(action: "Write", path: path, success: true,
+                                              message: backedUp ? "updated with backup" : "updated")
+
+        case .removeFile(let path, let target, let expected, let expectedBackup, let freshBackupName):
+            try validate(operation)
+            let url = URL(fileURLWithPath: target)
+            let directory = try ProtectedIntegrationDirectory(url.deletingLastPathComponent())
+            let name = url.lastPathComponent
+            let backupName = freshBackupName ?? backupURL(forTarget: target).lastPathComponent
+            guard let existing = try directory.read(name) else { throw IntegrationServiceError.stalePlan(path) }
+            try directory.check(existing, expected: expected, name: name)
+            if expectedBackup != nil {
+                try directory.write(existing.data, to: backupName,
+                                    preserving: existing, backup: true, checkpoint: hookCheckpoint)
+            } else {
+                try directory.synchronize()
+            }
+            try directory.remove(name, expected: existing, backup: (backupName, freshBackupName != nil),
+                                 checkpoint: hookCheckpoint) {
+                try validateHookTarget((path, expected), (target, expected))
+            }
+            return IntegrationOperationResult(action: "Remove", path: path, success: true, message: "removed agterm hooks")
+
+        case .copyFile(let sourcePath, let path, let targetPath, _, _, let expected):
             let source = URL(fileURLWithPath: sourcePath)
-            let displayURL = URL(fileURLWithPath: path)
             let target = URL(fileURLWithPath: targetPath)
-            try check(source, expected: expectedSource)
-            try check(displayURL, expected: expectedPath)
-            try check(target, expected: expectedTarget)
+            try validate(operation)
             guard itemType(source) == .typeRegular else {
                 throw IntegrationServiceError.invalidResource(
                     "The bundled Pi extension is not a regular file: \(source.path)"
                 )
             }
-            let fm = FileManager.default
-            let parent = target.deletingLastPathComponent()
-            try fm.createDirectory(at: parent, withIntermediateDirectories: true)
-            let token = UUID().uuidString
-            let staged = parent.appendingPathComponent(".\(target.lastPathComponent).agterm-new-\(token)")
-            let previous = parent.appendingPathComponent(".\(target.lastPathComponent).agterm-old-\(token)")
-            var preservePrevious = false
-            defer {
-                if itemExists(staged) { try? fm.removeItem(at: staged) }
-                if !preservePrevious, itemExists(previous) { try? fm.removeItem(at: previous) }
+            try publishItem(for: operation, at: target, mode: expected.value == "missing" ? .exclusive : .replace,
+                            checkpoint: hookCheckpoint) { staged in
+                try copyTree(source, staged)
             }
-            try copyTree(source, staged)
-            let hadPrevious = itemExists(target)
-            if hadPrevious { try moveItem(target, previous) }
-            do {
-                try moveItem(staged, target)
-            } catch let installError {
-                if hadPrevious {
-                    do {
-                        try moveItem(previous, target)
-                    } catch let rollbackError {
-                        preservePrevious = true
-                        throw IntegrationServiceError.rollbackFailed(
-                            destination: path,
-                            backup: previous.path,
-                            detail: "install failed: \(installError.localizedDescription); "
-                                + "rollback failed: \(rollbackError.localizedDescription)"
-                        )
-                    }
-                }
-                throw installError
-            }
-            if hadPrevious { try? fm.removeItem(at: previous) }
             return IntegrationOperationResult(action: "Copy", path: path, success: true,
                                               message: "installed bundled Pi extension")
 
-        case .symlink(let path, let target, let expectedPath, let expectedTarget):
+        case .symlink(let path, let target, let expected, _):
             let url = URL(fileURLWithPath: path)
-            try check(url, expected: expectedPath)
-            try check(URL(fileURLWithPath: target), expected: expectedTarget)
-            let fm = FileManager.default
-            try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            if itemExists(url) { try fm.removeItem(at: url) }
-            try fm.createSymbolicLink(atPath: url.path, withDestinationPath: target)
+            try validate(operation)
+            try publishItem(for: operation, at: url, mode: expected.value == "missing" ? .exclusive : .replace,
+                            checkpoint: hookCheckpoint) { staged in
+                try FileManager.default.createSymbolicLink(atPath: staged.path, withDestinationPath: target)
+            }
             return IntegrationOperationResult(action: "Link", path: path, success: true,
                                               message: "linked to \(target)")
         }
+    }
+
+    private static func publishItem(
+        for operation: IntegrationOperation, at destination: URL, mode: ProtectedIntegrationDirectory.RenameMode,
+        hookArchive: String? = nil, checkpoint: HookFilesystemCheckpoint, stage: (URL) throws -> Void
+    ) throws {
+        let parent = resolvedDirectoryTarget(destination.deletingLastPathComponent())
+        let directory = try ProtectedIntegrationDirectory(parent, create: true, checkpoint: checkpoint)
+        let name = destination.lastPathComponent
+        let staged = parent.appendingPathComponent(".\(name).agterm-new-\(UUID().uuidString)")
+        let fm = FileManager.default
+        var published = false
+        defer {
+            if !published { try? fm.removeItem(at: staged) }
+        }
+
+        try stage(staged)
+        try synchronizeTree(at: staged)
+        try checkpoint(.replacementStaged)
+        try checkpoint(.beforePublish)
+        try validate(operation)
+        try directory.checkLocation()
+        try directory.rename(staged.lastPathComponent, to: name, mode: mode)
+        published = true
+        try directory.syncPublication(checkpoint: checkpoint)
+        if mode == .exchange {
+            if let hookArchive, case .replaceDirectory(_, _, _, _, let expected, _, _, _) = operation {
+                guard fingerprint(staged) == expected,
+                      (try? hookTreeWasCarried(from: staged, into: destination, archive: hookArchive)) == true else {
+                    throw IntegrationServiceError.conflicts([
+                        "Could not verify all files after refreshing \(destination.path). The displaced directory was kept at \(staged.path)."
+                    ])
+                }
+            }
+            try fm.removeItem(at: staged)
+            try directory.synchronize()
+            try checkpoint(.discarded)
+        }
+    }
+
+    /// Flush prepared file data and directory entries from the leaves up before the exchange.
+    private static func synchronizeTree(at url: URL) throws {
+        let type = itemType(url)
+        if type == .typeSymbolicLink { return }
+        if type == .typeDirectory {
+            for child in try FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil) {
+                try synchronizeTree(at: child)
+            }
+        } else if type != .typeRegular {
+            throw IntegrationServiceError.invalidResource("Cannot sync the staged resource at \(url.path).")
+        }
+        let directoryFlag = type == .typeDirectory ? O_DIRECTORY : 0
+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | directoryFlag)
+        guard fd >= 0 else { throw ProtectedIntegrationDirectory.posixError() }
+        defer { close(fd) }
+        try ProtectedIntegrationDirectory.synchronize(fd)
     }
 
     private static func check(_ url: URL, expected: FileFingerprint) throws {
         guard fingerprint(url) == expected else { throw IntegrationServiceError.stalePlan(url.path) }
     }
 
-    private static func backupURL(forTarget target: String) -> URL {
+    private static func validateWrite(
+        _ display: (path: String, fingerprint: FileFingerprint), _ target: (path: String, fingerprint: FileFingerprint),
+        _ expectedBackup: FileFingerprint?, protectedWrite: Bool, backupName: String? = nil
+    ) throws {
+        try validateHookTarget(display, target, checkResolution: protectedWrite)
+        let backup = backupName.map {
+            URL(fileURLWithPath: target.path).deletingLastPathComponent().appendingPathComponent($0)
+        } ?? backupURL(forTarget: target.path)
+        if let expectedBackup {
+            try check(backup, expected: expectedBackup)
+        } else if protectedWrite, target.fingerprint.value != "missing" {
+            let directory = try ProtectedIntegrationDirectory(backup.deletingLastPathComponent())
+            try directory.requireUsableBackup(backup.lastPathComponent)
+        }
+    }
+
+    private static func validateHookTarget(
+        _ display: (path: String, fingerprint: FileFingerprint), _ target: (path: String, fingerprint: FileFingerprint),
+        checkResolution: Bool = true
+    ) throws {
+        let displayURL = URL(fileURLWithPath: display.path)
+        if checkResolution, resolvedWriteTarget(displayURL).path != target.path {
+            throw IntegrationServiceError.stalePlan(display.path)
+        }
+        try check(displayURL, expected: display.fingerprint)
+        try check(URL(fileURLWithPath: target.path), expected: target.fingerprint)
+    }
+
+    static func backupURL(forTarget target: String) -> URL {
         URL(fileURLWithPath: AgentHooksInstall.backupPath(for: target))
     }
 
-    private static func itemExists(_ url: URL) -> Bool {
-        (try? FileManager.default.attributesOfItem(atPath: url.path)) != nil
+    private static func validateKeymapSource(_ edit: KeymapFileEdit) throws {
+        if edit.path.path != edit.target.path { try check(edit.path, expected: edit.expectedPath) }
+        try check(edit.target, expected: edit.expectedTarget)
+        guard resolvedDirectoryTarget(edit.path.deletingLastPathComponent()).path == edit.directoryTarget.path,
+              resolvedWriteTarget(edit.path).path == edit.target.path else {
+            throw IntegrationServiceError.stalePlan(edit.path.path)
+        }
     }
 
-    private static func itemType(_ url: URL) -> FileAttributeType? {
+    private static func validateKeymapEdit(_ edit: KeymapFileEdit) throws {
+        if edit.expectedTarget != .missing { try check(edit.backup, expected: .missing) }
+        try validateKeymapSource(edit)
+    }
+
+    private static func applyKeymapEdit(_ edit: KeymapFileEdit, checkpoint: (KeymapWriteStep) throws -> Void) throws {
+        try validateKeymapEdit(edit)
+        let parent = edit.target.deletingLastPathComponent()
+        let directory = try ProtectedIntegrationDirectory(parent, create: edit.expectedTarget == .missing)
+        let name = edit.target.lastPathComponent
+        let backupName = edit.backup.lastPathComponent
+        let existing = try directory.read(name)
+        try directory.check(existing, expected: edit.expectedTarget, name: name)
+
+        func publication(_ step: HookFilesystemStep) throws {
+            if let keymapStep = KeymapWriteStep(rawValue: step.rawValue) { try checkpoint(keymapStep) }
+        }
+        guard let contents = edit.contents else {
+            guard let existing else { throw IntegrationServiceError.stalePlan(edit.path.path) }
+            try checkpoint(.beforePublish)
+            try validateKeymapEdit(edit)
+            try directory.checkLocation()
+            guard try directory.read(name)?.matches(existing) == true else {
+                throw IntegrationServiceError.stalePlan(edit.path.path)
+            }
+            try directory.moveVerified(name, to: backupName, expected: existing, checkpoint: publication)
+            return
+        }
+
+        if let existing {
+            try directory.write(existing.data, to: backupName, preserving: existing, backup: true, checkpoint: publication) {
+                try validateKeymapEdit(edit)
+            }
+        }
+        try directory.write(Data(contents.utf8), to: name, preserving: existing, checkpoint: publication) {
+            try validateKeymapSource(edit)
+            if let existing {
+                guard let backup = try? directory.read(backupName), backup.data == existing.data,
+                      backup.mode == existing.mode, !backup.sameInode(as: existing) else {
+                    throw IntegrationServiceError.stalePlan(edit.backup.path)
+                }
+            }
+        }
+    }
+
+    static func itemType(_ url: URL) -> FileAttributeType? {
         (try? FileManager.default.attributesOfItem(atPath: url.path)[.type]) as? FileAttributeType
     }
 
@@ -388,36 +652,55 @@ enum IntegrationFilesystem {
 
     private static func preparedData(at url: URL, relative: String, bakedCLI: String?) -> Data? {
         guard let data = try? Data(contentsOf: url) else { return nil }
-        let wrappers = [AgentHooksInstall.wrapperName, AgentHooksInstall.codexWrapperName]
-        guard wrappers.contains(relative), let bakedCLI,
+        guard hookWrappers.contains(relative), let bakedCLI,
               let text = String(data: data, encoding: .utf8) else { return data }
         return Data(bakedCLIContents(bakedCLI, text: text).utf8)
     }
 
     private static func bakeCLIPath(_ tool: String, in destination: URL) throws {
-        for name in [AgentHooksInstall.wrapperName, AgentHooksInstall.codexWrapperName] {
+        for name in hookWrappers {
             let url = destination.appendingPathComponent(name)
+            guard itemType(url) == .typeRegular else {
+                throw IntegrationServiceError.invalidResource("The bundled wrapper is not a regular file: \(url.path)")
+            }
             let text = try String(contentsOf: url, encoding: .utf8)
             try AgentHooksInstall.writeFile(bakedCLIContents(tool, text: text), toPath: url.path,
                                             posixMode: AgentHooksInstall.posixMode(ofFile: url.path))
         }
     }
 
+    private static func unbakedWrapper(_ bytes: Data) -> Data? {
+        guard let text = String(data: bytes, encoding: .utf8) else { return nil }
+        let start = text.hasPrefix("#!") ? text.firstIndex(of: "\n").map { text.index(after: $0) } : text.startIndex
+        let prefix = bakedCLIMarker + "\n" + bakedCLIAssignment
+        guard let start, text[start...].hasPrefix(prefix) else { return nil }
+        let pathStart = text.index(start, offsetBy: prefix.count)
+        // Match shellQuote's single quotes, including escaped apostrophes and embedded newlines.
+        guard let quoted = text.range(of: #"'(?:[^']|'\\'')*'\n"#, options: [.regularExpression, .anchored],
+                                      range: pathStart..<text.endIndex) else { return nil }
+        let tool = text[quoted].dropFirst().dropLast(2).replacingOccurrences(of: "'\\''", with: "'")
+        guard tool.hasPrefix("/"), !tool.utf8.contains(0) else { return nil }
+        var original = text
+        original.removeSubrange(start..<quoted.upperBound)
+        // The caller checks the recovered template against the current bundle and shipped digests.
+        guard Data(bakedCLIContents(tool, text: original).utf8) == bytes else { return nil }
+        return Data(original.utf8)
+    }
+
     private static func bakedCLIContents(_ tool: String, text: String) -> String {
-        let marker = "# >>> agterm agtermctl path (installer-baked) >>>"
+        let block = [bakedCLIMarker, bakedCLIAssignment + AgentHooksInstall.shellQuote(tool)]
         var lines = text.components(separatedBy: "\n")
-        if let index = lines.firstIndex(of: marker) {
+        if let index = lines.firstIndex(of: bakedCLIMarker) {
             lines.remove(at: index)
             if index < lines.count { lines.remove(at: index) }
         }
         let index = lines.first?.hasPrefix("#!") == true ? 1 : 0
-        lines.insert("[ -n \"${AGTERMCTL:-}\" ] || AGTERMCTL=\(AgentHooksInstall.shellQuote(tool))", at: index)
-        lines.insert(marker, at: index)
+        lines.insert(contentsOf: block, at: index)
         return lines.joined(separator: "\n")
     }
 }
 
-private struct StableDigest {
+struct StableDigest {
     private var value: UInt64 = 14_695_981_039_346_656_037
 
     mutating func add(_ string: String) { add(Data(string.utf8)) }

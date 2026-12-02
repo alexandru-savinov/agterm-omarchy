@@ -6,6 +6,11 @@ Paths such as `/Users/you/bin` in upstream examples become `/home/you/bin`.
 Install Python 3, bash, and jq where a recipe requires them.
 The named-companion and end-of-task-offer recipes use the same control protocol on Linux.
 
+## Omarchy layout presets
+
+The [Omarchy layout presets](../../cookbook/omarchy-layout-presets/) add Bash and zsh functions for opening
+editor, shell, diff, and agent sessions in the caller's workspace.
+
 ## Container overlays
 
 The [container-overlays recipe](../../cookbook/container-overlays/) supports terminal programs,

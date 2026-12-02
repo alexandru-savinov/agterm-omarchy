@@ -1,3 +1,4 @@
+import LinuxIntegrations
 import CGtk
 import Testing
 import agtermCore

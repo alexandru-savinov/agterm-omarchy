@@ -104,6 +104,14 @@ paths:
   `ghostty_surface_set_occlusion(false)` therefore pauses render-thread updates and draw requests while
   a hidden pane keeps its swap chain; terminal visibility and mode 2033 reports still apply.
   Enabling the release needs an explicit host-thread path with that context current, and its own tests.
+- Before creating a Linux surface, `GhosttySurface` makes its `GtkGLArea` context current and checks
+  the current context and driver-reported desktop OpenGL version on the same thread.
+  The host passes no `make_current` callback, so the validated context stays current into the embedded loader.
+  Missing, noncurrent, and pre-4.3 contexts leave the launch seed pending for exit capture.
+  A rejected gate restores the caller's GL binding before reporting the error.
+  The teardown preload tracer brackets every gate, and the analyzer checks the GDK and native bindings on rejection.
+  Gate reads and temporary refs supply no evidence for a later teardown.
+  The GL failure path shows a window-wide notice in managed windows and a surface-local notice in standalone terminals.
 - Linux frees every surface under its own retained GL context; no engine patch is involved.
   `ghostty_surface_free` reaches `renderer.deinit`, which deletes on whatever context is current: on the unfixed code that
   was GTK's on a session close, none after `closeQuick` unparented, and the replacement's in `replacePane`.
@@ -136,7 +144,7 @@ paths:
   `DESKTOP_NOTIFICATION`, `RING_BELL` and `RELOAD_CONFIG` use none), `wrapper(from:)`, `wrapper(fromTarget:)`, the top of
   `writeClipboard`, and `RetainedGhosttySurface.init`. A hop queued past those rechecks as it runs: the write prompt's
   `writeAnswer` and the closing `exitHop`, since `finishExitCodeCapture` can mutate the store before `onExit`. `wakeup_cb` is
-  app-level and the platform `make_current` runs before any quarantine. A new callback or hop owes the same check.
+  app-level. A new callback or hop owes the same check.
 
 ## Theme and sidebar
 
@@ -254,6 +262,22 @@ paths:
   Linux does NOT drop through `ghostty_surface_text` (its `textCallback` pastes with `allow_unsafe = true`):
   `pasteThroughProtection` arms the text and fires `paste_from_clipboard`, so libghostty's paste protection
   decides, and an unsafe paste reaches `UnsafePasteController` (Paste / Cancel, default Cancel).
+- One seam pastes for ⌘V, Edit ▸ Paste, `session.paste` and a drop: `GhosttySurfaceView.paste(_:drop:)`, fed a
+  `PasteOffer` read synchronously from the pasteboard. `PasteOffer.route(onOrigin:)` decides; what needs no copy
+  takes the exact pre-seam call (`paste_from_clipboard`, or `insertPasted` for a drop), and files or an image are
+  copied by `PasteTransfer.shared.text`, which the app points at `ControlServer.pasteText`. `pasteRefusal` (a lead
+  cover, a copy in flight) is checked before the pasteboard is read, and a cover gained during the copy drops the
+  insert. `keyDown` sends exactly-Command ⌘V to the seam by the keymap's chord rule (`isPasteChord`, the produced
+  character through the Command table, per [[keymap]]), so a non-Latin layout's V position reaches it. On a Latin
+  alternative layout the V position types its own letter and falls to the bundled physical `super+key_v`, which
+  is libghostty's paste and copies no files to a remote pane.
+- `readClipboard` never copies: it runs inside a libghostty tick, and a copy needs ssh and a panel. For a file
+  offer outside the selection clipboard it answers one main turn later and hands a program on another host no
+  text, since the paths name this Mac's files; a ghostty.conf paste binding therefore pastes text only there.
+  Every other read completes synchronously as before.
+- `PasteBundle` is the wire format and `PasteStaging` the landing folder (`agterm/paste` in the user's caches,
+  0700, entries older than `retention` swept on each receive), both host-free so agterm-server stages the same
+  way. `agtermctl paste receive` on the origin reads the bundle from stdin and prints `PasteStaging.Reply`.
 - AX exposure (`axExposed` in `GhosttySurfaceView+Accessibility.swift`) rides on FOUR terms: `!viewOnly`,
   `deckVisible`, `surface != nil`, and `window?.isVisible`. Every one drives
   `postAccessibilityExposureChange` behind the `axPostedExposed` latch, so a new term owes a post site;

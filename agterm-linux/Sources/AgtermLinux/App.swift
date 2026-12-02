@@ -47,6 +47,7 @@ struct AgtermApp {
         // Both resource environment writes and libghostty's locale setup must finish before GTK
         // starts worker threads that read the process environment.
         GhosttyApp.shared.initializeRuntime()
+        LinuxLaunchTrace.mark("runtime ready")
         // AGTERM_APP_ID overrides the GApplication id so a dev/test instance registers separately on
         // the session bus and runs ALONGSIDE a deployed one (the Linux analogue of the macOS .debug
         // bundle id) instead of forwarding its launch to the running instance.
@@ -60,6 +61,7 @@ struct AgtermApp {
         connect(app, "open", unsafeBitCast(onOpen, to: GCallback.self), nil)
         connect(app, "command-line", unsafeBitCast(onCommandLine, to: GCallback.self), nil)
         connect(app, "shutdown", unsafeBitCast(onShutdown, to: GCallback.self), nil)
+        LinuxLaunchTrace.mark("entering application main loop")
         let status = g_application_run(GAPP(app), CommandLine.argc, CommandLine.unsafeArgv)
         exit(status)
     }
@@ -173,7 +175,16 @@ private let onOpen: @MainActor @convention(c) (OpaquePointer?, UnsafeMutablePoin
         guard let files, nFiles > 0,
               let id = gLibrary.frontmostWindowID ?? gLibrary.windows.first?.id,
               let ctl = gWindows[id] else { return }
+        var linkedSession: UUID?
         for i in 0..<Int(nFiles) {
+            if let file = files[i], let raw = g_file_get_uri(file) {
+                let uri = String(cString: raw)
+                g_free(raw)
+                if uri.lowercased().hasPrefix("agterm:") {
+                    if let session = LinkPolicy.sessionLink(uri) { linkedSession = session }
+                    continue
+                }
+            }
             guard let f = files[i], let cpath = g_file_get_path(f) else { continue }
             let path = String(cString: cpath); g_free(cpath)
             var isDir: ObjCBool = false
@@ -182,6 +193,7 @@ private let onOpen: @MainActor @convention(c) (OpaquePointer?, UnsafeMutablePoin
             ctl.createSessionInDirectory(cwd)
         }
         gtk_window_present(WIN(ctl.windowPointer))
+        if let linkedSession { LinuxSessionLinkHandoff.queue(linkedSession) }
     }
 }
 
@@ -200,6 +212,7 @@ private let onOpen: @MainActor @convention(c) (OpaquePointer?, UnsafeMutablePoin
         return
     }
     gApp = app
+    LinuxLaunchTrace.mark("activation begin")
     // Route every deferred main-actor job (MainTimer) through g_timeout_add BEFORE any store or
     // controller exists — see `agterm-linux/docs/main-loop.md`.
     installGLibMainTimer()
@@ -276,6 +289,7 @@ private let onOpen: @MainActor @convention(c) (OpaquePointer?, UnsafeMutablePoin
         return id
     }
     let spawnPlan = gLibrary.launchSpawnPlan()
+    LinuxLaunchTrace.mark("window library loaded")
     gSpawnRegistry.pacer.arm(order: spawnPlan.order, burst: spawnPlan.burst)
     ensureStarterFiles()
     installAppCSS()
@@ -321,6 +335,7 @@ private let onOpen: @MainActor @convention(c) (OpaquePointer?, UnsafeMutablePoin
        let controller = toOpen.first.flatMap({ gWindows[$0] }) {
         controller.showToast(notice)
     }
+    LinuxLaunchTrace.mark("restored windows presented")
     if let controller = gWindows.values.first {
         _ = controller.reloadConfigForAppearanceChange(appearanceSide)
     }
@@ -426,9 +441,7 @@ let appCSS = """
     gtk_style_context_add_provider_for_display(display, provider, 600)
 }
 
-/// Custom symbolic icon search paths, highest priority first. The dist tarball ships them under
-/// `<bundle>/share/icons`; dev runs can point `AGTERM_ICON_RESOURCES` at `agterm-linux/Resources/icons`,
-/// or fall back to the common repo-root / package-root working directories.
+/// App icon search paths for the installed payload and source builds.
 nonisolated private func iconResourceCandidates() -> [String] {
     let env = ProcessInfo.processInfo.environment
     var candidates: [String] = []
@@ -439,19 +452,22 @@ nonisolated private func iconResourceCandidates() -> [String] {
         let executable = raw.path.hasPrefix("/") ? raw : cwd.appendingPathComponent(arg0)
         let bundleRoot = executable.resolvingSymlinksInPath().deletingLastPathComponent().deletingLastPathComponent()
         candidates.append(bundleRoot.appendingPathComponent("share/icons", isDirectory: true).path)
+        // Staging always puts the About dialog's application icon here, even without ImageMagick.
+        candidates.append(bundleRoot.appendingPathComponent("share/pixmaps", isDirectory: true).path)
+        candidates.append(bundleRoot.appendingPathComponent("share/agterm/icon-fallbacks", isDirectory: true).path)
     }
     let cwd = FileManager.default.currentDirectoryPath
-    candidates.append((cwd as NSString).appendingPathComponent("Resources/icons"))
-    candidates.append((cwd as NSString).appendingPathComponent("agterm-linux/Resources/icons"))
+    for package in [cwd, (cwd as NSString).appendingPathComponent("agterm-linux")] {
+        candidates.append((package as NSString).appendingPathComponent("Resources/icons"))
+        candidates.append((package as NSString).appendingPathComponent("Resources/icon-fallbacks"))
+    }
     return candidates
 }
 
-/// Register the custom symbolic icons (the macOS-matching toolbar glyphs: split / scratch / quick /
-/// new-workspace / new-session / flag) by adding their directory to the icon theme. Installed builds
-/// can also resolve them from the user's hicolor theme (see scripts/install-linux.sh).
-@MainActor private func installAppIcons() {
-    guard let display = gdk_display_get_default() else { return }
-    let theme = gtk_icon_theme_get_for_display(display)
+/// GTK checks the configured theme before hicolor. Private hicolor icons cover names that can
+/// be missing from GTK's built-in resources, including when the configured theme is absent.
+@MainActor func installAppIcons(in iconTheme: OpaquePointer? = nil) {
+    guard let theme = iconTheme ?? gdk_display_get_default().flatMap({ gtk_icon_theme_get_for_display($0) }) else { return }
     for iconsDir in iconResourceCandidates() where FileManager.default.fileExists(atPath: iconsDir) {
         iconsDir.withCString { gtk_icon_theme_add_search_path(theme, $0) }
     }

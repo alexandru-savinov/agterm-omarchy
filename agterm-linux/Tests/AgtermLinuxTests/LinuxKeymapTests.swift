@@ -1,3 +1,4 @@
+import LinuxIntegrations
 import Foundation
 import Testing
 import agtermCore
@@ -5,7 +6,32 @@ import agtermCore
 
 @Suite("Linux keymap compatibility")
 struct LinuxKeymapTests {
-    @Test("dropping a reserved override does not restore a shadowed Linux default")
+    @Test func omarchyProfileSurvivesLinuxResolution() throws {
+        let source = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("packaging/linux/keymaps/omarchy.conf")
+        let loaded = try loadKeymap(String(contentsOf: source, encoding: .utf8))
+        #expect(loaded.diagnostics.isEmpty)
+        #expect(loaded.keymap.builtinOverrides[.focusLeftPane] == parseKeybind("ctrl+alt+left")?.first)
+        #expect(loaded.keymap.builtinOverrides[.focusRightPane] == parseKeybind("ctrl+alt+right")?.first)
+        var matcher = CustomCommandEngine(commands: loaded.keymap.commands,
+                                          builtinSequences: loaded.keymap.builtinSequences)
+        for chordText in ["alt+return", "alt+shift+return", "alt+left", "alt+right", "alt+up", "alt+down"] {
+            let chord = try #require(parseKeybind(chordText)?.first)
+            #expect(matcher.advance(chord) == .unmatched)
+            #expect(!loaded.keymap.builtinOverrides.values.contains(chord))
+        }
+    }
+
+    @Test("Linux chord resolution preserves file openers and their control read-back")
+    func fileOpenersSurviveLinuxResolution() throws {
+        let loaded = try loadKeymap("open *.txt printf '%s' \"$AGT_PATH\"\n")
+        #expect(loaded.diagnostics.isEmpty)
+        #expect(loaded.keymap.opener(forFile: "example.txt") != nil)
+        let projected = projectLinuxKeymap(loaded.keymap, diagnostics: [], path: "/config/keymap.conf")
+        #expect(projected.openers?.first?.selectors == ["*.txt"])
+    }
+    @Test("dropping a reserved override restores the Linux default before resolving other overrides")
     func reservedOverrideRestoresDefault() throws {
         let loaded = try loadKeymap("""
         map ctrl+, new_session
@@ -14,8 +40,10 @@ struct LinuxKeymapTests {
 
         #expect(loaded.keymap.builtinOverrides[.newSession] == nil)
         #expect(loaded.keymap.builtinOverrides[.toggleSplit] == nil)
-        #expect(loaded.diagnostics.contains { $0.message.contains("new_session map skipped") })
-        #expect(loaded.diagnostics.contains { $0.message.contains("toggle_split map skipped") })
+        #expect(loaded.diagnostics == [
+            KeymapDiagnostic(line: 1, message: "chord 'ctrl+,' is a reserved shortcut; map skipped"),
+            KeymapDiagnostic(line: 2, message: "chord conflicts with built-in 'new_session'; map skipped"),
+        ])
     }
 
     @Test("restoring Open Directory cannot collide with another Linux default")
@@ -26,7 +54,9 @@ struct LinuxKeymapTests {
         #expect(loaded.keymap.builtinOverrides[.openDirectory] == nil)
         #expect(BuiltinAction.openDirectory.linuxDefaultChord == openDirectory)
         #expect(BuiltinAction.customCommandPalette.linuxDefaultChord == nil)
-        #expect(loaded.diagnostics.contains { $0.message.contains("open_directory map skipped") })
+        #expect(loaded.diagnostics == [
+            KeymapDiagnostic(line: 1, message: "chord 'ctrl+,' is a reserved shortcut; map skipped"),
+        ])
         let activeDefaults = BuiltinAction.allCases.compactMap(\.linuxDefaultChord)
         #expect(Set(activeDefaults).count == activeDefaults.count)
     }

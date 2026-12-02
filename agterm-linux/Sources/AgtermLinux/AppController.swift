@@ -21,6 +21,7 @@ final class AppController {
     var replicaPages: [UUID: LinuxReplicaPageRecord] = [:]
     var replicaPageFlushCancel: (@MainActor () -> Void)?
     var remoteClients: [UUID: RemotePresentationClient] = [:]
+    let remoteOpeners = LinuxRemoteOpeners()
     var remoteTickCancel: (@MainActor () -> Void)?
     let window: OpaquePointer        // AdwApplicationWindow
     let launcherTitle: String?
@@ -173,7 +174,7 @@ final class AppController {
     var settingsInterfaceRows: [OpaquePointer: InterfaceElement] = [:]
     var integrationRows: [IntegrationKind: OpaquePointer] = [:]
     var integrationKindButtons: [IntegrationKind: OpaquePointer] = [:]
-    var integrationButtons: [OpaquePointer: IntegrationPlanKind] = [:]
+    var integrationButtons: [OpaquePointer: SettingsIntegrationAction] = [:]
     var integrationRefreshGeneration: UInt64 = 0
     var pendingIntegrationPlan: IntegrationPlan?
     var integrationOperationInFlight = false

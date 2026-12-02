@@ -26,6 +26,8 @@ candidate, and keep that identity with the resulting archive and test records.
 The inherited upstream `master` / `linux-port` names are not this fork's normal clone route.
 Prebuilt archives are on [this fork's releases](https://github.com/alexandru-savinov/agterm-omarchy/releases);
 the [README](../../README.md#install) shows how to verify and install one.
+The archives use host GTK4, libadwaita, WebKitGTK 6.0 (`webkitgtk-6.0` on Omarchy and Arch), and libcurl.
+The installer also needs Python 3.
 The source Linux fork's DEB/RPM releases are separate builds, not Omarchy artifacts from this checkout.
 
 Run setup as the desktop user.
@@ -60,7 +62,13 @@ The personal installer places the complete runtime under `~/.local/lib/agterm`, 
 `~/.local/bin`, and an **agterm** launcher in the desktop application menu.
 The installer builds Release; `--no-build` uses the checkout's existing `.build/release` products,
 and `--payload DIR` installs an extracted archive directory (such as `agterm-stage/`) without building.
-An incomplete payload is rejected before replacement.
+Before replacing a payload or writing a launcher, the installer rejects an incomplete payload
+or one with shared library or loader errors.
+It reports the loader errors and names Omarchy/Arch packages for missing libraries when known.
+`ldd` may execute code from the payload.
+Use `--payload` only with trusted archives and follow the [README verification steps](../../README.md#install)
+for `SHA256SUMS` and the build attestation first.
+If `ldd` is unavailable, the installer warns and continues.
 Failed or interrupted upgrades restore the previous payload and managed launcher/icon files; if restoration fails, the installer reports the retained recovery directory.
 Use `--prefix /another/prefix` (or `PREFIX=/another/prefix`) on the install command for another destination;
 the installer warns when that prefix's `share/` is not on the XDG data path, where launchers look.
@@ -70,9 +78,84 @@ including setup's `swift-compat`.
 Because `--purge-state` deletes `swift-compat`, and the build helpers silently skip a missing one,
 run `scripts/setup-omarchy.sh --skip-packages` again before rebuilding from source after a purge.
 
-Uninstalling does not undo what **Preferences ▸ Integrations** (or `agtermctl integration install`) wrote,
-and neither offers a remove action, so remove those edits by hand if you are not reinstalling.
-They stay behind pointing at an `agtermctl` that no longer exists:
+### Agent status hooks
+
+On Omarchy, activate agterm's status hooks for Claude Code, Codex, Pi, and OpenCode with one command:
+
+```sh
+agtermctl integration status
+agtermctl integration install hooks --dry-run
+agtermctl integration install hooks
+```
+
+Run these commands as your desktop user from the agterm installation you want the hooks to use.
+Use `/usr/bin/agtermctl` to select the Arch package when a personal install also appears on your PATH.
+The package leaves activation to you.
+The installer creates missing profiles for detected agent executables and reports skipped agents.
+It keeps existing settings and other integrations such as herdr, saves the first version of each changed configuration file as `.bak`, and can be rerun safely.
+Same-named user-owned plugins and incompatible Codex TOML are reported as conflicts.
+Updates publish complete files and shared assets atomically.
+First backups are independent copies synced before a change.
+An unusable backup path blocks the affected update or removal.
+The CLI checks for edits before replacing a file.
+An editor save made between that check and the replacement rename can be lost.
+
+Use `--only claude`, `--only codex`, `--only pi`, or `--only opencode` to activate an individual agent.
+Claude Code honors `CLAUDE_CONFIG_DIR`, Codex honors `CODEX_HOME`, Pi honors `PI_CODING_AGENT_DIR`, and OpenCode honors `OPENCODE_CONFIG_DIR` and `XDG_CONFIG_HOME`.
+Pi accepts a local `file://` URL, and the OpenCode CLI integration treats an empty `OPENCODE_CONFIG_DIR` as unset.
+The CLI detects OpenCode on `PATH` or in `~/.local/bin` and uses its reported major.
+The CLI and the GTK Integrations settings use `mise which opencode` for Omarchy's mise shims to avoid triggering a lazy install.
+If mise does not resolve a usable binary, detection checks later `PATH` entries for a standalone OpenCode executable.
+If the probe fails and no fallback is available, the CLI reports the cause and skips OpenCode while continuing with the other agents.
+Use `--opencode-version v1` or `--opencode-version v2` as a fallback when detection is unavailable.
+The CLI requires that choice if detection is unavailable and the global and override directories contain different managed versions.
+OpenCode v1 reuses an existing managed global plugin when the override has no managed v1 copy.
+During a dry run, the CLI reads an existing entrypoint or uses the supplied fallback to preview OpenCode without running the agent or shell startup.
+
+To opt out of OpenCode while activating the other hooks, run `agtermctl integration install hooks --opencode-version skip`.
+Add `--only opencode` to save the choice without activating any other hooks.
+agterm saves the preference in `~/.config/agterm/opencode-hooks` and skips OpenCode detection and setup on later hook installs.
+Run `agtermctl integration opencode enable` to back up and clear the preference, then run the hook install command when ready.
+If a backup already exists, the command preserves it and saves the current preference under a fresh backup name.
+The preference controls future installs. To remove an existing plugin, use the uninstall command below.
+
+`integration status` uses the hook installer's version probe and profile selection when checking existing OpenCode plugins.
+It reports `Not installed` when the detected major's entrypoint is absent, even if a previous version left its plugin on disk.
+In `integration status --json`, the OpenCode item's Boolean `agentInstalled` reports executable availability independently of the plugin state.
+While opted out, status lists existing managed entrypoints and reports that their compatibility with the current OpenCode major is unverified.
+It reports duplicate managed v1 copies as a conflict and flags missing, unrecognized, or stale copies of the required `agterm-agent-status.sh` wrapper.
+After moving or reinstalling agterm, rerun hook installation to update a wrapper that still points to the removed `agtermctl`.
+If Codex hooks are disabled through `features.hooks` or its `features.codex_hooks` alias, or `hooks.json` already registers an agterm command, the CLI reports the setting or conflict for you to resolve.
+Review Codex's new commands with `/hooks` to trust them, then restart OpenCode and restart Pi or run `/reload` there.
+
+To remove an agent's entries, use the same profile environment:
+
+```sh
+agtermctl integration uninstall hooks --only claude
+agtermctl integration uninstall hooks --only codex
+agtermctl integration uninstall hooks --only pi
+agtermctl integration uninstall hooks --only opencode
+```
+
+Removal preserves other hooks, backups, and the shared agterm scripts that other installed agents may use.
+A shared asset refresh replaces a script only when its bytes match a shipped version, including pristine wrappers generated with a previous `agtermctl` path.
+After moving `agtermctl`, rerun hook installation to archive those wrappers and regenerate them for the current path.
+The refresh reports the path of a customized script and leaves it in place.
+It saves recognized older bytes under `.agterm-previous` and keeps retired shipped scripts, Pi and OpenCode plugins, and their backups at their existing paths.
+Only the agent installer creates or updates those plugins, including when an agent's plugin directory points into the shared tree.
+The refresh checks both default and selected agent profiles and reports any configuration file, shell startup file, or CLI that resolves inside the shared tree.
+It also reports a conflict if a profile symlink loops or exceeds the resolution limit.
+If a plugin changes just before removal, agterm restores the moved file or reports the sibling path where it was saved.
+OpenCode removal also checks the global v1 plugin directory because OpenCode v1 loads it alongside an override.
+Customized Pi and OpenCode plugins are kept and reported as conflicts.
+If agterm has already been removed, reinstall it to run the uninstall command or remove the entries by hand.
+Claude's guarded commands exit quietly after package removal.
+With an executable `/usr/bin/timeout`, Claude's packaged launcher gives each control request three seconds, with one extra second before forced termination.
+
+### Other integration files
+
+Remove the following files or entries by hand after using the broader **Preferences ▸ Integrations** plans
+if you want to clean up after uninstalling:
 - the agent-status scripts in `~/.config/agterm/agent-status/`, which carry the `agtermctl` path baked
   in at install time (kept with the rest of `~/.config/agterm`);
 - the hook entries merged into `~/.claude/settings.json` and the agterm hook block in
@@ -81,8 +164,8 @@ They stay behind pointing at an `agtermctl` that no longer exists:
 - the skill copy in `~/.claude/skills/agterm` and `~/.codex/skills/agterm`, plus the Pi extension
   (`~/.pi/agent/extensions/agterm-status.ts`) and the OpenCode plugin when those were installed.
 
-The hooks are no-ops outside an agterm session, so the leftovers are inert rather than failing, but the
-skill still teaches an agent to call `agtermctl`.
+The copied scripts only send status from an agterm session.
+The skill keeps documenting `agtermctl` even after the executable is removed.
 For a VM with the documented EGL failure, add `--software-rendering` when installing; see [Rendering](#rendering).
 The installed runtime includes Swift libraries, libghostty, zmx, themes, shell integration, terminfo,
 and the agent integration resources; the source checkout is not needed to run it.
@@ -189,7 +272,99 @@ Run `agtermctl integration omarchy enable` again to restore the include.
 `status` checks the files on disk.
 After Hyprland reloads, `hyprctl clients -j` should show `terminal` or `terminal*` in the tags for `io.github.melonamin.agterm`.
 
+## Opt-in Omarchy keymap
+
+The `omarchy` profile adds the tmux and Herdr shortcuts Omarchy users already use.
+It is bundled as a resource. Run these commands as your desktop user to preview, enable, or remove it.
+
+```sh
+agtermctl integration install keymap --profile omarchy --dry-run
+agtermctl integration install keymap --profile omarchy
+agtermctl integration uninstall keymap --profile omarchy
+```
+
+The commands work offline and use the configured keymap directory for the CLI's build configuration,
+including Debug settings when applicable. Use `--config-dir DIR` on both commands to target a specific directory.
+They preserve user mappings outside the managed block.
+Before replacing an existing keymap, they make an independent byte copy in a sibling `*.omarchy-*.bak`.
+They check that the backup still contains the original bytes in an independent file before publication.
+If uninstalling a pristine keymap created by the installer, they rename it to the backup path.
+If the keymap is a symlink, they update and back up its regular file target.
+Replacements are atomic. The commands check for changes to the keymap and re-resolve its directory immediately before renaming.
+An editor save or a symlink change between that check and the rename can still race with the command.
+Your own `map` lines take precedence for the same action. The installer reports new Linux shortcut
+conflicts before writing. Use **Settings ▸ Key Mapping ▸ Reload** after enabling or removing the profile.
+Keep the matching release's `agtermctl` on the desktop session's `PATH` for shortcuts backed by control commands.
+
+Press **Ctrl+Space**, release it, then press the second key shown as `Leader, …`.
+A tmux window or Herdr tab corresponds to an agterm session. A tmux session or Herdr workspace
+corresponds to an agterm workspace.
+
+| Shortcut | agterm action |
+| --- | --- |
+| Leader, H / V | Show a top/bottom or left/right split |
+| Ctrl+Alt+Left / Right or Leader, Left / Right | Focus the left or right pane |
+| Leader, Up / Down | Focus the upper or lower pane |
+| Leader, `;` / Z | Focus the other pane / toggle terminal zoom |
+| Ctrl+Alt+Shift+Arrow | Move the split divider by five percentage points |
+| Leader, C / R / K | Create, rename, or close the current session |
+| Leader, P / N | Previous or next session |
+| Alt+1–9 or Leader, 1–9 | Select a session by its position in the current window's navigable list |
+| Alt+Shift+Left / Right | Move the active session earlier or later in its workspace |
+| Leader, Shift+C / Shift+R / Shift+K | Create, rename, or remove the current workspace |
+| Leader, Shift+P / Shift+N | Previous or next workspace |
+| Leader, Q | Reload the keymap |
+
+### Omarchy bindings left unmapped
+
+| Omarchy shortcut | Reason |
+| --- | --- |
+| Alt+Enter / Alt+Shift+Enter | Pi uses Alt+Enter to queue a follow-up. The Omarchy Ghostty layer sends CSI-u on Alt+Shift+Enter. Use Leader, H / V for splits. |
+| Alt+Left / Right / Up / Down | Pi uses these for word movement, queued messages, and model reordering. Use the P / N leader sequences for navigation. |
+| Ctrl+Alt+Up / Down | The shared keymap parser assigns these to upstream attention defaults. Use Leader, Up / Down for vertical focus. |
+| Leader, X / Alt+Escape | The keymap has no close-focused-pane action. `session split close` always targets the secondary pane. Escape is reserved for cancelling a leader. |
+| Leader, Ctrl+Arrow, or Leader, Shift+O | No resize mode or pane-rename action. Direct divider movement is available above. |
+| Leader, `?`, D, `[`, or copy-mode V / Y | The tmux/Herdr help popup, detach, and vi copy mode have no equivalent keymap action. agterm has its own shortcut viewer, selection, and scrollback tools. |
+| Ctrl+B or Leader, Ctrl+Space | The profile uses Ctrl+Space as its sole leader. Ctrl+B remains available to the terminal, and the keymap has no send-prefix action. |
+
+The profile leaves Hyprland's Super+arrows, Super+number, Super+Tab, Alt+Tab and Ctrl+Alt+Tab families
+with the compositor. Omarchy's Fcitx handler passes Ctrl+Space through to the focused client.
+The profile keeps agterm's Ctrl+Shift+T/Q/W defaults for creating and closing sessions and creating
+workspaces. Ctrl+Tab, Ctrl+1/2, and Ctrl+PageUp/PageDown also remain available.
+
+Sources at Omarchy `fa3c833238fa55042d6f10a4d59d33d51aea6381`.
+[tmux config][omarchy-profile-tmux], [Herdr config][omarchy-profile-herdr], [Herdr shortcut menu][omarchy-profile-menu],
+[Hyprland bindings][omarchy-profile-hypr], [Pi shortcut discussion][omarchy-profile-pi].
+
+[omarchy-profile-tmux]: https://github.com/omacom/omarchy/blob/fa3c833238fa55042d6f10a4d59d33d51aea6381/config/tmux/tmux.conf
+[omarchy-profile-herdr]: https://github.com/omacom/omarchy/blob/fa3c833238fa55042d6f10a4d59d33d51aea6381/config/herdr/config.toml
+[omarchy-profile-menu]: https://github.com/omacom/omarchy/blob/fa3c833238fa55042d6f10a4d59d33d51aea6381/bin/omarchy-menu-herdr-keybindings
+[omarchy-profile-hypr]: https://github.com/omacom/omarchy/tree/fa3c833238fa55042d6f10a4d59d33d51aea6381/default/hypr/bindings
+[omarchy-profile-pi]: https://github.com/omacom/omarchy/discussions/14576
+
+## Omarchy layout presets
+
+The [Omarchy layout presets](../../cookbook/omarchy-layout-presets/) bring Omarchy's terminal workflows to agterm.
+Source the recipe in Bash or zsh to use the functions in that shell.
+
+| Omarchy tmux function | agterm preset | agterm layout |
+| --- | --- | --- |
+| `tdl AGENT [SECOND_AGENT]` | `agterm_tdl AGENT [SECOND_AGENT]` | `$EDITOR .` above a shell, plus one session per agent. |
+| `tds` | `agterm_tds` | Neovim above a shell, plus sessions for `hunk diff --watch` and OpenCode. |
+| `tdlm AGENT [SECOND_AGENT]` | `agterm_tdlm AGENT [SECOND_AGENT]` | One development layout per immediate non-hidden subdirectory, with rows named by project. |
+| `tsl COUNT COMMAND` | `agterm_tsl COUNT COMMAND [ARG ...]` | One session per agent or command instance. |
+
+The sessions open in the caller's workspace.
+Each editor shares its session with the shell through a top/bottom split.
+agterm selects each new session to start its program, then returns to the first editor or agent.
+Use `agterm_tsl COUNT -- EXECUTABLE [ARG ...]` for a literal executable path with optional arguments.
+Use the sidebar to switch to the other sessions.
+See the [Omarchy terminal manual at `fa3c8332`](https://github.com/omacom/omarchy/blob/fa3c833238fa55042d6f10a4d59d33d51aea6381/manual/15-terminal.md#tmux-layout-functions).
+
 ## Rendering
+
+The Omarchy build requires desktop OpenGL 4.3 or newer for terminal rendering.
+When the current context is too old, agterm shows the OpenGL notice and logs the detected version.
 
 On Mesa 26.3.1 with affected GTK builds, the packaged launcher retries GTK's failed
 EGL window-config query for desktop OpenGL. To check whether the system GTK or Mesa
