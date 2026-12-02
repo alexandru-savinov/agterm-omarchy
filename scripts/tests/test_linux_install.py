@@ -616,6 +616,8 @@ class PayloadStageTests(unittest.TestCase):
         self.repo = self.work / 'repo'
         (self.repo / 'scripts').mkdir(parents=True)
         shutil.copy2(ROOT / 'scripts/stage-linux.sh', self.repo / 'scripts/stage-linux.sh')
+        self.icon_fallbacks = Path('agterm-linux/Resources/icon-fallbacks')
+        shutil.copytree(ROOT / self.icon_fallbacks, self.repo / self.icon_fallbacks)
         shutil.copy2(ROOT / 'scripts/linux-notices.py', self.repo / 'scripts/linux-notices.py')
         shutil.copytree(ROOT / 'packaging/linux/notices', self.repo / 'packaging/linux/notices')
         shutil.copytree(ROOT / 'packaging/linux/licenses', self.repo / 'packaging/linux/licenses')
@@ -763,6 +765,21 @@ with socket.socket(socket.AF_UNIX) as peer:
         self.assertEqual(profile.read_bytes(),
                          (self.repo / 'packaging/linux/keymaps/omarchy.conf').read_bytes())
         self.assertFalse((self.destination / 'keymap.conf').exists())
+
+    def test_stages_icon_fallbacks_inside_the_app_payload(self):
+        relative = Path('hicolor/scalable/actions')
+        result = self.stage()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        staged = self.destination / 'share/agterm/icon-fallbacks' / relative
+        for name in (
+            'application-x-addon', 'applications-graphics', 'folder-open', 'go-down', 'go-up',
+            'input-keyboard', 'preferences-desktop-display', 'preferences-system-notifications',
+            'preferences-system', 'starred', 'utilities-terminal', 'view-restore', 'web-browser',
+        ):
+            with self.subTest(icon=name):
+                file = f'{name}-symbolic.svg'
+                self.assertEqual((staged / file).read_bytes(), (ROOT / self.icon_fallbacks / relative / file).read_bytes())
+                self.assertFalse((self.destination / 'share/icons' / relative / file).exists())
 
     def test_bundles_compatibility_library(self):
         result = self.stage()

@@ -358,6 +358,9 @@ jobs:
       - name: GTK clipboard dialog disposal
         working-directory: agterm-linux
         run: AGTERM_GTK_TESTS=1 xvfb-run -a swift test --skip-build --filter ClipboardPromptGTKTests
+      - name: GTK icon fallback for a missing theme
+        working-directory: agterm-linux
+        run: AGTERM_GTK_TESTS=1 GDK_BACKEND=x11 xvfb-run -a swift test --skip-build --filter IconFallbackGTKTests
       - name: GTK OpenGL surface creation
         working-directory: agterm-linux
         run: >
