@@ -5,8 +5,31 @@ from pathlib import Path
 import subprocess
 import shlex
 
-from atspi_smoke import (activate, collect, launch, mouse_click, mouse_drag, press_x11_key, raw_control_json,
-                         sidebar_session_row, sidebar_session_row_label, stop, type_x11_text, wait_for, describe_tree)
+from atspi_smoke import (ABSOLUTE_DYS, Atspi, activate, collect, describe_tree, launch, mouse_click,
+                         mouse_drag, press_escape, press_x11_key, raw_control_json, right_click,
+                         sidebar_session_row, sidebar_session_row_label, stop, type_x11_text, wait_for)
+
+
+def wait_for_stable_row(session_row):
+    previous = None
+
+    def row_settled():
+        nonlocal previous
+        current = None
+        try:
+            row = session_row()
+            component = row.get_component_iface() if row else None
+            if component:
+                bounds = component.get_extents(Atspi.CoordType.WINDOW)
+                if bounds.width > 0 and bounds.height > 0:
+                    current = (bounds.x, bounds.y, bounds.width, bounds.height)
+        except Exception:
+            pass  # A row replaced during layout can disappear between lookup and sampling.
+        settled = current is not None and current == previous
+        previous = current
+        return settled
+
+    wait_for(row_settled, "companion row did not settle before opening its context menu")
 
 
 def verify_v0430_gui(env, state):
@@ -24,9 +47,10 @@ def verify_v0430_gui(env, state):
     def text():
         return next(iter(row(identity).get("htmlOverlays", [])), {}).get("text", {})
 
-    def button(name):
-        return wait_for(lambda: next((item for item in collect(app, name=name) if item.get_role_name() in ("push button", "toggle button", "button")), None),
-                        "missing real GUI button: " + name)
+    def button(name, *, required=True):
+        roles = ("push button", "toggle button", "button")
+        return wait_for(lambda: next((item for item in collect(app, name=name) if item.get_role_name() in roles), None),
+                        "missing real GUI button: " + name, required=required)
 
     def rendered_text():
         pieces = []
@@ -34,7 +58,6 @@ def verify_v0430_gui(env, state):
             try:
                 interface = node.get_text_iface()
                 if interface:
-                    from gi.repository import Atspi
                     pieces.append(Atspi.Text.get_text(node, 0, Atspi.Text.get_character_count(node)))
             except Exception:
                 pass
@@ -95,8 +118,20 @@ def verify_v0430_gui(env, state):
         wait_for(lambda: row(identity).get("parent"), "row-menu conversion did not preserve and nest the running session")
         destination = request("session.new", args={"name": "GUI destination"})["id"]
         request("session.select", identity)
-        mouse_click(lambda: sidebar_session_row(app, "GUI acceptance"), process.pid, button="right")
-        activate(button("Move Under…"))
+
+        def companion_row():
+            return sidebar_session_row(app, "GUI acceptance")
+
+        wait_for_stable_row(companion_row)
+        for dy in ABSOLUTE_DYS:
+            right_click(companion_row, process.pid, dy=dy)
+            move_under = button("Move Under…", required=False)
+            if move_under is not None:
+                activate(move_under)
+                break
+            press_escape(process.pid)
+        else:
+            raise AssertionError("missing real GUI button: Move Under…")
         type_x11_text("GUI destination", process.pid)
         wait_for(lambda: collect(app, role="label", name="GUI destination"), "companion destination chooser missing")
         press_x11_key("Return", process.pid)
@@ -120,7 +155,6 @@ def verify_v0430_gui(env, state):
         request("theme.set", args={"name": "Catppuccin Mocha"})
         wait_for(lambda: collect(app, role="label", name="▤"), "folded marker disappeared in dark theme")
         def disclosure_has_contrast():
-            from gi.repository import Atspi
             from x11_capture import capture
             disclosure = collect(sidebar_session_row(app, destination_name), role="push button", name="Fold or unfold companions")[0]
             bounds = disclosure.get_component_iface().get_extents(Atspi.CoordType.WINDOW)
