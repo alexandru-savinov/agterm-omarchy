@@ -7,16 +7,19 @@ import Glibc
     private static var attempt = LinuxSoftwareRenderingFallback.StartupAttempt()
     private static var pendingNotice = LinuxSoftwareRenderingFallback.isFallbackLaunch(preLaunchProcessEnvironment)
 
-    static func check() {
-        attempt.run(preLaunch: preLaunchProcessEnvironment, check: probe) { failure, environment in
+    static func check(unlessForwarding: () -> Bool = { false }) {
+        attempt.run(preLaunch: preLaunchProcessEnvironment, check: {
+            guard !unlessForwarding() else { return nil }
+            return probe()
+        }, restart: { failure, environment in
+            // Another instance may have registered while this process was probing.
+            guard !unlessForwarding() else { return }
             log("agterm: startup desktop OpenGL check failed: \(failure)")
             restart(environment: environment)
-        }
+        })
     }
 
     private static func probe() -> String? {
-        // The managed app probes before GTK's GApplication startup signal. A headless invocation
-        // can still reach an existing primary through normal command-line forwarding.
         guard gtk_init_check() != 0, gdk_display_get_default() != nil else { return nil }
         #if DEBUG
         if preLaunchProcessEnvironment["AGTERM_ATSPI_STOP_STARTUP_GL"] == "1" { _ = raise(SIGSTOP) }
@@ -45,7 +48,16 @@ import Glibc
         }.failure
     }
 
-    private static func restart(environment: [String: String]) {
+    private static func restart(environment original: [String: String]) {
+        var environment = original
+        // GDK takes these out of the live environment in a library constructor. The kernel's
+        // initial environment still has them. Restore them only for the replacement image.
+        if let handle = FileHandle(forReadingAtPath: "/proc/self/environ") {
+            defer { try? handle.close() }
+            if let bytes = try? handle.readToEnd() {
+                environment = LinuxSoftwareRenderingFallback.restoringActivationTokens(in: original, from: bytes)
+            }
+        }
         // The real path keeps the packaged preload's $ORIGIN resolving relative to the executable.
         let executable = (try? FileManager.default.destinationOfSymbolicLink(atPath: "/proc/self/exe"))
             ?? "/proc/self/exe"

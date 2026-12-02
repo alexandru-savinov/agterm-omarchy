@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <sys/syscall.h>
 #include "ghostty.h"
+#include "linux_application_forwarding.h"
 #include "linux_socket_diag.h"
 
 #ifdef GDK_WINDOWING_X11

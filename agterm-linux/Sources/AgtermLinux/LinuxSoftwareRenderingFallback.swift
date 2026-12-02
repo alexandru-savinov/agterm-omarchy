@@ -52,6 +52,17 @@ enum LinuxSoftwareRenderingFallback {
         return result
     }
 
+    static func restoringActivationTokens(in environment: [String: String], from initial: Data) -> [String: String] {
+        var result = environment
+        let entries = initial.split(separator: 0)
+        for name in ["XDG_ACTIVATION_TOKEN", "DESKTOP_STARTUP_ID"] {
+            let prefix = (name + "=").utf8
+            guard let entry = entries.first(where: { $0.starts(with: prefix) }) else { continue }
+            result[name] = String(decoding: entry.dropFirst(prefix.count), as: UTF8.self)
+        }
+        return result
+    }
+
     /// `agterm_set` from the launcher: keep the caller's value as `AGTERM_ORIG_<NAME>`, or list the name as
     /// unset, then assign.
     private static func record(_ name: String, value: String, in environment: inout [String: String]) {
@@ -81,6 +92,6 @@ enum LinuxSoftwareRenderingFallback {
     }
 }
 
-/// The process environment exactly as it was handed to this image, read by `main()` BEFORE its first
-/// `setenv`; the same lazily-initialized-global contract as `gdkEnvironment`.
+/// The live process environment read by `main()` before its first `setenv`. GDK's library
+/// constructor may already have removed the startup activation tokens.
 let preLaunchProcessEnvironment = ProcessInfo.processInfo.environment

@@ -47,12 +47,6 @@ struct AgtermApp {
         // starts worker threads that read the process environment.
         GhosttyApp.shared.initializeRuntime()
         LinuxLaunchTrace.mark("runtime ready")
-        // A renderer retry only replays our own argv. Finish the probe before GApplication
-        // can accept another process's command line on the session bus.
-        switch invocation {
-        case .activate, .open, .desktopAction, .terminal: LinuxStartupGL.check()
-        case .invalid: break
-        }
 
         // AGTERM_APP_ID overrides the GApplication id so a dev/test instance registers separately on
         // the session bus and runs ALONGSIDE a deployed one (the Linux analogue of the macOS .debug
@@ -67,6 +61,13 @@ struct AgtermApp {
         connect(app, "open", unsafeBitCast(onOpen, to: GCallback.self), nil)
         connect(app, "command-line", unsafeBitCast(onCommandLine, to: GCallback.self), nil)
         connect(app, "shutdown", unsafeBitCast(onShutdown, to: GCallback.self), nil)
+        // Only a prospective primary needs a renderer. Keep its probe before primary registration
+        // so a re-exec cannot interrupt command lines from other launches.
+        switch invocation {
+        case .activate, .open, .desktopAction, .terminal:
+            LinuxStartupGL.check { agterm_try_register_remote(GAPP(app)) != 0 }
+        case .invalid: break
+        }
         LinuxLaunchTrace.mark("entering application main loop")
         let status = g_application_run(GAPP(app), CommandLine.argc, CommandLine.unsafeArgv)
         exit(status)

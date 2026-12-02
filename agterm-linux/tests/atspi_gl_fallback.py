@@ -18,6 +18,8 @@ OVERLAY = "Terminal rendering needs OpenGL."
 RELAUNCH_LINE = "agterm: GL context failed with the default renderer; restarting once with LIBGL_ALWAYS_SOFTWARE=1"
 GUARD = "AGTERM_GL_SOFTWARE_FALLBACK"
 STOP_AT_PROBE = "AGTERM_ATSPI_STOP_STARTUP_GL"
+ACTIVATION_TOKENS = {"XDG_ACTIVATION_TOKEN": "agterm-test=activation",
+                     "DESKTOP_STARTUP_ID": "agterm-test-startup_TIME0"}
 EGL_RETRY = "agterm: GTK EGL compatibility retry matched "
 PROBE = r'''
 import json,os,pathlib,sys
@@ -52,7 +54,8 @@ def start(env, binary, label, artifacts, arguments=(), pass_fds=()):
 def leg_env(env, state, **extra):
     local = {key: value for key, value in env.items()
              if key not in ("LIBGL_ALWAYS_SOFTWARE", GUARD, "AGTERM_DISABLE_GL_FALLBACK", "AGTERM_DISABLE_EGL_COMPAT",
-                            "LD_PRELOAD", "AGTERM_ATSPI_SURFACE_FAILURE", "WAYLAND_SOCKET", STOP_AT_PROBE)
+                            "LD_PRELOAD", "AGTERM_ATSPI_SURFACE_FAILURE", "WAYLAND_SOCKET", STOP_AT_PROBE,
+                            *ACTIVATION_TOKENS)
              and not key.startswith("AGTERM_ORIG_")}
     (state / "settings.json").write_text(json.dumps({"restoreMode": "none", "closeGraceUndoEnabled": False}))
     local.update(AGTERM_STATE_DIR=str(state), AGTERM_CONTROL_SOCKET=str(state / "agterm.sock"), **extra)
@@ -116,6 +119,22 @@ def verify_egl_retry_without_software_relaunch(env, artifacts):
             stop(process)
 
 
+def verify_warm_launch(env, launcher, window, state, artifacts):
+    cwd = state / "warm-cwd"
+    cwd.mkdir()
+    # The Debug stop hook makes a probe observable even if the launcher would eventually forward.
+    assert owns_app_name(env), "the primary must own the application name before the warm launch"
+    warm, _ = start(env, launcher, "warm", artifacts, arguments=(str(cwd),))
+    try:
+        wait_for(lambda: warm.poll() is not None or stopped_at_probe(warm), "warm launcher did not return")
+        assert warm.poll() == 0, "warm launcher entered the GL probe or failed to forward"
+        assert [session["cwd"] for session in window_sessions(env, window)].count(str(cwd)) == 1
+    finally:
+        if warm.poll() is None:
+            warm.send_signal(signal.SIGCONT)
+        stop(warm)
+
+
 def verify_recovers_through_launcher(env, artifacts):
     with tempfile.TemporaryDirectory(prefix="glfb-", dir="/tmp") as temporary:
         state = Path(temporary)
@@ -147,20 +166,19 @@ def verify_recovers_through_launcher(env, artifacts):
         inherited.touch()
         with inherited.open() as handle:
             fd = handle.fileno()
-            process, log = start(local, launcher, "recover", artifacts,
+            process, log = start(dict(local, **ACTIVATION_TOKENS), launcher, "recover", artifacts,
                                  arguments=("--working-directory=" + str(state / "launch-cwd"),), pass_fds=(fd,))
         concurrent = None
         try:
             wait_for(lambda: stopped_at_probe(process), "first launch did not stop within the renderer probe")
-            contender = dict(local)
-            contender.pop("AGTERM_ATSPI_SURFACE_FAILURE")
-            concurrent, _ = start(contender, launcher, "concurrent", artifacts,
+            concurrent, _ = start(local, launcher, "concurrent", artifacts,
                                   arguments=(str(state / "concurrent-cwd"),))
-            assert not owns_app_name(local), "a probing process owns the D-Bus name before its possible re-exec"
             wait_for(lambda: stopped_at_probe(concurrent), "second launch did not reach the probe during the first")
+            assert not owns_app_name(local), "a probing process owns the D-Bus name before its possible re-exec"
             process.send_signal(signal.SIGCONT)
             wait_for(lambda: proc_environ(process.pid).get(GUARD) == "1", "default-renderer GL failure did not relaunch")
             app_env = proc_environ(process.pid)
+            assert {key: app_env.get(key) for key in ACTIVATION_TOKENS} == ACTIVATION_TOKENS
             assert app_env.get("LIBGL_ALWAYS_SOFTWARE") == "1", app_env.get("LIBGL_ALWAYS_SOFTWARE")
             assert "libagterm-egl-compat.so" in Path(f"/proc/{process.pid}/maps").read_text(), \
                 "the relaunch dropped the launcher's EGL shim"
@@ -179,6 +197,7 @@ def verify_recovers_through_launcher(env, artifacts):
             launch_cwds = [str(state / name) for name in ("launch-cwd", "concurrent-cwd")]
             cwds = [session["cwd"] for session in window_sessions(local, window)]
             assert all(cwds.count(cwd) == 1 for cwd in launch_cwds), cwds
+            verify_warm_launch(local, launcher, window, state, artifacts)
             wait_for(lambda: hook.exists() and hook.read_text().endswith("\n"), "app.launched hook lost its payload")
             events = [json.loads(line) for line in hook.read_text().splitlines()]
             assert [event["kind"] for event in events] == ["app.launched"], events
@@ -201,8 +220,8 @@ def verify_recovers_through_launcher(env, artifacts):
             version = "agterm: startup desktop OpenGL check failed: OpenGL 4.3 is required (4.2 available)"
             assert version in lines and lines.index(version) < lines.index(RELAUNCH_LINE), lines
             assert starts.read_text().splitlines() == ["start"], "app.launched hook ran more than once"
-            print("OK: GL 4.2 relaunched once, preserving both requests, one runtime directory and one launch hook",
-                  flush=True)
+            print("OK: GL 4.2 relaunched once, preserving activation tokens, three requests, "
+                  "one runtime directory and one launch hook", flush=True)
         finally:
             if concurrent is not None and concurrent.poll() is None:
                 concurrent.send_signal(signal.SIGCONT)

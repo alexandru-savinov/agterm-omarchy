@@ -417,7 +417,8 @@ A caller-supplied one-shot value can therefore reach those children.
 A root-owned system package, such as the planned Omarchy package, has no writable marker: set
 `LIBGL_ALWAYS_SOFTWARE=1` in the session environment (for example in `~/.config/uwsm/env`) instead.
 
-The automatic restart is available on the initial startup check.
+The automatic restart is available on the initial startup check and preserves the desktop launcher's activation tokens.
+A launcher that forwards its request to a running instance skips the OpenGL startup check.
 The "Terminal rendering needs OpenGL" notice points to the manual setting when the context fails again,
 when software rendering was already requested, when automatic fallback is disabled, or when a launch
 uses an inherited `WAYLAND_SOCKET` connection.
