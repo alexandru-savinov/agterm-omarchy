@@ -13,37 +13,39 @@ struct LinuxSoftwareRenderingFallbackTests {
 
     @Test("relaunches a default-renderer launch with software rendering and the guard")
     func relaunchesDefaultLaunch() throws {
-        let env = try #require(Fallback.relaunchEnvironment(preLaunch: ["PATH": "/usr/bin"], surfaceEverCreated: false))
+        let env = try #require(Fallback.relaunchEnvironment(preLaunch: ["PATH": "/usr/bin"]))
         #expect(env["LIBGL_ALWAYS_SOFTWARE"] == "1")
         #expect(Fallback.isFallbackLaunch(env))
         #expect(env["PATH"] == "/usr/bin")
     }
 
-    @Test("never relaunches twice, after a surface rendered, when disabled, or when software was already requested",
+    @Test("declines when already retried, disabled, using software, or using an inherited Wayland socket",
           arguments: [
-              (["AGTERM_GL_SOFTWARE_FALLBACK": "1"], false),
-              ([:], true),
-              (["AGTERM_DISABLE_GL_FALLBACK": "1"], false),
-              (["LIBGL_ALWAYS_SOFTWARE": "1"], false),
-              (["LIBGL_ALWAYS_SOFTWARE": "true"], false),
+              ["AGTERM_GL_SOFTWARE_FALLBACK": "1"],
+              ["AGTERM_DISABLE_GL_FALLBACK": "1"],
+              ["LIBGL_ALWAYS_SOFTWARE": "1"],
+              ["LIBGL_ALWAYS_SOFTWARE": "true"],
+              ["WAYLAND_SOCKET": "3", "WAYLAND_DISPLAY": "wayland-0"],
+              ["WAYLAND_SOCKET": ""],
           ])
-    func declines(environment: [String: String], surfaceEverCreated: Bool) {
-        #expect(Fallback.relaunchEnvironment(preLaunch: environment, surfaceEverCreated: surfaceEverCreated) == nil)
+    func declines(environment: [String: String]) {
+        #expect(Fallback.relaunchEnvironment(preLaunch: environment) == nil)
     }
 
     @Test("a relaunched image never relaunches again")
     func relaunchedImageDeclines() throws {
-        let first = try #require(Fallback.relaunchEnvironment(preLaunch: [:], surfaceEverCreated: false))
-        #expect(Fallback.relaunchEnvironment(preLaunch: first, surfaceEverCreated: false) == nil)
+        let first = try #require(Fallback.relaunchEnvironment(preLaunch: ["WAYLAND_DISPLAY": "wayland-0"]))
+        #expect(first["WAYLAND_DISPLAY"] == "wayland-0")
+        #expect(Fallback.relaunchEnvironment(preLaunch: first) == nil)
         var softwareStripped = first
         softwareStripped["LIBGL_ALWAYS_SOFTWARE"] = "0"
-        #expect(Fallback.relaunchEnvironment(preLaunch: softwareStripped, surfaceEverCreated: false) == nil)
+        #expect(Fallback.relaunchEnvironment(preLaunch: softwareStripped) == nil)
     }
 
     @Test("children of the relaunched image see neither variable when the caller had none")
     func childrenWithoutLauncherRecord() throws {
         let stale = ["AGTERM_ORIG_LD_LIBRARY_PATH": "", "AGTERM_ORIG_UNSET": "", "LD_LIBRARY_PATH": "/opt/lib"]
-        let env = try #require(Fallback.relaunchEnvironment(preLaunch: stale, surfaceEverCreated: false))
+        let env = try #require(Fallback.relaunchEnvironment(preLaunch: stale))
         let child = LauncherChildEnvironment.sanitized(env)
         #expect(child["LIBGL_ALWAYS_SOFTWARE"] == nil)
         #expect(child["AGTERM_GL_SOFTWARE_FALLBACK"] == nil)
@@ -61,7 +63,7 @@ struct LinuxSoftwareRenderingFallbackTests {
             "AGTERM_ZMX_PATH": "/bundle/bin/zmx",
             "LIBGL_ALWAYS_SOFTWARE": "0",
         ]
-        let env = try #require(Fallback.relaunchEnvironment(preLaunch: launched, surfaceEverCreated: false))
+        let env = try #require(Fallback.relaunchEnvironment(preLaunch: launched))
         #expect(env["AGTERM_ORIG_UNSET"] == "AGTERM_ZMX_PATH AGTERM_GL_SOFTWARE_FALLBACK")
         let child = LauncherChildEnvironment.sanitized(env)
         #expect(child["LIBGL_ALWAYS_SOFTWARE"] == "0")
@@ -80,5 +82,42 @@ struct LinuxSoftwareRenderingFallbackTests {
         #endif
         #expect(LinuxSurfaceFailureInjection.failure(for: .main, environment: software) == nil)
         #expect(LinuxSurfaceFailureInjection.failure(for: .split, environment: hardware) == nil)
+    }
+
+    @Test(arguments: [nil, "NVIDIA RTX A4000", "Mesa Intel(R) Arc(TM)"])
+    func unverifiedNoticeDescribesOnlyTheRequest(renderer: String?) {
+        #expect(Fallback.notice(renderer: renderer).contains("software rendering requested"))
+    }
+
+    @Test(arguments: ["llvmpipe (LLVM 21.1.8, 256 bits)", "softpipe", "swrast"])
+    func verifiedNoticeDescribesTheActiveRenderer(renderer: String) {
+        #expect(Fallback.notice(renderer: renderer).contains("restarted with software rendering."))
+    }
+
+    @Test func glFailureExplainsThePackagedSoftwareSetting() {
+        let presentation = LinuxSurfaceFailurePresentation.resolve(.glContext, role: .main)
+        #expect(presentation.message.contains("share/agterm/RENDERER"))
+        #expect(presentation.message.contains("software"))
+    }
+
+    @Test(arguments: [nil, "OpenGL 4.3 is required (4.2 available)", "GtkGLArea has no GL context",
+                      "GtkGLArea's GL context is not current"])
+    func onlyFailedStartupChecksCanRequestOneExec(failure: String?) {
+        // A successful check (including one rescued by the EGL shim) ends the startup decision.
+        // A restart closure that returns models a failed exec, which also consumes the attempt.
+        var attempt = Fallback.StartupAttempt()
+        var probes = 0
+        var reasons: [String] = []
+        for _ in 0..<2 {
+            attempt.run(preLaunch: [:], check: {
+                probes += 1
+                return failure
+            }, restart: { reason, environment in
+                reasons.append(reason)
+                #expect(environment[Fallback.softwareKey] == "1")
+            })
+        }
+        #expect(probes == 1)
+        #expect(reasons == [failure].compactMap { $0 })
     }
 }

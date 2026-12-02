@@ -1,22 +1,7 @@
 import Foundation
-import Glibc
 
-/// The one-time automatic switch to Mesa software rendering after the default renderer fails to create the
-/// terminal's GL context.
-///
-/// GtkGLArea reports a context failure on the first surface's realize, before any terminal ran. Mesa reads
-/// `LIBGL_ALWAYS_SOFTWARE` once when its driver loads, which has already happened by then, so the only way
-/// to act on it is to replace the process image: agterm re-execs itself once with the variable set and a
-/// guard variable that forbids a second attempt. The new image shows a one-time notice once its first
-/// surface renders. The decisions are pure so the guard, the opt-outs and the child-environment
-/// bookkeeping are testable without GTK; `relaunch(…)` is the only side effect.
-///
-/// The exec environment is the PRE-LAUNCH environment (`preLaunchProcessEnvironment`), never the live one:
-/// by first realize `main()` has rewritten `GDK_DISABLE`/`GDK_DEBUG` and removed the launcher's EGL shim
-/// from `LD_PRELOAD`, and a relaunch from those values would lose the shim and record agterm's own GDK
-/// value as the user's. Both added variables are recorded in the launcher's `AGTERM_ORIG_*` bookkeeping,
-/// exactly as `bin/agterm-linux`'s `agterm_set` does, so no pane, hook, custom command or zmx daemon
-/// inherits them (`LauncherChildEnvironment`).
+/// Mesa selects its renderer during driver initialization. Requesting software after a startup GL
+/// failure therefore requires a fresh process image and the original launcher environment.
 enum LinuxSoftwareRenderingFallback {
     static let softwareKey = "LIBGL_ALWAYS_SOFTWARE"
     /// Set in the relaunched image only; its presence means "this process IS the fallback".
@@ -24,9 +9,15 @@ enum LinuxSoftwareRenderingFallback {
     /// `AGTERM_DISABLE_GL_FALLBACK=1` keeps the GL-error overlay instead of relaunching.
     static let disableKey = "AGTERM_DISABLE_GL_FALLBACK"
 
-    static let notice = "OpenGL failed with the default renderer, so agterm restarted with software rendering. " +
-        "To keep software rendering, reinstall with scripts/install-linux.sh --software-rendering " +
-        "or set LIBGL_ALWAYS_SOFTWARE=1."
+    static let softwareSetting = "To try software rendering, set share/agterm/RENDERER in the installation " +
+        "to software, or launch with LIBGL_ALWAYS_SOFTWARE=1."
+
+    static func notice(renderer: String?) -> String {
+        let driver = renderer?.split(separator: " ").first?.lowercased()
+        let verified = driver.map { ["llvmpipe", "softpipe", "swrast"].contains($0) } ?? false
+        let outcome = verified ? "software rendering." : "software rendering requested."
+        return "OpenGL failed with the default renderer, so agterm restarted with \(outcome) " + softwareSetting
+    }
 
     /// Mesa's own boolean reading of the variable (`env_var_as_boolean`): only these spellings select
     /// software rendering; empty, `0`, `false` and unknown values leave the hardware driver in charge.
@@ -39,14 +30,11 @@ enum LinuxSoftwareRenderingFallback {
         environment[guardKey]?.isEmpty == false
     }
 
-    /// The environment to re-exec with after a GL context failure, or nil when agterm must instead keep the
-    /// GL-error overlay: a terminal surface already rendered in this process (a later failure must never
-    /// restart live sessions), this process is already the fallback (never loop), the user disabled it, or
-    /// software rendering was already requested (the fallback could not change anything).
-    static func relaunchEnvironment(preLaunch environment: [String: String],
-                                    surfaceEverCreated: Bool) -> [String: String]? {
-        guard !surfaceEverCreated,
-              !isFallbackLaunch(environment),
+    /// An inherited Wayland connection is consumed by libwayland. The original fd number cannot be
+    /// replayed safely, even if WAYLAND_DISPLAY also happens to be set.
+    static func relaunchEnvironment(preLaunch environment: [String: String]) -> [String: String]? {
+        guard !isFallbackLaunch(environment),
+              environment["WAYLAND_SOCKET"] == nil,
               environment[disableKey] != "1",
               !requestsSoftware(environment[softwareKey]) else { return nil }
         var result = environment
@@ -81,47 +69,14 @@ enum LinuxSoftwareRenderingFallback {
     static let relaunchLogLine =
         "agterm: GL context failed with the default renderer; restarting once with LIBGL_ALWAYS_SOFTWARE=1"
 
-    // MARK: - Effects
+    struct StartupAttempt {
+        private var checked = false
 
-    /// Set once the first libghostty surface exists; from then on a GL failure keeps the overlay.
-    @MainActor static var surfaceEverCreated = false
-    @MainActor private static var noticeShown = false
-
-    /// True once, in the relaunched image, when its first surface rendered: the caller shows the notice.
-    @MainActor static func takePendingNotice(environment: [String: String] = preLaunchProcessEnvironment) -> Bool {
-        guard isFallbackLaunch(environment), !noticeShown else { return false }
-        noticeShown = true
-        return true
-    }
-
-    /// Replace this process with a software-rendering copy of itself when eligible. Returns only when not
-    /// eligible or the exec failed, and the caller then shows the GL-error overlay.
-    @MainActor static func relaunchIfEligible(environment: [String: String] = preLaunchProcessEnvironment,
-                                              arguments: [String] = CommandLine.arguments) {
-        guard let target = relaunchEnvironment(preLaunch: environment,
-                                               surfaceEverCreated: surfaceEverCreated) else { return }
-        // The real path keeps the loader's $ORIGIN (the launcher's LD_PRELOAD shim) resolving as before.
-        let executable = (try? FileManager.default.destinationOfSymbolicLink(atPath: "/proc/self/exe"))
-            ?? "/proc/self/exe"
-        FileHandle.standardError.write(Data((relaunchLogLine + "\n").utf8))
-        markDescriptorsCloseOnExec()
-        let argv = (arguments.isEmpty ? [executable] : arguments).map { strdup($0) } + [nil]
-        let envp = target.map { strdup("\($0.key)=\($0.value)") } + [nil]
-        execve(executable, argv, envp)
-        let reason = String(cString: strerror(errno))
-        FileHandle.standardError.write(Data("agterm: software-rendering restart failed: \(reason)\n".utf8))
-        argv.forEach { free($0) }
-        envp.forEach { free($0) }
-    }
-
-    /// Descriptors not opened close-on-exec (the control socket's listener, a library's pipe) must not leak
-    /// into the new image, where they would hold a lock or a socket the relaunch itself needs.
-    private static func markDescriptorsCloseOnExec() {
-        let entries = (try? FileManager.default.contentsOfDirectory(atPath: "/proc/self/fd")) ?? []
-        for entry in entries {
-            guard let fd = Int32(entry), fd > 2 else { continue }
-            let flags = fcntl(fd, F_GETFD)
-            if flags >= 0 { _ = fcntl(fd, F_SETFD, flags | FD_CLOEXEC) }
+        mutating func run(preLaunch: [String: String], check: () -> String?,
+                          restart: (String, [String: String]) -> Void) {
+            guard !checked, let target = relaunchEnvironment(preLaunch: preLaunch) else { return }
+            checked = true
+            if let failure = check() { restart(failure, target) }
         }
     }
 }

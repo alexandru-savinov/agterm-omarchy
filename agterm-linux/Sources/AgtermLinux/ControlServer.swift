@@ -4,6 +4,7 @@
 // main thread via g_idle (runOnMain) + a semaphore instead of DispatchQueue.main.
 // The wire protocol (ControlProtocol) is shared from agtermCore; the Linux agtermctl wrapper lives in
 // agterm-linux so Glibc socket code stays inside the Linux boundary.
+import CGtk
 import Foundation
 import agtermCore
 #if canImport(Glibc)
@@ -112,7 +113,7 @@ final class ControlServer: @unchecked Sendable {
             return
         }
         guard lockFD >= 0 || acquireOwnership() else { return }
-        let fd = socket(AF_UNIX, Int32(SOCK_STREAM.rawValue), 0)
+        let fd = socket(AF_UNIX, Int32(SOCK_STREAM.rawValue | SOCK_CLOEXEC.rawValue), 0)
         guard fd >= 0 else {
             let reason = String(cString: strerror(errno))
             logger.notice("control socket() failed: \(reason)")
@@ -245,7 +246,7 @@ final class ControlServer: @unchecked Sendable {
     private func acceptLoop(_ fd: Int32) {
         var backoff: TimeInterval = 0
         while connectionSlots.acquire() {
-            let conn = accept(fd, nil, nil)
+            let conn = agterm_accept_cloexec(fd)
             guard conn >= 0 else {
                 let code = errno
                 connectionSlots.release()

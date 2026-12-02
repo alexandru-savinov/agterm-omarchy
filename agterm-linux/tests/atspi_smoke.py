@@ -3910,7 +3910,7 @@ def verify_surface_configuration_lifetimes(env):
 
 
 def verify_surface_failure_diagnostics(env):
-    """Injected creation and GL-context failures select local and display-wide presentation."""
+    """An injected creation failure stays local to the affected surface."""
     failure_env = dict(env, AGTERM_ATSPI_SURFACE_FAILURE="creation:quick")
     process, app = launch(failure_env)
     try:
@@ -3959,24 +3959,6 @@ def verify_surface_failure_diagnostics(env):
             "role-local failure diagnostic did not return with its retained quick host",
         )
         print("OK: generic failure stays role-local and leaves a healthy sibling usable")
-    except AssertionError:
-        describe_tree(app)
-        raise
-    finally:
-        stop(process)
-
-    gl_env = dict(env, AGTERM_ATSPI_SURFACE_FAILURE="gl-context:quick")
-    process, app = launch(gl_env)
-    try:
-        control_json(gl_env, "quick", "show", "--json")
-        wait_for(
-            lambda: named_prefix(app, "Terminal rendering needs OpenGL."),
-            "injected GtkGLArea context failure did not use the display-wide diagnostic",
-        )
-        assert not named_prefix(app, "Quick terminal failed to start."), (
-            "proven GL context failure incorrectly used a generic role-local diagnostic"
-        )
-        print("OK: proven GL context failure keeps the display-wide diagnostic")
     except AssertionError:
         describe_tree(app)
         raise

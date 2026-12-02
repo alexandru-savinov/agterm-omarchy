@@ -4,12 +4,13 @@ import json
 import os
 from pathlib import Path
 import shlex
+import socket
 import subprocess
 import tempfile
 
 from atspi_launcher_environment import make_debug_payload
 from atspi_smoke import (BIN, app_stderr_sink, control_json, find_app, named_prefix, stop, wait_for,
-                         window_list)
+                         window_list, window_sessions)
 
 NOTICE = "OpenGL failed with the default renderer, so agterm restarted with software rendering."
 OVERLAY = "Terminal rendering needs OpenGL."
@@ -31,14 +32,15 @@ def visible(pid, prefix):
     return named_prefix(find_app(pid), prefix) is not None
 
 
-def start(env, binary, label, artifacts):
+def start(env, binary, label, artifacts, arguments=(), pass_fds=()):
     """The runner's shared stderr log keeps its gates on this app; the returned reader sees only this launch."""
     shared = os.environ.get("AGTERM_UI_APP_STDERR")
     path = Path(shared) if shared else artifacts / f"{label}.stderr"
     offset = path.stat().st_size if path.exists() else 0
     sink = app_stderr_sink() if shared else open(path, "ab")
     try:
-        process = subprocess.Popen([str(binary)], env=env, stdout=subprocess.DEVNULL, stderr=sink)
+        process = subprocess.Popen([str(binary), *arguments], env=env, stdout=subprocess.DEVNULL,
+                                   stderr=sink, pass_fds=pass_fds)
     finally:
         sink.close()
     return process, lambda: path.read_bytes()[offset:].decode(errors="replace").splitlines()
@@ -46,11 +48,22 @@ def start(env, binary, label, artifacts):
 
 def leg_env(env, state, **extra):
     local = {key: value for key, value in env.items()
-             if key not in ("LIBGL_ALWAYS_SOFTWARE", GUARD, "AGTERM_DISABLE_GL_FALLBACK", "LD_PRELOAD")
+             if key not in ("LIBGL_ALWAYS_SOFTWARE", GUARD, "AGTERM_DISABLE_GL_FALLBACK", "AGTERM_DISABLE_EGL_COMPAT",
+                            "LD_PRELOAD", "AGTERM_ATSPI_SURFACE_FAILURE", "WAYLAND_SOCKET")
              and not key.startswith("AGTERM_ORIG_")}
     (state / "settings.json").write_text(json.dumps({"restoreMode": "none", "closeGraceUndoEnabled": False}))
     local.update(AGTERM_STATE_DIR=str(state), AGTERM_CONTROL_SOCKET=str(state / "agterm.sock"), **extra)
     return local
+
+
+def realized_session(env, window=None):
+    try:
+        window = window or next((w["id"] for w in window_list(env) if w["open"]), None)
+        if window:
+            return next((s for s in window_sessions(env, window) if s.get("realized")), None)
+    except subprocess.CalledProcessError:
+        pass  # The control listener may still be starting.
+    return None
 
 
 def verify_recovers_through_launcher(env, artifacts):
@@ -59,18 +72,46 @@ def verify_recovers_through_launcher(env, artifacts):
         payload = state / "payload"
         launcher = make_debug_payload(payload, env["AGTERM_GHOSTTY_RESOURCES"])
         (payload / "share/agterm/RENDERER").write_text("default\n")
-        local = leg_env(env, state, AGTERM_ATSPI_SURFACE_FAILURE="gl-context-hardware:main")
-        process, log = start(local, launcher, "recover", artifacts)
+        local = leg_env(env, state)
+        seed, seed_log = start(local, launcher, "healthy-default", artifacts)
+        try:
+            wait_for(lambda: realized_session(local), "baseline default-renderer pane never realized")
+            assert GUARD not in proc_environ(seed.pid), "healthy startup used the fallback"
+            assert RELAUNCH_LINE not in seed_log(), "healthy startup attempted a fallback"
+            original_ids = {w["id"] for w in window_list(local)}
+        finally:
+            stop(seed)
+        config = state / "config"
+        config.mkdir(exist_ok=True)
+        hook = state / "launch.jsonl"
+        starts = state / "hook-starts"
+        (config / "hooks.conf").write_text(
+            f"on app.launched echo start >> {shlex.quote(str(starts))}; cat >> {shlex.quote(str(hook))}\n")
+        (state / "launch-cwd").mkdir()
+        local["AGTERM_ATSPI_SURFACE_FAILURE"] = "gl-version-hardware:main"
+        inherited = state / "inherited-fd"
+        inherited.touch()
+        with inherited.open() as handle:
+            fd = handle.fileno()
+            process, log = start(local, launcher, "recover", artifacts,
+                                 arguments=("--working-directory=" + str(state / "launch-cwd"),), pass_fds=(fd,))
         try:
             wait_for(lambda: proc_environ(process.pid).get(GUARD) == "1", "default-renderer GL failure did not relaunch")
             app_env = proc_environ(process.pid)
             assert app_env.get("LIBGL_ALWAYS_SOFTWARE") == "1", app_env.get("LIBGL_ALWAYS_SOFTWARE")
             assert "libagterm-egl-compat.so" in Path(f"/proc/{process.pid}/maps").read_text(), \
                 "the relaunch dropped the launcher's EGL shim"
+            assert (Path(f"/proc/{process.pid}/fd/{fd}").resolve() != inherited), "an inherited fd survived exec"
             wait_for(lambda: visible(process.pid, NOTICE), "software-rendering notice was not shown")
             assert not visible(process.pid, OVERLAY), "the relaunched image still showed the GL-error overlay"
-            window = wait_for(lambda: next((w["id"] for w in window_list(local) if w["open"]), None),
-                              "relaunched window missing")
+            new_windows = {w["id"] for w in window_list(local)} - original_ids
+            assert len(new_windows) == 1, f"cold launch persisted {len(new_windows)} windows"
+            window = new_windows.pop()
+            session = wait_for(lambda: realized_session(local, window), "the launcher window's pane never realized")
+            assert session["cwd"] == str(state / "launch-cwd"), session
+            wait_for(lambda: hook.exists() and hook.read_text().endswith("\n"), "app.launched hook lost its payload")
+            events = [json.loads(line) for line in hook.read_text().splitlines()]
+            assert [event["kind"] for event in events] == ["app.launched"], events
             output = state / "probe.json"
             probe = state / "probe.py"
             probe.write_text(PROBE)
@@ -87,7 +128,10 @@ def verify_recovers_through_launcher(env, artifacts):
             assert child == {"LIBGL_ALWAYS_SOFTWARE": None, GUARD: None}, child
             lines = log()
             assert lines.count(RELAUNCH_LINE) == 1, lines
-            print("OK: default-renderer GL failure relaunched once in software rendering with a notice", flush=True)
+            version = "agterm: startup desktop OpenGL check failed: OpenGL 4.3 is required (4.2 available)"
+            assert version in lines and lines.index(version) < lines.index(RELAUNCH_LINE), lines
+            assert starts.read_text().splitlines() == ["start"], "app.launched hook ran more than once"
+            print("OK: GL 4.2 relaunched once, preserving one launcher window and one complete app.launched event", flush=True)
         finally:
             stop(process)
 
@@ -97,7 +141,8 @@ def verify_overlay_without_relaunch(env, artifacts, label, failure, expect_relau
         local = leg_env(env, Path(temporary), AGTERM_ATSPI_SURFACE_FAILURE=failure, **extra)
         process, log = start(local, BIN, label, artifacts)
         try:
-            wait_for(lambda: visible(process.pid, OVERLAY), f"{label}: GL-error overlay missing")
+            overlay = wait_for(lambda: named_prefix(find_app(process.pid), OVERLAY), f"{label}: GL-error overlay missing")
+            assert "share/agterm/RENDERER" in overlay.get_name(), overlay.get_name()
             assert process.poll() is None, f"{label}: app exited"
             lines = log()
             assert lines.count(RELAUNCH_LINE) == expect_relaunches, (label, lines)
@@ -107,10 +152,54 @@ def verify_overlay_without_relaunch(env, artifacts, label, failure, expect_relau
             stop(process)
 
 
+def control_socket_flags(pid, path):
+    rows = Path("/proc/net/unix").read_text().splitlines()
+    inodes = {columns[6] for columns in map(str.split, rows) if len(columns) == 8 and columns[7] == path}
+    sockets = {f"socket:[{inode}]" for inode in inodes}
+    flags = []
+    for fd in Path(f"/proc/{pid}/fd").iterdir():
+        try:
+            if os.readlink(fd) not in sockets:
+                continue
+            info = (fd.parent.parent / "fdinfo" / fd.name).read_text()
+            flags.append(int(next(line.split()[1] for line in info.splitlines() if line.startswith("flags:")), 8))
+        except FileNotFoundError:
+            continue  # Unrelated descriptors can close during the scan.
+    return flags
+
+
+def verify_late_failure(env, artifacts):
+    with tempfile.TemporaryDirectory(prefix="glfb-", dir="/tmp") as temporary:
+        local = leg_env(env, Path(temporary), AGTERM_ATSPI_SURFACE_FAILURE="gl-context:quick")
+        process, log = start(local, BIN, "late", artifacts)
+        try:
+            wait_for(lambda: realized_session(local), "main pane must be working before the quick-terminal failure")
+            assert "LIBGL_ALWAYS_SOFTWARE" not in proc_environ(process.pid), "late test inherited Mesa override"
+            assert GUARD not in proc_environ(process.pid), "late test already used fallback"
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+                connection.connect(local["AGTERM_CONTROL_SOCKET"])
+
+                def server_flags():
+                    flags = control_socket_flags(process.pid, local["AGTERM_CONTROL_SOCKET"])
+                    return flags if len(flags) == 2 else None
+
+                flags = wait_for(server_flags, "control listener and accepted connection must both be open", timeout=3)
+                assert all(flag & os.O_CLOEXEC for flag in flags), f"control fd missing close-on-exec: {flags}"
+            control_json(local, "quick", "show", "--json")
+            wait_for(lambda: visible(process.pid, OVERLAY), "late GL-context failure did not use the OpenGL notice")
+            assert not visible(process.pid, "Quick terminal failed to start."), "late failure used the generic notice"
+            assert realized_session(local), "main pane stopped working after the quick-terminal failure"
+            assert GUARD not in proc_environ(process.pid) and RELAUNCH_LINE not in log(), "late failure attempted an exec"
+            print("OK: working main pane survived late GL failure with zero execs", flush=True)
+        finally:
+            stop(process)
+
+
 def verify_gl_software_fallback(env):
     artifacts = Path(os.environ.get("AGTERM_UI_ARTIFACT_DIR", env["AGTERM_STATE_DIR"])) / "gl-fallback"
     artifacts.mkdir(parents=True, exist_ok=True)
     verify_recovers_through_launcher(env, artifacts)
+    verify_late_failure(env, artifacts)
     # A failure that software rendering does not cure stops after exactly one relaunch.
     verify_overlay_without_relaunch(env, artifacts, "no-loop", "gl-context:main", 1)
     verify_overlay_without_relaunch(env, artifacts, "disabled", "gl-context-hardware:main", 0,

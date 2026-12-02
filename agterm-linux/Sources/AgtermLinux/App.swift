@@ -16,7 +16,7 @@ import agtermCore
 let gdkEnvironment = LinuxGdkPolicy.PreLaunchEnvironment(
     gtkMajor: Int(gtk_get_major_version()),
     gtkMinor: Int(gtk_get_minor_version()),
-    environment: ProcessInfo.processInfo.environment)
+    environment: preLaunchProcessEnvironment)
 
 @main
 struct AgtermApp {
@@ -26,7 +26,6 @@ struct AgtermApp {
         // it. Anything that opens a display above here turns the assignment into a silent no-op. The two
         // version getters inside `gdkEnvironment` are the only GTK calls allowed above the `setenv`: they
         // report the linked library's version, initializing nothing.
-        _ = preLaunchProcessEnvironment   // snapshot for the software-rendering relaunch, before any setenv
         for assignment in gdkEnvironment.assignments {
             let applied = setenv(assignment.name, assignment.value, 1) == 0
             let line = LinuxGdkPolicy.assignmentLogLine(assignment, applied: applied)
@@ -91,7 +90,16 @@ private let onCommandLine: @MainActor @convention(c) (OpaquePointer?, OpaquePoin
         argv[index].map { String(cString: $0) }
     }
 
-    switch LinuxApplicationInvocation.parse(arguments: arguments) {
+    let invocation = LinuxApplicationInvocation.parse(arguments: arguments)
+    if gLibrary == nil, g_application_command_line_get_is_remote(cmd) == 0 {
+        // Only this primary's local argv can be replayed. Probe before activation touches persisted
+        // windows, restores panes or emits app.launched.
+        switch invocation {
+        case .activate, .open, .desktopAction, .terminal: LinuxStartupGL.check()
+        case .invalid: break
+        }
+    }
+    switch invocation {
     case .activate:
         g_application_activate(GAPP(app))
     case .open(let paths):

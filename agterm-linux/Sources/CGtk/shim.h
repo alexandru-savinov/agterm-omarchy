@@ -3,7 +3,10 @@
 #include <pango/pangocairo.h>
 #include <glib-unix.h>
 #include <epoxy/gl.h>
+#include <limits.h>
+#include <linux/close_range.h>
 #include <stdio.h>
+#include <sys/syscall.h>
 #include "ghostty.h"
 #include "linux_socket_diag.h"
 
@@ -18,6 +21,25 @@ agterm_get_current_gl_version(GLint *major, GLint *minor)
 {
     const char *version = (const char *) glGetString(GL_VERSION);
     return version != NULL && sscanf(version, "%d.%d", major, minor) == 2;
+}
+
+static inline const char *
+agterm_get_current_gl_renderer(void)
+{
+    return (const char *) glGetString(GL_RENDERER);
+}
+
+static inline int
+agterm_mark_extra_fds_cloexec(void)
+{
+    return (int) syscall(SYS_close_range, 3U, UINT_MAX, CLOSE_RANGE_CLOEXEC);
+}
+
+// accept4's declaration depends on glibc feature macros which Swift's Clang import need not set.
+static inline int
+agterm_accept_cloexec(int fd)
+{
+    return (int) syscall(SYS_accept4, fd, NULL, NULL, SOCK_CLOEXEC);
 }
 
 static inline gboolean
