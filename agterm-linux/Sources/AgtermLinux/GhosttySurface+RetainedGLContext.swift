@@ -1,6 +1,7 @@
 // `.claude/rules/libghostty.md` owns this contract.
 import CGtk
 import Foundation
+import Glibc
 
 struct GhosttySurfaceQuarantineRecord: @unchecked Sendable {
     let wrapper: GhosttySurface
@@ -15,13 +16,63 @@ private func logRetainedGL(_ line: String) {
 
 let gSurfaceQuarantine = LinuxSurfaceQuarantine<GhosttySurfaceQuarantineRecord>(log: logRetainedGL)
 
+private enum GLGateEvent: Int32 {
+    case begin = 0
+    case passed = 1
+    case rejected = 2
+}
+
+// Only the teardown test's preload shim exports this symbol.
+private typealias GLGateTrace = @convention(c) (Int32) -> Void
+private let traceGLGate = dlsym(nil, "agterm_trace_gl_gate").map { unsafeBitCast($0, to: GLGateTrace.self) }
+
 extension GhosttySurface: LinuxEngineSurfaceOwner {
-    /// The ref covers exactly this creation. A re-realize never replaces it: old objects must not be drawn in a new context.
-    func newSurfaceRetainingGLContext(_ app: ghostty_app_t, _ config: inout ghostty_surface_config_s) -> ghostty_surface_t? {
-        guard let owner = gtk_gl_area_get_context(GLA(glArea)) else {
-            logRetainedGL("agterm: GLArea has no GL context; surface not created")
-            return nil
+    /// Run on each creation, including a paced spawn that resumes after GtkGLArea's realize signal.
+    func prepareGLContext(readVersion: (OpaquePointer) -> (Int32, Int32)?) -> OpaquePointer? {
+        traceGLGate?(GLGateEvent.begin.rawValue)
+        let (owner, failure) = checkGLContext(readVersion: readVersion)
+        traceGLGate?((owner == nil ? GLGateEvent.rejected : .passed).rawValue)
+        if owner == nil { reportGLContextFailure(message: failure) }
+        return owner
+    }
+
+    private func checkGLContext(readVersion: (OpaquePointer) -> (Int32, Int32)?) -> (OpaquePointer?, String?) {
+        let area = GLA(glArea)
+        if let error = gtk_gl_area_get_error(area) {
+            return (nil, error.pointee.message.map { String(cString: $0) })
         }
+        let owner = gtk_gl_area_get_context(area)
+        if let owner, gdk_display_is_closed(gdk_gl_context_get_display(owner)) != 0 {
+            return (nil, "GtkGLArea's display is closed")
+        }
+        let prior = gdk_gl_context_get_current()
+        if let prior { g_object_ref(RAW(prior)) }
+        defer { if let prior { g_object_unref(RAW(prior)) } }
+        if owner != nil { gtk_gl_area_make_current(area) }
+        if let failure = LinuxSurfaceGLContext.failure(owner: owner, current: gdk_gl_context_get_current(),
+                                                       readVersion: readVersion) {
+            if owner != nil {
+                if let prior { gdk_gl_context_make_current(prior) } else { gdk_gl_context_clear_current() }
+            }
+            return (nil, failure)
+        }
+        return (owner, nil)
+    }
+
+    func reportGLContextFailure(message: String?) {
+        logRetainedGL(LinuxGdkPolicy.glContextErrorLine(message: message))
+        guard let controller else {
+            showSurfaceFailure(.glContext)
+            return
+        }
+        // The window's content may still be under construction at realize time.
+        runOnMain { [weak controller] in MainActor.assumeIsolated { controller?.showGLError() } }
+    }
+
+    /// The ref covers exactly this creation. A re-realize never replaces it: old objects must not be drawn in a new context.
+    func newSurfaceRetainingGLContext(
+        _ app: ghostty_app_t, _ config: inout ghostty_surface_config_s, owner: OpaquePointer
+    ) -> ghostty_surface_t? {
         g_object_ref(RAW(owner))
         let unsets = configurationStorage?.environmentUnsets
         guard let created = ghostty_surface_new_with_env_unset(app, &config, unsets?.baseAddress,
@@ -75,6 +126,14 @@ extension GhosttySurface: LinuxEngineSurfaceOwner {
     func dischargeEngineSurface() {
         if let surface { freeEngineSurface(surface) }
     }
+}
+
+func readDesktopGLVersion(_ owner: OpaquePointer) -> (Int32, Int32)? {
+    guard gdk_gl_context_get_api(owner) == GDK_GL_API_GL else { return nil }
+    var major: Int32 = 0
+    var minor: Int32 = 0
+    guard agterm_get_current_gl_version(&major, &minor) != 0 else { return nil }
+    return (major, minor)
 }
 
 /// The `destroy` signal, GTK's last hold on the wrapper.

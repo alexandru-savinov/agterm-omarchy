@@ -363,6 +363,9 @@ See the [Omarchy terminal manual at `fa3c8332`](https://github.com/omacom/omarch
 
 ## Rendering
 
+The Omarchy build requires desktop OpenGL 4.3 or newer for terminal rendering.
+When the current context is too old, agterm shows the OpenGL notice and logs the detected version.
+
 On Mesa 26.3.1 with affected GTK builds, the packaged launcher retries GTK's failed
 EGL window-config query for desktop OpenGL. To check whether the system GTK or Mesa
 fix works, start a fresh app process with the compatibility retry disabled:
