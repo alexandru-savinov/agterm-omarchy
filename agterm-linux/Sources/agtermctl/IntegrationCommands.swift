@@ -6,7 +6,7 @@ import agtermCore
 struct Integration: ParsableCommand {
     static let configuration = CommandConfiguration(
         abstract: "Manage local agterm integrations (no running app required).",
-        subcommands: [Status.self, Install.self, Uninstall.self, Omarchy.self]
+        subcommands: [Status.self, Install.self, Uninstall.self, OpenCode.self, Omarchy.self]
     )
 
     struct Omarchy: ParsableCommand {
@@ -51,6 +51,31 @@ struct Integration: ParsableCommand {
         }
     }
 
+    struct OpenCode: ParsableCommand {
+        static let configuration = CommandConfiguration(
+            commandName: "opencode", abstract: "Manage the OpenCode hook installation preference."
+        )
+
+        enum Action: String, ExpressibleByArgument {
+            case enable
+        }
+
+        @Argument(help: "Use enable to clear the OpenCode hook opt-out.")
+        var action: Action
+
+        @Flag(name: .long, help: "Preview the preference change.")
+        var dryRun = false
+
+        @Flag(name: .long, help: "Print the plan or result as JSON.")
+        var json = false
+
+        func run() throws {
+            let service = IntegrationService()
+            let plan = try service.planOpenCodePreference(skip: false)
+            try runIntegrationPlan(plan, service: service, dryRun: dryRun, json: json)
+        }
+    }
+
     struct Status: ParsableCommand {
         static let configuration = CommandConfiguration(abstract: "Show CLI, hooks, and skill status.")
 
@@ -69,12 +94,12 @@ struct Integration: ParsableCommand {
             for item in snapshot.items {
                 let path = item.path.map { " (\($0))" } ?? ""
                 let label: String
-                switch (item.agentInstalled, item.state) {
-                case (false?, _): label = "Not installed"
-                case (true?, .installed): label = "Installed, hooks current"
-                case (true?, .notInstalled): label = "Installed, hooks missing"
-                case (true?, _): label = "Installed, hooks \(item.state.label.lowercased())"
-                case (nil, _): label = item.state.label
+                switch (item.kind, item.agentInstalled, item.state) {
+                case (.opencodePlugin, _, _), (_, nil, _): label = item.state.label
+                case (_, false?, _): label = "Not installed"
+                case (_, true?, .installed): label = "Installed, hooks current"
+                case (_, true?, .notInstalled): label = "Installed, hooks missing"
+                case (_, true?, _): label = "Installed, hooks \(item.state.label.lowercased())"
                 }
                 print("\(item.kind.title): \(label)\(path)")
                 if !item.detail.isEmpty { print("  \(item.detail)") }
@@ -95,7 +120,7 @@ struct Integration: ParsableCommand {
 
         @OptionGroup var keymap: KeymapProfileOptions
 
-        @Option(name: .long, help: "Choose the OpenCode plugin major when detection is unavailable: v1, v2, or skip.")
+        @Option(name: .long, help: "Use v1 or v2 when detection is unavailable, or skip to opt out of future OpenCode hook installs.")
         var opencodeVersion: String?
 
         @Flag(name: .long, help: "Preview changes without writing files or running version detection.")

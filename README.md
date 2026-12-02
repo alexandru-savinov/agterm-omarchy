@@ -62,6 +62,7 @@ Remove it from the same directory with `agterm-release/agterm-omarchy/scripts/in
 Run `agtermctl integration install hooks` as your desktop user to activate status hooks for the installed
 Claude Code, Codex, Pi, and OpenCode agents in one step.
 Use `--only` to activate or remove an individual agent's hooks.
+Pass `--opencode-version skip` to opt out of OpenCode hooks on future installs.
 See [Agent status hooks](packaging/linux/omarchy.md#agent-status-hooks).
 
 If the window stays blank or agterm reports an EGL or OpenGL error, try software rendering.
