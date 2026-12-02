@@ -7,11 +7,31 @@ import contextlib
 import importlib.util
 import io
 from pathlib import Path
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 SPEC = importlib.util.spec_from_file_location("default_renderer", Path(__file__).resolve().parent / "default-renderer.py")
 scenario = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(scenario)
+
+
+class DefaultRendererTests(unittest.TestCase):
+    def default_renderer(self, environ):
+        runner = scenario.Scenario(SimpleNamespace(mutation="none"))
+        runner.app = SimpleNamespace(pid=123)
+        with patch.object(runner, "running_is", return_value="test-binary"), \
+                patch.object(Path, "read_bytes", return_value=environ), \
+                patch.object(Path, "read_text", return_value=""):
+            return runner.default_renderer("to")
+
+    def test_guard_must_be_absent_even_without_a_mesa_override(self):
+        for value in (b"1", b"", b"0"):
+            with self.subTest(value=value), self.assertRaisesRegex(scenario.Failed, "AGTERM_GL_SOFTWARE_FALLBACK"):
+                self.default_renderer(b"PATH=/usr/bin\0AGTERM_GL_SOFTWARE_FALLBACK=" + value + b"\0")
+
+    def test_reports_absent_guard(self):
+        self.assertIn("AGTERM_GL_SOFTWARE_FALLBACK=unset", self.default_renderer(b"PATH=/usr/bin\0"))
 
 
 class VerdictTests(unittest.TestCase):
