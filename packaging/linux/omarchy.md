@@ -26,6 +26,8 @@ candidate, and keep that identity with the resulting archive and test records.
 The inherited upstream `master` / `linux-port` names are not this fork's normal clone route.
 Prebuilt archives are on [this fork's releases](https://github.com/alexandru-savinov/agterm-omarchy/releases);
 the [README](../../README.md#install) shows how to verify and install one.
+The archives use host GTK4, libadwaita, WebKitGTK 6.0 (`webkitgtk-6.0` on Omarchy and Arch), and libcurl.
+The installer also needs Python 3.
 The source Linux fork's DEB/RPM releases are separate builds, not Omarchy artifacts from this checkout.
 
 Run setup as the desktop user.
@@ -60,7 +62,13 @@ The personal installer places the complete runtime under `~/.local/lib/agterm`, 
 `~/.local/bin`, and an **agterm** launcher in the desktop application menu.
 The installer builds Release; `--no-build` uses the checkout's existing `.build/release` products,
 and `--payload DIR` installs an extracted archive directory (such as `agterm-stage/`) without building.
-An incomplete payload is rejected before replacement.
+Before replacing a payload or writing a launcher, the installer rejects an incomplete payload
+or one with shared library or loader errors.
+It reports the loader errors and names Omarchy/Arch packages for missing libraries when known.
+`ldd` may execute code from the payload.
+Use `--payload` only with trusted archives and follow the [README verification steps](../../README.md#install)
+for `SHA256SUMS` and the build attestation first.
+If `ldd` is unavailable, the installer warns and continues.
 Failed or interrupted upgrades restore the previous payload and managed launcher/icon files; if restoration fails, the installer reports the retained recovery directory.
 Use `--prefix /another/prefix` (or `PREFIX=/another/prefix`) on the install command for another destination;
 the installer warns when that prefix's `share/` is not on the XDG data path, where launchers look.

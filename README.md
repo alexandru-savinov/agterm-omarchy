@@ -48,7 +48,12 @@ The block runs in a subshell with `set -eu`, so a failed checksum or attestation
 )
 ```
 
-The archive needs GTK4, libadwaita, WebKitGTK 6 and platform system libraries; the installer needs `python3`.
+The archive uses the host's GTK4, libadwaita, WebKitGTK 6.0, libcurl, and other system libraries.
+On Omarchy or Arch, install the main dependencies with `sudo pacman -S --needed gtk4 libadwaita webkitgtk-6.0 curl python`.
+The installer checks the staged binaries for missing shared libraries and loader errors before adding the launcher.
+`ldd` may execute code from the payload.
+Use `--payload` only with trusted archives and verify `SHA256SUMS` and the build attestation first, as shown above.
+If `ldd` is unavailable, it warns and continues.
 The installer puts the runtime under `~/.local/lib/agterm`, commands under `~/.local/bin`,
 and an **agterm** entry in the application launcher.
 It does not change your Hyprland configuration or default terminal.
