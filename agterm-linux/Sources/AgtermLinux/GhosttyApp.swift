@@ -32,7 +32,8 @@ final class GhosttyApp: @unchecked Sendable {
     private let tickLock = NSLock()
     private var tickScheduled = false
     private var resolvedResources: String?
-    private let generatedFiles = Result { try GhosttyGeneratedConfigStorage() }
+    // initializeRuntime() runs before the renderer probe. Create files only once a config is needed.
+    @MainActor private var generatedFiles: Result<GhosttyGeneratedConfigStorage, Error>?
     private var isShutDown = false
 
     var currentThemeBackgroundHex: String?
@@ -108,7 +109,7 @@ final class GhosttyApp: @unchecked Sendable {
             self.app = nil
             ghostty_app_free(app)
         }
-        if case .success(let storage) = generatedFiles {
+        if case .success(let storage)? = generatedFiles {
             do { try storage.cleanup() } catch { Self.reportConfigFailure(error) }
         }
     }
@@ -138,7 +139,9 @@ final class GhosttyApp: @unchecked Sendable {
         var ready = false
         defer { if !ready { ghostty_config_free(cfg) } }
         do {
-            let storage = try generatedFiles.get()
+            let files = generatedFiles ?? Result { try GhosttyGeneratedConfigStorage() }
+            generatedFiles = files
+            let storage = try files.get()
             let term = GhosttyResourceResolver.terminalName(resolvedResources: resolvedResources)
             let preference = OmarchyThemePreference()
             let follow = preference.load()

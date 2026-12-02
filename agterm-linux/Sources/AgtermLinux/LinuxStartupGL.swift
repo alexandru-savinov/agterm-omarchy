@@ -15,6 +15,12 @@ import Glibc
     }
 
     private static func probe() -> String? {
+        // The managed app probes before GTK's GApplication startup signal. A headless invocation
+        // can still reach an existing primary through normal command-line forwarding.
+        guard gtk_init_check() != 0, gdk_display_get_default() != nil else { return nil }
+        #if DEBUG
+        if preLaunchProcessEnvironment["AGTERM_ATSPI_STOP_STARTUP_GL"] == "1" { _ = raise(SIGSTOP) }
+        #endif
         let prior = gdk_gl_context_get_current()
         if let prior { g_object_ref(RAW(prior)) }
         let window = OpaquePointer(gtk_window_new())

@@ -39,14 +39,21 @@ struct AgtermApp {
             setenv(DebugStateDirectory.environmentKey, state, 1)
         }
         #endif
-        if case .terminal(let launch) = LinuxApplicationInvocation.parse(arguments: Array(CommandLine.arguments.dropFirst())),
-           launch.isEphemeral {
+        let invocation = LinuxApplicationInvocation.parse(arguments: Array(CommandLine.arguments.dropFirst()))
+        if case .terminal(let launch) = invocation, launch.isEphemeral {
             exit(runEphemeralTerminal(launch))
         }
         // Both resource environment writes and libghostty's locale setup must finish before GTK
         // starts worker threads that read the process environment.
         GhosttyApp.shared.initializeRuntime()
         LinuxLaunchTrace.mark("runtime ready")
+        // A renderer retry only replays our own argv. Finish the probe before GApplication
+        // can accept another process's command line on the session bus.
+        switch invocation {
+        case .activate, .open, .desktopAction, .terminal: LinuxStartupGL.check()
+        case .invalid: break
+        }
+
         // AGTERM_APP_ID overrides the GApplication id so a dev/test instance registers separately on
         // the session bus and runs ALONGSIDE a deployed one (the Linux analogue of the macOS .debug
         // bundle id) instead of forwarding its launch to the running instance.
@@ -90,16 +97,7 @@ private let onCommandLine: @MainActor @convention(c) (OpaquePointer?, OpaquePoin
         argv[index].map { String(cString: $0) }
     }
 
-    let invocation = LinuxApplicationInvocation.parse(arguments: arguments)
-    if gLibrary == nil, g_application_command_line_get_is_remote(cmd) == 0 {
-        // Only this primary's local argv can be replayed. Probe before activation touches persisted
-        // windows, restores panes or emits app.launched.
-        switch invocation {
-        case .activate, .open, .desktopAction, .terminal: LinuxStartupGL.check()
-        case .invalid: break
-        }
-    }
-    switch invocation {
+    switch LinuxApplicationInvocation.parse(arguments: arguments) {
     case .activate:
         g_application_activate(GAPP(app))
     case .open(let paths):
@@ -218,6 +216,12 @@ private let onOpen: @MainActor @convention(c) (OpaquePointer?, UnsafeMutablePoin
         let id = gLibrary.frontmostWindowID ?? gLibrary.windows.first?.id
         if let id, let ctl = gWindows[id] { gtk_window_present(WIN(ctl.windowPointer)) }
         return
+    }
+    // A caller without a display may still forward to the primary. If it wins registration,
+    // stop before building any UI, even on GTK versions that cache a failed initialization.
+    guard gdk_display_get_default() != nil else {
+        FileHandle.standardError.write(Data("agterm: failed to open a display\n".utf8))
+        exit(1)
     }
     gApp = app
     LinuxLaunchTrace.mark("activation begin")
