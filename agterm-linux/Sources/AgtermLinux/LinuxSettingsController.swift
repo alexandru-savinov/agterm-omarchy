@@ -99,6 +99,7 @@ extension AppController {
         try? linuxSettingsStore().save(settings)
     }
     func setConfirmCloseSession(_ enabled: Bool) { persist(\.confirmCloseSession, enabled ? true : nil) }
+    func setConfirmQuit(_ enabled: Bool) { persist(\.confirmQuit, enabled ? nil : false) }
     func setCloseGraceUndo(_ enabled: Bool) { persist(\.closeGraceUndoEnabled, enabled ? nil : false) }
     func setNotificationsEnabled(_ enabled: Bool) { persist(\.notificationsEnabled, enabled ? nil : false) }
 
@@ -335,6 +336,13 @@ extension AppController {
         for controller in gWindows.values { controller.applySidebarThemeColor() }
     }
 
+    func setCornerStyleAtIndex(_ index: Int) {
+        let styles = CornerStyle.allCases
+        guard styles.indices.contains(index) else { return }
+        persist(\.cornerStyle, styles[index] == .rounded ? nil : styles[index].rawValue)
+        for controller in gWindows.values { controller.applySidebarThemeColor() }
+    }
+
     func setSidebarFontSize(_ value: Double) {
         let size = AppSettings.clampSidebarFontSize(value)
         persist(\.sidebarFontSize, size == AppSettings.defaultSidebarFontSize ? nil : size)
@@ -462,6 +470,7 @@ extension AppController {
         settings.sidebarBackgroundShift = nil
         settings.sidebarFontSize = nil
         settings.sidebarDensity = nil
+        settings.cornerStyle = nil
         settings.interfaceFontSize = nil
         settings.inactivePaneMuteStrength = nil
         settings.quickTerminalSizePercent = nil

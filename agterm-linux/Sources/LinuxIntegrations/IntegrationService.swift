@@ -20,7 +20,7 @@ public struct IntegrationService: Sendable {
         }
         return IntegrationSnapshot(items: [
             cliStatus(), claudeHooksStatus(), codexHooksStatus(), piHooksStatus(),
-            opencodePluginStatus(), skillStatus(),
+            opencodePluginStatus(), copilotHooksStatus(), agyHooksStatus(), skillStatus(),
         ])
     }
 

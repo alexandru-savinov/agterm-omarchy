@@ -150,6 +150,7 @@ extension AppController {
         let session: @MainActor @Sendable (ZmxPaneClaim) -> Session? = { claim in
             gWindows[claim.windowID]?.store.session(withID: claim.sessionID)
         }
+<<<<<<< HEAD
         return ZmxKillStage.stage(client: client, daemon: row.daemon,
                                   target: ZmxKillTarget(claim: claim, in: session(claim)),
                                   session: session) { role, surface in
@@ -160,6 +161,18 @@ extension AppController {
                 controller.closePrimaryPane(claim.sessionID, alreadyFinalized: claim.paneIdentity)
             } else {
                 controller.closeSplitPane(claim.sessionID, alreadyFinalized: claim.paneIdentity)
+=======
+        if let controller = gWindows[claim.windowID],
+           let session = controller.store.session(withID: claim.sessionID) {
+            let surface = (claim.pane == .left ? session.surface : session.splitSurface) as? GhosttySurface
+            if surface == nil { controller.store.daemonKilled(claim.paneIdentity) }
+            if surface?.backedByZmx == true, surface?.claimProcessExit() == true {
+                if claim.pane == .left {
+                    controller.closePrimaryPane(claim.sessionID, alreadyFinalized: claim.paneIdentity)
+                } else {
+                    controller.closeSplitPane(claim.sessionID, alreadyFinalized: claim.paneIdentity)
+                }
+>>>>>>> b1445afbaf70e3d22ecabf3311f29e69f6cdcd2d
             }
         }
     }

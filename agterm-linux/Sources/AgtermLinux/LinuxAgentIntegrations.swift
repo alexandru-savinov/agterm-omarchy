@@ -24,10 +24,19 @@ extension AppController {
         adw_preferences_page_add(cast(page), cast(cli))
 
         let hooks = preferencesGroup("Agent Status Hooks")
+<<<<<<< HEAD
         addIntegrationRow(.claudeHooks, action: .hooks, to: hooks)
         addIntegrationRow(.codexHooks, action: .hooks, to: hooks)
         addIntegrationRow(.piHooks, action: .hooks, to: hooks)
         addIntegrationRow(.opencodePlugin, action: .hooks, to: hooks)
+=======
+        addIntegrationRow(.claudeHooks, plan: .hooks, to: hooks)
+        addIntegrationRow(.codexHooks, plan: .hooks, to: hooks)
+        addIntegrationRow(.piHooks, plan: .hooks, to: hooks)
+        addIntegrationRow(.opencodePlugin, plan: .hooks, to: hooks)
+        addIntegrationRow(.copilotHooks, plan: .hooks, to: hooks)
+        addIntegrationRow(.agyHooks, plan: .hooks, to: hooks)
+>>>>>>> b1445afbaf70e3d22ecabf3311f29e69f6cdcd2d
         adw_preferences_page_add(cast(page), cast(hooks))
 
         let skill = preferencesGroup("Agent Skill")

@@ -268,6 +268,9 @@ private let onOpen: @MainActor @convention(c) (OpaquePointer?, UnsafeMutablePoin
             ).runningNames
         },
         launchPaneDrop: { identities in identities.forEach(gSpawnRegistry.pacer.discard) },
+        daemonProbe: restoreDecision.active == .live ? zmxClient.map { client in
+            { LinuxZmxDaemonForeground.probe(directory: client.socketDirectory, pane: $0) }
+        } : nil,
         defaultSessionCwd: ConfigPaths.defaultNewSessionCwd(),
         flaggedLayout: currentSettings.effectiveFlaggedViewLayout
     )
@@ -393,11 +396,15 @@ private let onShutdown: @MainActor @convention(c) (OpaquePointer?, gpointer?) ->
         gControlServer.shutdownOverlayJobs()
         gControlServer.shutdownPageStreams()
         gControlServer.stop()
+<<<<<<< HEAD
         // GApplication quit (including SIGTERM) bypasses close-request. Reuse the existing surface and
         // deferred-job teardown while widgets are still valid; isTerminating preserves the saved windows.
         for controller in Array(gWindows.values) { controller.windowWillClose() }
         // Config paths can be replayed by libghostty until BOTH surfaces and the app have been freed.
         GhosttyApp.shared.shutdown()
+=======
+        LinuxSurfaceRetirement.shared.drainForQuit()
+>>>>>>> b1445afbaf70e3d22ecabf3311f29e69f6cdcd2d
     }
 }
 
@@ -427,6 +434,7 @@ let appCSS = """
     .agterm-session-row-content { padding-right: 6px; }
     .agterm-companion-disclosure { min-width: 0; min-height: 0; padding: 0; }
     \(LinuxSidebarPolicy.sidebarRenameCSS)
+    \(LinuxPaneCard.css)
     """
 
 /// Install the app-wide CSS once, at the application priority so it layers over the theme without

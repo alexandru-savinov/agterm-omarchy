@@ -198,6 +198,14 @@ public final class AppStore {
     /// remoteTextDeadline is how long a text page action waits for the presenter's result.
     @ObservationIgnored public var remoteTextDeadline = PresentationPageResult.deadline
     @ObservationIgnored let paneFinalizer: (([UUID]) -> Void)?
+    /// heldElsewhere reports what the library's other windows hold of this one's panes; nil outside a library.
+    @ObservationIgnored var heldElsewhere: (() -> HeldElsewhere)?
+    /// daemonProbe reports a pane's Live daemon from the kernel. The app sets it only for a Live launch; without it
+    /// a pane with no realized surface takes no mail and a hidden split dies with the primary.
+    @ObservationIgnored let daemonProbe: ((UUID) -> DaemonProbe)?
+    /// daemonGenerations holds the leader pid first seen for a Live pane taking mail with no realized surface.
+    /// A different pid later means another daemon took the identity, so the earlier mail is dropped.
+    @ObservationIgnored var daemonGenerations: [UUID: Int32] = [:]
 
     /// Told the pane identities of every session or split leaving the visible model, hard or soft, which
     /// can happen before any view was built for them. The launch spawn pacer discards those keys, or an
@@ -264,6 +272,7 @@ public final class AppStore {
                 controlEventSink: ((ControlEventDraft) -> Void)? = nil,
                 paneFinalizer: (([UUID]) -> Void)?,
                 launchPaneDrop: (([UUID]) -> Void)? = nil,
+                daemonProbe: ((UUID) -> DaemonProbe)? = nil,
                 headless: Bool = false,
                 askRegistry: AskRegistry = .shared) {
         self.headless = headless
@@ -277,6 +286,7 @@ public final class AppStore {
         self.controlEventSink = controlEventSink
         self.paneFinalizer = paneFinalizer
         self.launchPaneDrop = launchPaneDrop
+        self.daemonProbe = daemonProbe
         observePaneFocus()
     }
 
@@ -348,6 +358,7 @@ public final class AppStore {
         "workspace \(namedWorkspaces.count + 1)"
     }
 
+<<<<<<< HEAD
     /// Projects this store's workspace/session model into the control-channel `tree` payload. Foreground
     /// command lookup is supplied by the host because live process inspection is platform-specific.
     /// `paneForeground` takes no default on purpose: the argv-shaped compatibility overload defaults every
@@ -524,6 +535,16 @@ public final class AppStore {
     /// `session.new --no-select` leaves the filter and target alone. `ensureWorkspace(named:revealNewWorkspace:)`
     /// forwards the reveal flag. `collapsed: true` backs `workspace.new --collapsed` and lets
     /// `addSession(select: false)` populate the workspace while it stays collapsed.
+=======
+    /// Creates a workspace and appends it. With `revealNewWorkspace` (the default) and the filter ON, the new
+    /// workspace JOINS the marked set so it is immediately visible — the auto-reveal contract, like
+    /// `addSession`; widening rather than clearing keeps the rest filtered. `false` leaves the filter
+    /// untouched: a background `session.new --no-select` create must not widen the view. `collapsed: true`
+    /// (backing `workspace.new --collapsed`) starts it collapsed against the runtime default of expanded, so
+    /// it can be filled with `addSession(select: false)` unopened. `revealNewWorkspace` also decides
+    /// targeting: true makes this workspace `currentWorkspaceID` for as long as `freshWorkspaceID` holds it,
+    /// false leaves the target where it is. `ensureWorkspace(named:revealNewWorkspace:)` forwards both.
+>>>>>>> b1445afbaf70e3d22ecabf3311f29e69f6cdcd2d
     @discardableResult
     public func addWorkspace(name: String, collapsed: Bool = false, revealNewWorkspace: Bool = true,
                              tint: SidebarTint? = nil) -> Workspace {
