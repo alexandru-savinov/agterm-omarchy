@@ -44,6 +44,9 @@ final class GhosttyApp: @unchecked Sendable {
     @MainActor private var appliedAppearanceSide: LinuxAppearanceSide?
     @MainActor private var lastOmarchyColors: [String] = []
 
+    // The singleton is also used by libghostty callbacks that can run off the GTK main thread.
+    private nonisolated init() {}
+
     /// Process environment and locale initialization must precede GTK's worker threads.
     /// Called once from main(), after the GDK policy assignments and before GTK initializes.
     func initializeRuntime() {
