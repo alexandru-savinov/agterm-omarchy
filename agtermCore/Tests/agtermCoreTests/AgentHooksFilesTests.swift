@@ -329,6 +329,27 @@ struct AgentHooksFilesTests {
         #expect(try read(home, ".copilot/hooks/agterm-status.json") == written)
     }
 
+    @Test func copilotCookbookMigrationPreservesAnOccupiedBackup() throws {
+        let home = try makeHome()
+        let fm = FileManager.default
+        defer { try? fm.removeItem(at: home) }
+        let hooks = home.appendingPathComponent(".copilot/hooks")
+        try fm.createDirectory(at: hooks, withIntermediateDirectories: true)
+        let cookbook = hooks.appendingPathComponent(AgentHooksInstall.Copilot.cookbookFileName)
+        let backup = URL(fileURLWithPath: AgentHooksInstall.backupPath(for: cookbook.path))
+        let recipe = Data(AgentHooksInstallTests.copilotCookbookFile.utf8)
+        let oldBackup = Data("previous cookbook backup\n".utf8)
+        try recipe.write(to: cookbook)
+        try oldBackup.write(to: backup)
+
+        let outcome = try AgentHooksFiles(source: scripts, home: home, toolPath: toolPath).install()
+
+        #expect(outcome.copilot == .cookbookKept)
+        #expect(outcome.isWarning)
+        #expect(try Data(contentsOf: backup) == oldBackup)
+        #expect(try Data(contentsOf: cookbook) == recipe)
+    }
+
     @Test(arguments: [("\"permission_prompt\"", "\"permission_prompt|elicitation_dialog\""),
                       ("agterm-agent-status.sh", "agterm-copilot-status.sh")])
     func copilotHooksKeepAChangedCookbookFile(_ old: String, _ new: String) throws {

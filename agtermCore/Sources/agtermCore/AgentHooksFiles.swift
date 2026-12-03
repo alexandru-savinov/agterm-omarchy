@@ -315,23 +315,28 @@ public struct AgentHooksFiles {
         return removeCopilotCookbookFile(in: hooksDir) ?? result
     }
 
-    // the recipe's file would post every status a second time, past the worker guard; it is removed only while it is the
-    // recipe as published, saved beside it as .bak, which Copilot does not load. nil when there is none, or when a file
-    // by that name runs nothing of agterm's
+    // Move the published recipe aside to avoid duplicate statuses. Copilot does not load .bak files.
+    // An occupied backup leaves the recipe where it is. Return nil when the file does not run agterm hooks.
     private func removeCopilotCookbookFile(in hooksDir: URL) -> CopilotResult? {
         let cookbook = hooksDir.appendingPathComponent(AgentHooksInstall.Copilot.cookbookFileName)
         let text: String?
         do { text = try Self.readExisting(at: cookbook) } catch { return .cookbookKept }
         guard let text, AgentHooksInstall.Copilot.callsAgtermWrapper(text) else { return nil }
         guard AgentHooksInstall.Copilot.isCookbookFile(text) else { return .cookbookKept }
-        do {
-            let mode = AgentHooksInstall.posixMode(ofFile: (Self.symlinkTarget(of: cookbook) ?? cookbook).path)
-            try AgentHooksInstall.writeFile(text, toPath: AgentHooksInstall.backupPath(for: cookbook.path), posixMode: mode)
-            try FileManager.default.removeItem(at: cookbook)
-        } catch {
-            return .cookbookKept
+        let backup = AgentHooksInstall.backupPath(for: cookbook.path)
+        // Use an exclusive rename so another installer cannot create a backup between a check and the move.
+        #if os(Linux)
+        // Swift's Glibc module does not expose renameat2.
+        typealias RenameAt2 = @convention(c) (Int32, UnsafePointer<CChar>, Int32, UnsafePointer<CChar>, UInt32) -> Int32
+        guard let symbol = dlsym(nil, "renameat2") else { return .cookbookKept }
+        let renameAt2 = unsafeBitCast(symbol, to: RenameAt2.self)
+        let result = cookbook.path.withCString { from in
+            backup.withCString { to in renameAt2(AT_FDCWD, from, AT_FDCWD, to, 1) } // RENAME_NOREPLACE
         }
-        return .replacedCookbook
+        #else
+        let result = renameatx_np(AT_FDCWD, cookbook.path, AT_FDCWD, backup, UInt32(RENAME_EXCL))
+        #endif
+        return result == 0 ? .replacedCookbook : .cookbookKept
     }
 
     /// installOpenCodePlugin writes the `version` plugin into `configurationDirectory` from `scriptDirectory`, the
@@ -507,7 +512,7 @@ extension AgentHooksFiles.CopilotResult {
                 + "Restart Copilot to load them."
         case .cookbookKept:
             return "Copilot CLI hooks are set up in \(file), but \(cookbook) was left in place because it differs from the "
-                + "published recipe or could not be read or moved; remove agterm's hooks from it, then restart Copilot."
+                + "published recipe, its .bak already exists, or it could not be read or moved. Remove agterm's hooks from it, then restart Copilot."
         case .userOwned:
             return "\(file) holds custom or edited hooks, so agterm left it untouched."
         case .unparseable:
