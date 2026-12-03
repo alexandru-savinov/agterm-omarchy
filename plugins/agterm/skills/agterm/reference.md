@@ -787,7 +787,9 @@ error keeps those names for compatibility.
   turned bracketed paste on, so it lands unsubmitted; otherwise each newline submits. `--pane-id` takes
   `$AGTERM_PANE_ID` and wins over `--pane`, as in `session type`. Selected control bytes, including ESC, BS, DEL, Ctrl-C,
   Ctrl-Z, Ctrl-U and Ctrl-W, become spaces; other control bytes and tab pass through, and without bracketed paste each LF
-  arrives as CR. Empty stdin and NUL are refused. An app predating it rejects the request before pasting, usually with `the running app is too old for text paste`. agterm-server
+  arrives as CR. Linux uses the window’s normal paste protection and may ask before delivering the text.
+  Empty stdin and NUL are refused. An app predating it rejects the request before pasting, usually with
+  `the running app is too old for text paste`. agterm-server
   refuses it directly; a Mac showing a server row pastes through its own pane.
 - `paste receive` — internal, run by agterm over ssh on the host where a pasted file must land; never run it by
   hand.

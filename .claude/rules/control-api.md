@@ -672,6 +672,8 @@ side, and reads `lastAppliedIsDark` when bare. Refuse it outside XCUITest; provi
   `insertPasted` returns nothing, so the arm checks `isRealized` after the expedite. Not in `waitsOnNetwork`:
   it copies nothing. agterm-server refuses it (`ServerCommandPolicy`) by approved exception: only the daemon's
   terminal knows mode 2004, so parity needs a zmx patch. Read back through `session.text --pane-id`.
+  Linux routes explicit text through `pasteThroughProtection`, honoring the same multiline confirmation
+  and bracketed paste settings as GTK clipboard paste.
 - Keep standard SwiftUI Edit routing. `GhosttySurfaceView` implements Copy/Paste/Select All and validation;
   focused text fields retain their behavior, terminal Cut stays absent. Do not replace the combined
   pasteboard command group. Remove the separate Undo/Redo group because Command-Z belongs to Reopen Closed

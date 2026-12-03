@@ -78,7 +78,7 @@ extension AppController {
             guard let surface, surface.isRealized else { return err("session not realized") }
             if let refusal = coveredPaneRefusal(surface) { return refusal }
             if let refusal = surface.pasteRefusal { return err(refusal) }
-            surface.insertPasted(text)
+            surface.pasteThroughProtection(text: text)
             return ok(id)
         }
     }
