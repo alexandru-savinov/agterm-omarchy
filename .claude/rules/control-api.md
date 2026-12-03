@@ -74,10 +74,10 @@ paths:
   unless `AGTERM_AGY_IGNORE_BACKGROUND=1`. agy parses every hook's stdout as JSON, so the adapter prints its reply
   first. Measured on 1.5.16: PreToolUse's `allow` leaves the tool to agy's own permission prompt (the bundled hooks
   reference says it auto-approves; it does not), SessionStart fires only with the first prompt, Esc and exit fire no
-  hook, and a daemon server leaves `fullyIdle` true. The named hook `agterm-status` is replaced only when every
-  command in it is `AgentHooksInstall.Agy.isAdapterCommand`: our adapter's or the cookbook's path plus one action.
+  hook, and a daemon server leaves `fullyIdle` true. A named hook `agterm-status` is replaced only if it matches
+  the generated hook or the published recipe apart from adapter paths.
 - Copilot CLI (installed only when `~/.copilot`, or `COPILOT_HOME` resolved like `CODEX_HOME`, exists) gets
-  its own `hooks/agterm-status.json`, rewritten only while every hook in it is our adapter plus one action.
+  its own `hooks/agterm-status.json`, rewritten only if it matches the generated hooks apart from adapter paths.
   The adapter reads the payload as the Claude one does and maps prompt and finished tools to `active --blink`
   (`--if-idle` with `agentId`),
   `notification[permission_prompt]` to blocked, the main agent's `agentStop` to completed, and `sessionEnd` to idle
