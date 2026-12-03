@@ -939,7 +939,9 @@ struct AgentHooksInstallTests {
     func agyMoveAcceptsEachAdapterQuoting(_ wrapper: String) throws {
         let contents = try agyMerged(nil)
         let originalWrapper = AgentHooksInstall.shellQuote(scriptDir + "/agterm-agy-status.sh")
-        let escapedWrapper = wrapper.replacingOccurrences(of: "\"", with: "\\\"")
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .withoutEscapingSlashes
+        let escapedWrapper = String(decoding: try encoder.encode(wrapper), as: UTF8.self).dropFirst().dropLast()
         let moved = contents.replacingOccurrences(of: originalWrapper, with: escapedWrapper)
         try #require(moved != contents)
         #expect(AgentHooksInstall.Agy.mergeHooks(existing: moved, scriptDir: scriptDir) == .merged(contents: contents))
