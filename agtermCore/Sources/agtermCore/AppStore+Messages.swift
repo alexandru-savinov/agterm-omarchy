@@ -111,6 +111,10 @@ extension AppStore {
     /// pane with no realized surface whose daemon runs, or on a headless store, which has no surfaces, a pane whose
     /// daemon it owns.
     func livePanes(of session: Session) -> [(role: StatusPane, pane: UUID)] {
+        livePanes(of: session, probeDaemon: { daemonProbe?($0) })
+    }
+
+    func livePanes(of session: Session, probeDaemon: (UUID) -> DaemonProbe?) -> [(role: StatusPane, pane: UUID)] {
         if headless {
             let roles: [(StatusPane, CommandContext.Pane)] = [(.left, .left), (.right, .right), (.scratch, .scratch)]
             return roles.compactMap { role, pane in UUID(uuidString: session.paneToken(for: pane)).map { (role, $0) } }
@@ -129,15 +133,14 @@ extension AppStore {
                 disposeMailboxes([daemon])
                 return realized.map { (role, $0) }
             }
-            return daemonRuns(daemon) ? (role, daemon) : nil
+            return daemonRuns(daemon, probe: probeDaemon(daemon)) ? (role, daemon) : nil
         }
     }
 
     // the record outlives the surface's realization: its attach may still replace the daemon under the same identity,
     // so a pane keeps the mail only while the leader is the one it was queued for. An absent daemon took its mail with
     // it, but the record stays so a realized view keeps being probed; an unknown one refuses mail and drops none.
-    private func daemonRuns(_ pane: UUID) -> Bool {
-        let probe = daemonProbe?(pane)
+    private func daemonRuns(_ pane: UUID, probe: DaemonProbe?) -> Bool {
         if probe == .absent, daemonGenerations[pane] != nil { MessageBus.shared.dispose(pane: pane) }
         guard case .running(let leader) = probe else { return false }
         if let recorded = daemonGenerations[pane], recorded != leader { MessageBus.shared.dispose(pane: pane) }

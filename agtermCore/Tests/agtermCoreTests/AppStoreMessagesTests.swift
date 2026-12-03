@@ -327,6 +327,47 @@ struct AppStoreMessagesTests {
         disposeMailboxes([split])
     }
 
+    @Test func treeScansOnceAsHiddenPanesAreAddedAcrossWorkspaces() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("agterm-tests-\(UUID().uuidString)")
+        var scans = 0
+        var pids: [UUID: Int32] = [:]
+        let store = AppStore(persistence: PersistenceStore(directory: dir), paneFinalizer: nil)
+        let work = store.addWorkspace(name: "work")
+        let other = store.addWorkspace(name: "other")
+        defer { disposeMailboxes(Array(pids.keys)) }
+
+        func addHiddenSplit(to workspace: Workspace) throws {
+            let session = try #require(store.addSession(toWorkspace: workspace.id, cwd: "/w"))
+            session.surface = SpySurface(paneToken: session.paneIdentity.uuidString, backedByZmx: true)
+            store.setSplitVisibility(session.id, shown: true)
+            store.setSplitVisibility(session.id, shown: false)
+            let split = try #require(session.splitPaneIdentity)
+            pids[split] = Int32(100 + pids.count)
+            try deliver(to: [split])
+        }
+
+        func readTree() -> Set<String> {
+            let tree = store.controlTree(paneForeground: { _ in nil }, makeDaemonProbe: {
+                scans += 1
+                return { [pids] in pids[$0].map(DaemonProbe.running) ?? .absent }
+            })
+            let sessions = tree.workspaces.flatMap(\.sessions)
+            let splits = sessions.flatMap { $0.surfaces ?? [] }.filter { $0.kind == "right" && $0.pendingMessages == 1 }
+            return Set(splits.compactMap(\.paneID))
+        }
+
+        #expect(readTree().isEmpty)
+        #expect(scans == 0)
+
+        try addHiddenSplit(to: work)
+        #expect(readTree() == Set(pids.keys.map(\.uuidString)))
+        #expect(scans == 1)
+
+        for _ in 1..<16 { try addHiddenSplit(to: other) }
+        #expect(readTree() == Set(pids.keys.map(\.uuidString)))
+        #expect(scans == 2)
+    }
+
     @Test func aHiddenScratchWhoseDaemonRunsReceivesMail() throws {
         let leaders = DaemonLeaders()
         let f = try fixture(leaders: leaders)
