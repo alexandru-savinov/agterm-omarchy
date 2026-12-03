@@ -20,7 +20,7 @@ class PackageScriptletTests(unittest.TestCase):
         ):
             with self.subTest(action=action), tempfile.TemporaryDirectory() as home:
                 result = subprocess.run(
-                    ["bash", "-c", 'source "$1"; "$2" 0.44.1.0-1', "_", str(SCRIPTLET), action],
+                    ["bash", "-c", 'source "$1"; "$2" 0.45.0.0-1', "_", str(SCRIPTLET), action],
                     env={"HOME": home, "PATH": os.defpath},
                     capture_output=True,
                     text=True,

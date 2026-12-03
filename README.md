@@ -48,7 +48,12 @@ The block runs in a subshell with `set -eu`, so a failed checksum or attestation
 )
 ```
 
-The archive needs GTK4, libadwaita, WebKitGTK 6 and platform system libraries; the installer needs `python3`.
+The archive uses the host's GTK4, libadwaita, WebKitGTK 6.0, libcurl, and other system libraries.
+On Omarchy or Arch, install the main dependencies with `sudo pacman -S --needed gtk4 libadwaita webkitgtk-6.0 curl python`.
+The installer checks the staged binaries for missing shared libraries and loader errors before adding the launcher.
+`ldd` may execute code from the payload.
+Use `--payload` only with trusted archives and verify `SHA256SUMS` and the build attestation first, as shown above.
+If `ldd` is unavailable, it warns and continues.
 The installer puts the runtime under `~/.local/lib/agterm`, commands under `~/.local/bin`,
 and an **agterm** entry in the application launcher.
 It does not change your Hyprland configuration or default terminal.
@@ -57,6 +62,7 @@ Remove it from the same directory with `agterm-release/agterm-omarchy/scripts/in
 Run `agtermctl integration install hooks` as your desktop user to activate status hooks for the installed
 Claude Code, Codex, Pi, and OpenCode agents in one step.
 Use `--only` to activate or remove an individual agent's hooks.
+Pass `--opencode-version skip` to opt out of OpenCode hooks on future installs.
 See [Agent status hooks](packaging/linux/omarchy.md#agent-status-hooks).
 
 If the window stays blank or agterm reports an EGL or OpenGL error, try software rendering.

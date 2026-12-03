@@ -29,7 +29,7 @@ final class GhosttySurface: PaneRoleMutableSurface {
     private var keyController: OpaquePointer?
     private let inputMethod = LinuxInputMethodClient()
     private var imContext: OpaquePointer? { inputMethod.context }
-    private var creationErrorLabel: OpaquePointer?
+    private var surfaceErrorLabel: OpaquePointer?
     weak var spawnPacer: SpawnPacer?
     var spawnKey: UUID?
     var awaitingSpawnPermit = false
@@ -218,23 +218,7 @@ final class GhosttySurface: PaneRoleMutableSurface {
             reportGLContextFailure(message: "injected by AGTERM_ATSPI_SURFACE_FAILURE")
             return
         }
-        gtk_gl_area_make_current(GLA(glArea))
-        if let error = gtk_gl_area_get_error(GLA(glArea)) {
-            // The GError belongs to the GLArea (never freed here), and its message is the only place the
-            // real reason is named — the overlay stays generic, so this line is the diagnostic of record.
-            let message = error.pointee.message.map { String(cString: $0) }
-            reportGLContextFailure(message: message)
-            return
-        }
         createSurface()
-    }
-
-    private func reportGLContextFailure(message: String? = nil) {
-        let line = LinuxGdkPolicy.glContextErrorLine(message: message)
-        FileHandle.standardError.write(Data((line + "\n").utf8))
-        // Defer until window construction completes, but retain the surface's owner rather than
-        // whichever window becomes frontmost before the main-loop hop runs.
-        runOnMain { [weak controller] in MainActor.assumeIsolated { controller?.showGLError() } }
     }
 
     func realizeWidgetIfNeeded() {
@@ -245,21 +229,27 @@ final class GhosttySurface: PaneRoleMutableSurface {
         controller?.applySidebarThemeColor()
     }
 
-    func createSurface() {
-        guard surface == nil, let app = GhosttyApp.shared.app else { return }
+    func createSurface(
+        app: ghostty_app_t? = GhosttyApp.shared.app,
+        readGLVersion: (OpaquePointer) -> (Int32, Int32)? = readDesktopGLVersion,
+        construct: (GhosttySurface, ghostty_app_t, inout ghostty_surface_config_s, OpaquePointer) -> ghostty_surface_t? = {
+            $0.newSurfaceRetainingGLContext($1, &$2, owner: $3)
+        }
+    ) {
+        guard surface == nil, let app else { return }
         if let spawnPacer, let spawnKey {
             awaitingSpawnPermit = !spawnPacer.request(spawnKey)
             guard !awaitingSpawnPermit else { return }
         }
+        let appearanceSide = LinuxAppearanceSide(isDark: AppController.systemIsDark)
+        GhosttyApp.shared.applyColorScheme(appearanceSide)
+        // Leave pending restore commands armed until GL passes so exit capture can save them.
+        guard let owner = prepareGLContext(readVersion: readGLVersion) else { return }
         resolveLaunchSeed()
         let scale = gtk_widget_get_scale_factor(W(glArea))
         var cfg = ghostty_surface_config_new()
         cfg.platform_tag = GHOSTTY_PLATFORM_OPENGL
-        cfg.platform.opengl.userdata = Unmanaged.passUnretained(self).toOpaque()
-        cfg.platform.opengl.make_current = { ud in
-            guard let w = GhosttyApp.wrapper(from: ud) else { return }
-            gtk_gl_area_make_current(GLA(w.glArea))
-        }
+        cfg.platform.opengl = ghostty_platform_opengl_s()
         cfg.userdata = Unmanaged.passUnretained(self).toOpaque()
         cfg.scale_factor = Double(scale)
         if let fontSize { cfg.font_size = Float(fontSize) }   // restore a persisted per-session zoom
@@ -268,29 +258,27 @@ final class GhosttySurface: PaneRoleMutableSurface {
             environmentUnsets: environmentUnsets
         ) else {
             FileHandle.standardError.write(Data("agterm: could not allocate libghostty surface configuration\n".utf8))
-            showCreationFailure()
+            showSurfaceFailure(.creation)
             return
         }
-        configurationStorage = storage
         storage.apply(to: &cfg)
         if command != nil {
             cfg.wait_after_command = waitAfterCommand
         }
-        let appearanceSide = LinuxAppearanceSide(isDark: AppController.systemIsDark)
-        GhosttyApp.shared.applyColorScheme(appearanceSide)
+        configurationStorage = storage
         let injected = LinuxSurfaceFailureInjection.failure(for: role) == .creation
-        surface = injected ? nil : newSurfaceRetainingGLContext(app, &cfg)
+        surface = injected ? nil : construct(self, app, &cfg, owner)
         guard let surface else {
             // libghostty exposes no error value here and may reject one surface for fonts, renderer,
             // config, terminal initialization, or allocation. Keep the diagnostic on this exact host;
             // only GtkGLArea's proven context error is display-wide.
             FileHandle.standardError.write(Data("agterm: libghostty rejected the surface\n".utf8))
-            showCreationFailure()
+            showSurfaceFailure(.creation)
             storage.release()
             configurationStorage = nil
             return
         }
-        clearCreationFailure()
+        clearSurfaceFailure()
         syncRendererVisibility()
         ghostty_surface_set_content_scale(surface, Double(scale), Double(scale))
         pushSize()
@@ -299,10 +287,9 @@ final class GhosttySurface: PaneRoleMutableSurface {
         if waitAfterCommand { reapplySessionConfigIfNeeded() } else { reapplyWatermarkIfNeeded() }
     }
 
-    private func showCreationFailure() {
-        let presentation = LinuxSurfaceFailurePresentation.resolve(.creation, role: role)
-        guard presentation.scope == .surfaceLocal else { return }
-        if let label = creationErrorLabel {
+    func showSurfaceFailure(_ failure: LinuxSurfaceFailureKind) {
+        let presentation = LinuxSurfaceFailurePresentation.resolve(failure, role: role)
+        if let label = surfaceErrorLabel {
             gtk_label_set_text(label, presentation.message)
             return
         }
@@ -313,14 +300,14 @@ final class GhosttySurface: PaneRoleMutableSurface {
         gtk_widget_set_valign(W(label), GTK_ALIGN_CENTER)
         gtk_widget_set_can_target(W(label), 0)
         gtk_widget_add_css_class(W(label), "agterm-surface-error")
-        creationErrorLabel = label
+        surfaceErrorLabel = label
         gtk_overlay_add_overlay(rootWidget, W(label))
     }
 
-    private func clearCreationFailure() {
-        guard let label = creationErrorLabel else { return }
+    private func clearSurfaceFailure() {
+        guard let label = surfaceErrorLabel else { return }
         gtk_overlay_remove_overlay(rootWidget, W(label))
-        creationErrorLabel = nil
+        surfaceErrorLabel = nil
     }
 
     /// Size the surface at CREATION — the only path that reaches the fallback, since `createSurface()`

@@ -131,14 +131,19 @@ final class ProtectedIntegrationDirectory {
         try syncPublication(backup: backup, checkpoint: checkpoint)
     }
 
-    func remove(_ name: String, expected: File, backupName: String, checkpoint: HookFilesystemCheckpoint,
+    func remove(_ name: String, expected: File, backup: (name: String, mustMatch: Bool),
+                checkpoint: HookFilesystemCheckpoint,
                 beforeVerification: () throws -> Void) throws {
         try checkpoint(.beforeRemovalVerification)
         try beforeVerification()
         try checkLocation()
         guard try read(name)?.matches(expected) == true else { throw stale(name) }
         try checkpoint(.removalVerified)
-        try requireUsableBackup(backupName)
+        if backup.mustMatch {
+            try check(try read(backup.name), expected: expected.fingerprint, name: backup.name)
+        } else {
+            try requireUsableBackup(backup.name)
+        }
         let trash = ".agterm-hooks-removed-\(UUID().uuidString)"
         try moveVerified(name, to: trash, expected: expected, checkpoint: checkpoint)
         guard unlinkat(directory, trash, 0) == 0 else { throw Self.posixError() }

@@ -46,11 +46,7 @@ final class ZmxClient {
     private let sweeper: ProcessSweeper?
 
     init(executablePath: String, socketDirectory: String, timeout: TimeInterval = 3,
-<<<<<<< HEAD
-         sweeper: ProcessSweeper? = nil, runner: @escaping Runner = ZmxClient.runVerified) {
-=======
-         sweeper: ProcessSweeper? = nil, runner: @escaping Runner = ZmxClient.run, leaders: LeaderScan? = nil) {
->>>>>>> b1445afbaf70e3d22ecabf3311f29e69f6cdcd2d
+         sweeper: ProcessSweeper? = nil, runner: @escaping Runner = ZmxClient.runVerified, leaders: LeaderScan? = nil) {
         self.executablePath = executablePath
         self.socketDirectory = socketDirectory
         self.timeout = timeout

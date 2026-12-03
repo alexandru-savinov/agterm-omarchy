@@ -26,6 +26,8 @@ candidate, and keep that identity with the resulting archive and test records.
 The inherited upstream `master` / `linux-port` names are not this fork's normal clone route.
 Prebuilt archives are on [this fork's releases](https://github.com/alexandru-savinov/agterm-omarchy/releases);
 the [README](../../README.md#install) shows how to verify and install one.
+The archives use host GTK4, libadwaita, WebKitGTK 6.0 (`webkitgtk-6.0` on Omarchy and Arch), and libcurl.
+The installer also needs Python 3.
 The source Linux fork's DEB/RPM releases are separate builds, not Omarchy artifacts from this checkout.
 
 Run setup as the desktop user.
@@ -60,7 +62,13 @@ The personal installer places the complete runtime under `~/.local/lib/agterm`, 
 `~/.local/bin`, and an **agterm** launcher in the desktop application menu.
 The installer builds Release; `--no-build` uses the checkout's existing `.build/release` products,
 and `--payload DIR` installs an extracted archive directory (such as `agterm-stage/`) without building.
-An incomplete payload is rejected before replacement.
+Before replacing a payload or writing a launcher, the installer rejects an incomplete payload
+or one with shared library or loader errors.
+It reports the loader errors and names Omarchy/Arch packages for missing libraries when known.
+`ldd` may execute code from the payload.
+Use `--payload` only with trusted archives and follow the [README verification steps](../../README.md#install)
+for `SHA256SUMS` and the build attestation first.
+If `ldd` is unavailable, the installer warns and continues.
 Failed or interrupted upgrades restore the previous payload and managed launcher/icon files; if restoration fails, the installer reports the retained recovery directory.
 Use `--prefix /another/prefix` (or `PREFIX=/another/prefix`) on the install command for another destination;
 the installer warns when that prefix's `share/` is not on the XDG data path, where launchers look.
@@ -96,10 +104,27 @@ Use `--only claude`, `--only codex`, `--only pi`, or `--only opencode` to activa
 Claude Code honors `CLAUDE_CONFIG_DIR`, Codex honors `CODEX_HOME`, Pi honors `PI_CODING_AGENT_DIR`, and OpenCode honors `OPENCODE_CONFIG_DIR` and `XDG_CONFIG_HOME`.
 Pi accepts a local `file://` URL, and the OpenCode CLI integration treats an empty `OPENCODE_CONFIG_DIR` as unset.
 The CLI detects OpenCode on `PATH` or in `~/.local/bin` and uses its reported major.
-Use `--opencode-version v1|v2` as a fallback when detection is unavailable, or `--opencode-version skip` to omit OpenCode.
+The CLI and the GTK Integrations settings use `mise which opencode` for Omarchy's mise shims to avoid triggering a lazy install.
+If mise does not resolve a usable binary, detection checks later `PATH` entries for a standalone OpenCode executable.
+If the probe fails and no fallback is available, the CLI reports the cause and skips OpenCode while continuing with the other agents.
+Use `--opencode-version v1` or `--opencode-version v2` as a fallback when detection is unavailable.
 The CLI requires that choice if detection is unavailable and the global and override directories contain different managed versions.
 OpenCode v1 reuses an existing managed global plugin when the override has no managed v1 copy.
 During a dry run, the CLI reads an existing entrypoint or uses the supplied fallback to preview OpenCode without running the agent or shell startup.
+
+To opt out of OpenCode while activating the other hooks, run `agtermctl integration install hooks --opencode-version skip`.
+Add `--only opencode` to save the choice without activating any other hooks.
+agterm saves the preference in `~/.config/agterm/opencode-hooks` and skips OpenCode detection and setup on later hook installs.
+Run `agtermctl integration opencode enable` to back up and clear the preference, then run the hook install command when ready.
+If a backup already exists, the command preserves it and saves the current preference under a fresh backup name.
+The preference controls future installs. To remove an existing plugin, use the uninstall command below.
+
+`integration status` uses the hook installer's version probe and profile selection when checking existing OpenCode plugins.
+It reports `Not installed` when the detected major's entrypoint is absent, even if a previous version left its plugin on disk.
+In `integration status --json`, the OpenCode item's Boolean `agentInstalled` reports executable availability independently of the plugin state.
+While opted out, status lists existing managed entrypoints and reports that their compatibility with the current OpenCode major is unverified.
+It reports duplicate managed v1 copies as a conflict and flags missing, unrecognized, or stale copies of the required `agterm-agent-status.sh` wrapper.
+After moving or reinstalling agterm, rerun hook installation to update a wrapper that still points to the removed `agtermctl`.
 If Codex hooks are disabled through `features.hooks` or its `features.codex_hooks` alias, or `hooks.json` already registers an agterm command, the CLI reports the setting or conflict for you to resolve.
 Review Codex's new commands with `/hooks` to trust them, then restart OpenCode and restart Pi or run `/reload` there.
 
@@ -337,6 +362,9 @@ Use the sidebar to switch to the other sessions.
 See the [Omarchy terminal manual at `fa3c8332`](https://github.com/omacom/omarchy/blob/fa3c833238fa55042d6f10a4d59d33d51aea6381/manual/15-terminal.md#tmux-layout-functions).
 
 ## Rendering
+
+The Omarchy build requires desktop OpenGL 4.3 or newer for terminal rendering.
+When the current context is too old, agterm shows the OpenGL notice and logs the detected version.
 
 On Mesa 26.3.1 with affected GTK builds, the packaged launcher retries GTK's failed
 EGL window-config query for desktop OpenGL. To check whether the system GTK or Mesa

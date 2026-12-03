@@ -21,8 +21,13 @@ Every workspace context menu retains Collapse Workspace or Expand Workspace, eve
 Tints include teal, pink, brown, indigo, mint, and custom hex values.
 Tint menus remember the last Show On placement for newly colored rows.
 Status shapes include triangle-down, play, seal, bolt, and bell.
-The bell uses GTK's symbolic notification icon to avoid depending on an emoji font.
+The bell uses a symbolic notification icon to avoid depending on an emoji font.
 The status container owns the label and symbolic image throughout row reuse, including blinking and idle clearing.
+
+The desktop icon theme can supply the local session's terminal icon, the flag star, and the notification bell.
+If those names are unavailable, GTK can find their symbolic SVGs in agterm's private hicolor search path.
+The same directory covers named icons used by other Linux views that are missing from some GTK versions.
+Find the source icons in `agterm-linux/Resources/icon-fallbacks` and the staged copies in `share/agterm/icon-fallbacks`.
 
 ## Incremental reconcile
 

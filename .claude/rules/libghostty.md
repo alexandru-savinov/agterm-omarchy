@@ -104,6 +104,14 @@ paths:
   `ghostty_surface_set_occlusion(false)` therefore pauses render-thread updates and draw requests while
   a hidden pane keeps its swap chain; terminal visibility and mode 2033 reports still apply.
   Enabling the release needs an explicit host-thread path with that context current, and its own tests.
+- Before creating a Linux surface, `GhosttySurface` makes its `GtkGLArea` context current and checks
+  the current context and driver-reported desktop OpenGL version on the same thread.
+  The host passes no `make_current` callback, so the validated context stays current into the embedded loader.
+  Missing, noncurrent, and pre-4.3 contexts leave the launch seed pending for exit capture.
+  A rejected gate restores the caller's GL binding before reporting the error.
+  The teardown preload tracer brackets every gate, and the analyzer checks the GDK and native bindings on rejection.
+  Gate reads and temporary refs supply no evidence for a later teardown.
+  The GL failure path shows a window-wide notice in managed windows and a surface-local notice in standalone terminals.
 - Linux frees every surface under its own retained GL context, through `ghostty_surface_try_free` (`0003`), never the
   joining `ghostty_surface_free`: a child that ignores the hangup keeps the io thread alive, and the join froze the app.
   A declined free (`.busy`) keeps the owner ref and quarantines the wrapper exactly like a skipped one, and
@@ -120,8 +128,9 @@ paths:
   callback. `Pipeline.deinit` leaves its FBO and VAO for the context's death: not every object is explicitly released.
 - Regular cleanup must run with the display open. A ref protects against neither `gdk_display_close` nor real context loss, and
   `gdk_gl_context_make_current`'s fast path has no closed-display test, so `run` checks first and a closed display goes straight
-  to the skip; GDK's clear would enter it. Linux never calls `gdk_display_close`, and `onShutdown` frees only retired
-  surfaces, within its 1 s drain, so a surface can still hold its owner at exit.
+  to the skip; GDK's clear would enter it. Linux never calls `gdk_display_close`.
+  On shutdown, close the windows first, then drain retired surfaces for up to 1 s.
+  A surface still in quarantine can hold its owner at exit.
 - The last-chance free is the widget's `destroy` (`surfaceWidgetDestroyed`), GTK's last hold on the wrapper, and is the normal
   free for `closeQuick`, which unparents before `teardown()`. `deinit` only asserts a discharged handle: it can run inside
   `destroy` or later, so it frees nothing and touches no `glArea`. `destroy` also clears `awaitingSpawnPermit`, because
@@ -139,7 +148,7 @@ paths:
   `DESKTOP_NOTIFICATION`, `RING_BELL` and `RELOAD_CONFIG` use none), `wrapper(from:)`, `wrapper(fromTarget:)`, the top of
   `writeClipboard`, and `RetainedGhosttySurface.init`. A hop queued past those rechecks as it runs: the write prompt's
   `writeAnswer` and the closing `exitHop`, since `finishExitCodeCapture` can mutate the store before `onExit`. `wakeup_cb` is
-  app-level and the platform `make_current` runs before any quarantine. A new callback or hop owes the same check.
+  app-level. A new callback or hop owes the same check.
 
 ## Theme and sidebar
 

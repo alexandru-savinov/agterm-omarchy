@@ -38,8 +38,8 @@ enum IntegrationFilesystem {
                         let expectedBackup, let protectedWrite):
             try validateWrite((path, expectedPath), (target, expectedTarget), expectedBackup,
                               protectedWrite: protectedWrite)
-        case .removeFile(let path, let target, let expected, let expectedBackup):
-            try validateWrite((path, expected), (target, expected), expectedBackup, protectedWrite: true)
+        case .removeFile(let path, let target, let expected, let expectedBackup, let freshBackupName):
+            try validateWrite((path, expected), (target, expected), expectedBackup, protectedWrite: true, backupName: freshBackupName)
         case .copyFile(let source, let path, let target, let expectedSource, let expectedPath,
                        let expectedTarget):
             try check(URL(fileURLWithPath: source), expected: expectedSource)
@@ -186,6 +186,18 @@ enum IntegrationFilesystem {
             }
         }
         return nil
+    }
+
+    static func isOwnedHookWrapper(_ wrapper: URL, bundled: URL) -> Bool {
+        itemType(wrapper) == .typeRegular
+            && mayCarryOrReplaceHookAsset(wrapper, bundled: bundled, relative: AgentHooksInstall.wrapperName)
+    }
+
+    static func hookWrapperMatches(_ wrapper: URL, bundled: URL, bakedCLI: String) -> Bool {
+        guard let expected = preparedData(at: bundled, relative: AgentHooksInstall.wrapperName, bakedCLI: bakedCLI) else {
+            return false
+        }
+        return (try? Data(contentsOf: wrapper)) == expected
     }
 
     private static func mayCarryOrReplaceHookAsset(_ item: URL, bundled: URL, relative: String) -> Bool {
@@ -435,12 +447,12 @@ enum IntegrationFilesystem {
             return IntegrationOperationResult(action: "Write", path: path, success: true,
                                               message: backedUp ? "updated with backup" : "updated")
 
-        case .removeFile(let path, let target, let expected, let expectedBackup):
+        case .removeFile(let path, let target, let expected, let expectedBackup, let freshBackupName):
             try validate(operation)
             let url = URL(fileURLWithPath: target)
             let directory = try ProtectedIntegrationDirectory(url.deletingLastPathComponent())
             let name = url.lastPathComponent
-            let backupName = backupURL(forTarget: target).lastPathComponent
+            let backupName = freshBackupName ?? backupURL(forTarget: target).lastPathComponent
             guard let existing = try directory.read(name) else { throw IntegrationServiceError.stalePlan(path) }
             try directory.check(existing, expected: expected, name: name)
             if expectedBackup != nil {
@@ -449,7 +461,8 @@ enum IntegrationFilesystem {
             } else {
                 try directory.synchronize()
             }
-            try directory.remove(name, expected: existing, backupName: backupName, checkpoint: hookCheckpoint) {
+            try directory.remove(name, expected: existing, backup: (backupName, freshBackupName != nil),
+                                 checkpoint: hookCheckpoint) {
                 try validateHookTarget((path, expected), (target, expected))
             }
             return IntegrationOperationResult(action: "Remove", path: path, success: true, message: "removed agterm hooks")
@@ -544,10 +557,12 @@ enum IntegrationFilesystem {
 
     private static func validateWrite(
         _ display: (path: String, fingerprint: FileFingerprint), _ target: (path: String, fingerprint: FileFingerprint),
-        _ expectedBackup: FileFingerprint?, protectedWrite: Bool
+        _ expectedBackup: FileFingerprint?, protectedWrite: Bool, backupName: String? = nil
     ) throws {
         try validateHookTarget(display, target, checkResolution: protectedWrite)
-        let backup = backupURL(forTarget: target.path)
+        let backup = backupName.map {
+            URL(fileURLWithPath: target.path).deletingLastPathComponent().appendingPathComponent($0)
+        } ?? backupURL(forTarget: target.path)
         if let expectedBackup {
             try check(backup, expected: expectedBackup)
         } else if protectedWrite, target.fingerprint.value != "missing" {

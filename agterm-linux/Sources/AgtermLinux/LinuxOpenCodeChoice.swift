@@ -6,7 +6,7 @@ extension AppController {
     func chooseOpenCodeVersion() {
         integrationOperationInFlight = false
         let dialog = OpaquePointer(adw_alert_dialog_new("Which OpenCode version?",
-            "The installed major version could not be detected. Choose the loader to install, or skip its plugin."))
+            "The installed major version could not be detected. Choose a loader, or opt out of future OpenCode hook installs."))
         attachControllerContext(to: dialog, windowID: windowID)
         for (id, label) in [("v1", "OpenCode v1"), ("v2", "OpenCode v2"), ("skip", "Skip OpenCode"), ("cancel", "Cancel")] {
             id.withCString { key in label.withCString { adw_alert_dialog_add_response(cast(dialog), key, $0) } }

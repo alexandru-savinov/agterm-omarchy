@@ -103,6 +103,7 @@ public extension IntegrationService {
     }
 
     func planHooks() throws -> IntegrationPlan {
+        let preference = try skipOpenCode ? planOpenCodePreference(skip: true) : nil
         guard let source = environment.resource(named: "agent-status") else {
             throw IntegrationServiceError.invalidResource("The bundled agent-status scripts are unavailable.")
         }
@@ -111,10 +112,10 @@ public extension IntegrationService {
                 "A persistent agtermctl installation is required before lifecycle hooks can be installed."
             )
         }
-        var steps: [IntegrationPlanStep] = []
+        var steps = preference?.steps ?? []
         var warnings: [String] = []
-        var conflicts: [String] = []
-        var operations: [IntegrationOperation] = []
+        var conflicts = preference?.conflicts ?? []
+        var operations = preference?.operations ?? []
         guard appendHookAssets(source: source, hooksCLI: hooksCLI, steps: &steps, conflicts: &conflicts,
                                operations: &operations) else {
             return IntegrationPlan(kind: .hooks, steps: steps, warnings: warnings,
@@ -654,7 +655,7 @@ extension IntegrationService {
         warnings: inout [String], conflicts: inout [String],
         operations: inout [IntegrationOperation], activationDetection: OpenCodeDetection? = nil
     ) throws {
-        if skipOpenCode { warnings.append("OpenCode plugin skipped by choice."); return }
+        if skipsOpenCodeInstallation { return }
         let detection = activationDetection ?? resolveOpenCode()
         if let conflict = detection.activationConflict {
             conflicts.append(conflict)
@@ -677,11 +678,11 @@ extension IntegrationService {
         }
         guard let version = detection.version else {
             if let unsupported = detection.unsupportedMajor {
-                warnings.append("OpenCode major version \(unsupported) is unsupported; its plugin will be skipped.")
+                warnings.append("OpenCode major version \(unsupported) is unsupported. \(Self.openCodeSkipHint)")
             } else if detection.versionProbeDeferred {
                 warnings.append("OpenCode version detection is deferred during dry-run; supply --opencode-version to preview a plugin plan.")
             } else {
-                warnings.append("OpenCode major version is unknown; choose v1 or v2, or skip its plugin.")
+                warnings.append("OpenCode major version is unknown; choose --opencode-version v1 or v2. \(Self.openCodeSkipHint)")
             }
             return
         }
@@ -697,7 +698,9 @@ extension IntegrationService {
         }
         let path = URL(fileURLWithPath: AgentHooksInstall.OpenCode.pluginPath(configurationDirectory: base.path, version: version))
         let plugin = PluginInstall(source: source, contents: bundled, path: path, agentActivation: activationDetection != nil)
+        let firstPluginOperation = operations.endIndex
         if appendPluginPlan(plugin, steps: &steps, conflicts: &conflicts, operations: &operations) {
+            operations.insert(.validate(path: openCodePreferencePath.path, expected: .missing), at: firstPluginOperation)
             warnings.append("Restart OpenCode after installing or updating its lifecycle plugin.")
         }
     }
@@ -706,8 +709,7 @@ extension IntegrationService {
                                   conflicts: inout [String], operations: inout [IntegrationOperation]) -> Bool {
         let path = plugin.path
         do {
-            let target = IntegrationFilesystem.resolvedWriteTarget(path)
-            try checkHookFile(path: path, target: target)
+            let target = try hookPluginTarget(at: path)
             if plugin.agentActivation, IntegrationFilesystem.itemType(path) == .typeSymbolicLink {
                 conflicts.append("\(path.path) is a user-owned symbolic link.")
                 return false
@@ -731,6 +733,12 @@ extension IntegrationService {
             conflicts.append("\(path.path) could not be read or is not a regular hook file.")
             return false
         }
+    }
+
+    func hookPluginTarget(at path: URL) throws -> URL {
+        let target = IntegrationFilesystem.resolvedWriteTarget(path)
+        try checkHookFile(path: path, target: target)
+        return target
     }
 
     func backupFingerprint(for target: URL) -> FileFingerprint {

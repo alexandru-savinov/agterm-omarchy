@@ -14,9 +14,16 @@ public extension IntegrationService {
                                    conflicts: ["Run agent hook setup as the desktop user."], operations: [])
         }
         let agents = only.map { [$0] } ?? IntegrationHookAgent.allCases
-        let plans = try agents.map { agent in
-            let detection = agent == .opencode && (!install || !skipOpenCode)
-                ? resolveOpenCode(forActivation: true, probeVersion: install && probeOpenCodeVersion) : nil
+        let preferences = try install && skipOpenCode && agents.contains(.opencode)
+            ? [planOpenCodePreference(skip: true)] : []
+        let plans = try preferences + agents.map { agent in
+            if agent == .opencode, install, skipsOpenCodeInstallation {
+                return IntegrationPlan(kind: .hooks, steps: [],
+                                       warnings: [openCodeOptedOut ? Self.openCodeOptOutDetail : "Skipping the OpenCode plugin."],
+                                       operations: [])
+            }
+            let detection = agent == .opencode
+                ? resolveOpenCodeActivation(probeVersion: install && probeOpenCodeVersion) : nil
             let plan = try planAgent(agent, install: install, openCode: detection)
             if !install, !plan.canApply, plan.conflicts.isEmpty, !agentIsInstalled(agent, openCode: detection) {
                 return IntegrationPlan(kind: .hooks, steps: [],
@@ -35,24 +42,19 @@ public extension IntegrationService {
 
 extension IntegrationService {
     func activationStatus(_ agent: IntegrationHookAgent) -> IntegrationItemStatus {
-        let openCode = agent == .opencode ? resolveOpenCode(forActivation: true) : nil
         let path: String?
         switch agent {
         case .claude: path = environment.claudeSettingsFile.path
         case .codex: path = environment.codexSettingsFile.path
         case .pi: path = environment.piExtensionFile.path
-        case .opencode:
-            path = openCode?.configurationDirectory.map { directory in
-                guard let version = openCode?.version else { return directory.path }
-                return AgentHooksInstall.OpenCode.pluginPath(configurationDirectory: directory.path, version: version)
-            }
+        case .opencode: return activationOpenCodePluginStatus()
         }
-        guard agentIsInstalled(agent, openCode: openCode) else {
+        guard environment.hasAgentExecutable(agent) else {
             return IntegrationItemStatus(kind: agent.kind, state: .notInstalled, path: path,
                                          detail: "Agent executable was not detected.", agentInstalled: false)
         }
         do {
-            let plan = try planAgent(agent, install: true, openCode: openCode)
+            let plan = try planAgent(agent, install: true, openCode: nil)
             if !plan.conflicts.isEmpty {
                 return IntegrationItemStatus(kind: agent.kind, state: .conflict, path: path,
                                              detail: plan.conflicts.joined(separator: " "), agentInstalled: true)
@@ -108,12 +110,15 @@ private extension IntegrationService {
     }
 
     func planAgent(_ agent: IntegrationHookAgent, install: Bool, openCode: OpenCodeDetection?) throws -> IntegrationPlan {
-        if agent == .opencode, install, skipOpenCode {
-            return IntegrationPlan(kind: .hooks, steps: [], warnings: ["OpenCode plugin skipped by choice."], operations: [])
+        if install, let failure = openCode?.activationProbeFailure,
+           openCode?.version == nil, openCode?.activationConflict == nil {
+            return IntegrationPlan(kind: .hooks, steps: [],
+                                   warnings: ["opencode: skipped: \(failure) \(Self.openCodeSkipHint)"], operations: [])
         }
         if install, !agentIsInstalled(agent, openCode: openCode) {
+            let hint = agent == .opencode ? ". \(Self.openCodeSkipHint)" : ""
             return IntegrationPlan(kind: .hooks, steps: [],
-                                   warnings: ["\(agent.rawValue): skipped: not installed"], operations: [])
+                                   warnings: ["\(agent.rawValue): skipped: not installed\(hint)"], operations: [])
         }
         if agent == .claude { return planClaudeHooks(install: install, createProfile: true) }
 
@@ -188,17 +193,10 @@ private extension IntegrationService {
                                 steps: &steps, conflicts: &conflicts, operations: &operations)
             return
         }
-        guard let base = openCodeActivationDirectory else { return }
-        var entries = AgentHooksInstall.OpenCode.Version.allCases.map { (base, $0) }
-        // V1 loads the global directory even if OPENCODE_CONFIG_DIR is set.
-        if let global = globalOpenCodeDirectory, global.path != base.path {
-            entries.append((global, .v1))
-        }
         var seen: Set<String> = []
-        for (directory, version) in entries {
-            let path = AgentHooksInstall.OpenCode.pluginPath(configurationDirectory: directory.path, version: version)
-            guard seen.insert(IntegrationFilesystem.resolvedWriteTarget(URL(fileURLWithPath: path)).path).inserted else { continue }
-            appendPluginRemoval(at: (path, AgentHooksInstall.OpenCode.marker(version: version),
+        for (path, version) in openCodeActivationPluginPaths() {
+            guard seen.insert(IntegrationFilesystem.resolvedWriteTarget(path).path).inserted else { continue }
+            appendPluginRemoval(at: (path.path, AgentHooksInstall.OpenCode.marker(version: version),
                                      AgentHooksInstall.OpenCode.relativePath(version: version)),
                                 steps: &steps, conflicts: &conflicts, operations: &operations)
         }

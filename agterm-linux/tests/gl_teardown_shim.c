@@ -395,6 +395,16 @@ static void log_host(const void *caller, const char *call, const void *argument,
     emit(caller, "HOST call=%s arg=%s ret=%s", call, hex(argument), hex(result));
 }
 
+// Called by the Swift creation gate when preloaded. Sample GDK directly so neither snapshot is HOST evidence.
+void agterm_trace_gl_gate(int event) {
+    if (!active) return;
+    REAL(real_gdk_gl_context_get_current, "gdk_gl_context_get_current");
+    if (!real_gdk_gl_context_get_current) return; // shim_start already reported the missing symbol.
+    const char *gdk = hex(real_gdk_gl_context_get_current());
+    if (event == 0) emit(NULL, "GATE_BEGIN gdk=%s", gdk);
+    else emit(NULL, "GATE_END gdk=%s ok=%d", gdk, event == 1);
+}
+
 void *ghostty_surface_new(void *app, const void *config) {
     REAL(real_ghostty_surface_new, "ghostty_surface_new");
     emit(NULL, "NEW_BEGIN");
@@ -556,11 +566,8 @@ __attribute__((constructor)) static void shim_start(void) {
     remove_own_preload();
     active = 1;
     static const char *const required[] = {
-<<<<<<< HEAD
-        "ghostty_surface_new", "ghostty_surface_new_with_env_unset", "ghostty_surface_draw", "ghostty_surface_free", "gtk_gl_area_get_context",
-=======
-        "ghostty_surface_new", "ghostty_surface_draw", "ghostty_surface_try_free", "gtk_gl_area_get_context",
->>>>>>> b1445afbaf70e3d22ecabf3311f29e69f6cdcd2d
+        "ghostty_surface_new", "ghostty_surface_new_with_env_unset", "ghostty_surface_draw",
+        "ghostty_surface_free", "ghostty_surface_try_free", "gtk_gl_area_get_context",
         "gdk_gl_context_get_current", "gdk_gl_context_make_current", "gdk_gl_context_clear_current", "g_object_ref",
         "g_object_unref"};
     for (size_t i = 0; i < sizeof required / sizeof *required; i++)

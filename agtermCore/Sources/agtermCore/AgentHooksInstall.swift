@@ -655,7 +655,7 @@ public enum AgentHooksInstall {
         let actions = ["idle", "active --blink", "active --blink", "active --blink", "blocked", "completed --auto-reset"]
         let wrapper = shellQuote(wrapperPath(scriptDir: scriptDir))
         let legacy = Set(zip(codexHooks, actions).map {
-            codexHookDefinition(event: $0.0.event, command: wrapper + " " + $0.1)
+            codexHookDefinition(event: $0.0.event, command: wrapper + " " + $0.1, timeout: nil)
         })
         return definitions.components(separatedBy: "\n\n").allSatisfy(legacy.contains)
     }
@@ -785,27 +785,17 @@ public enum AgentHooksInstall {
     static func codexHooksBlock(scriptDir: String) -> String {
         let wrapper = shellQuote(codexWrapperPath(scriptDir: scriptDir))
         return codexHooks.map { hook in
-<<<<<<< HEAD
             codexHookDefinition(event: hook.event, command: wrapper + " " + hook.action)
-=======
-            """
-            [[hooks.\(hook.event)]]
-            [[hooks.\(hook.event).hooks]]
-            type = "command"
-            command = \(tomlBasicString(wrapper + " " + hook.action))
-            timeout = \(statusHookTimeout)
-            """
->>>>>>> b1445afbaf70e3d22ecabf3311f29e69f6cdcd2d
         }.joined(separator: "\n\n")
     }
 
-    private static func codexHookDefinition(event: String, command: String) -> String {
+    private static func codexHookDefinition(event: String, command: String, timeout: Int? = statusHookTimeout) -> String {
         """
         [[hooks.\(event)]]
         [[hooks.\(event).hooks]]
         type = "command"
         command = \(tomlBasicString(command))
-        """
+        """ + (timeout.map { "\ntimeout = \($0)" } ?? "")
     }
 
     /// the POSIX permission bits of the file at `path`, or nil when it is absent or unreadable — captured
@@ -954,15 +944,10 @@ public enum AgentHooksInstall {
     }
 
     // serialize a dictionary to pretty-printed, sorted JSON text (deterministic for tests + diffs).
-<<<<<<< HEAD
-    private static func serialize(_ object: [String: Any]) -> String {
-        guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys]),
-=======
     private static func serialize(_ object: [String: Any], escapingSlashes: Bool = true) -> String {
         var options: JSONSerialization.WritingOptions = [.prettyPrinted, .sortedKeys]
         if !escapingSlashes { options.insert(.withoutEscapingSlashes) }
         guard let data = try? JSONSerialization.data(withJSONObject: object, options: options),
->>>>>>> b1445afbaf70e3d22ecabf3311f29e69f6cdcd2d
               let text = String(data: data, encoding: .utf8) else {
             return "{}"
         }

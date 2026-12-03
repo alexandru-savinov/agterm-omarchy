@@ -47,16 +47,10 @@ def verify_v0430_gui(env, state):
     def text():
         return next(iter(row(identity).get("htmlOverlays", [])), {}).get("text", {})
 
-<<<<<<< HEAD
     def button(name, *, required=True):
-        roles = ("push button", "toggle button", "button")
+        roles = ("push button", "toggle button", "button", "menu item")
         return wait_for(lambda: next((item for item in collect(app, name=name) if item.get_role_name() in roles), None),
                         "missing real GUI button: " + name, required=required)
-=======
-    def button(name):
-        return wait_for(lambda: next((item for item in collect(app, name=name) if item.get_role_name() in ("push button", "toggle button", "button", "menu item")), None),
-                        "missing real GUI button: " + name)
->>>>>>> b1445afbaf70e3d22ecabf3311f29e69f6cdcd2d
 
     def rendered_text():
         pieces = []

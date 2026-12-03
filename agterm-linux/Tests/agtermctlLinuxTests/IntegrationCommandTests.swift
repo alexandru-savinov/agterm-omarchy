@@ -1,4 +1,10 @@
 import ArgumentParser
+import CoreFoundation
+#if canImport(Darwin)
+import Darwin
+#else
+import Glibc
+#endif
 import Foundation
 import LinuxIntegrations
 import Testing
@@ -207,11 +213,17 @@ struct IntegrationCommandTests {
     }
 
     @Test func omarchyEnableWarnsWhenPATHSelectsADifferentCLI() throws {
-        let fixture = try CLIFixture(copyResources: false)
+        var installed: [URL] = []
+        let fixture = try CLIFixture(copyResources: false) { process, destination in
+            try checkExecutableStage(process, destination: destination)
+            #expect(!FileManager.default.fileExists(atPath: destination.path))
+            installed.append(destination)
+        }
         try fixture.write("-- user config\n", to: fixture.home.appendingPathComponent(".config/hypr/hyprland.lua"))
         let oldCLI = fixture.home.appendingPathComponent(".local/bin/agtermctl")
-        try fixture.write("#!/bin/sh\nexit 97\n", to: oldCLI)
-        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: oldCLI.path)
+        try fixture.writeExecutable("#!/bin/sh\nexit 97\n", to: oldCLI, mode: 0o700)
+        #expect(installed == [oldCLI])
+        #expect(try FileManager.default.attributesOfItem(atPath: oldCLI.path)[.posixPermissions] as? Int == 0o700)
         let command = ["integration", "omarchy"]
         let path = oldCLI.deletingLastPathComponent().path
 
@@ -328,9 +340,78 @@ struct IntegrationCommandTests {
         #expect(!FileManager.default.fileExists(atPath: fixture.home.appendingPathComponent(".claude").path))
     }
 
-    @Test("status JSON is stable and independent of the control socket")
-    func statusJSONProcess() throws {
-        let fixture = try CLIFixture()
+    @Test("Claude fixture executables are staged by a child before publication")
+    func executablePublication() throws {
+        let original = "#!/bin/sh\nexit 1\n"
+        let replacement = "#!/bin/sh\nexit 0\n"
+        var installed: [String] = []
+        let fixture = try CLIFixture(copyResources: false) { process, destination in
+            try checkExecutableStage(process, destination: destination)
+            let name = destination.lastPathComponent
+            if installed.contains(name) {
+                #expect(try String(contentsOf: destination, encoding: .utf8) == original)
+            } else {
+                #expect(!FileManager.default.fileExists(atPath: destination.path))
+            }
+            installed.append(name)
+        }
+
+        let cli = try fixture.claudeCLI()
+        let launcher = cli.deletingLastPathComponent().appendingPathComponent("agterm-agent-status")
+        #expect(installed.contains(cli.lastPathComponent))
+        #expect(installed.contains(launcher.lastPathComponent))
+        #expect(FileManager.default.isExecutableFile(atPath: cli.path))
+        #expect(FileManager.default.isExecutableFile(atPath: launcher.path))
+
+        let executable = fixture.root.appendingPathComponent("agent-bin/claude")
+        try fixture.installAgent("claude", script: original)
+        try fixture.installAgent("claude", script: replacement)
+        #expect(installed.filter { $0 == executable.lastPathComponent }.count == 2)
+        #expect(try String(contentsOf: executable, encoding: .utf8) == replacement)
+        #expect(FileManager.default.isExecutableFile(atPath: executable.path))
+    }
+
+    private func checkExecutableStage(_ process: Process, destination: URL) throws {
+        #expect(process.executableURL?.path == "/usr/bin/install")
+        #expect(process.terminationReason == .exit)
+        #expect(process.terminationStatus == 0)
+        let staged = URL(fileURLWithPath: try #require(process.arguments?.last))
+        #expect(staged.deletingLastPathComponent().path == destination.deletingLastPathComponent().path)
+        #expect(staged.path != destination.path)
+        #expect(FileManager.default.isExecutableFile(atPath: staged.path))
+    }
+
+    @Test("status JSON is stable and independent of the control socket", arguments: [
+        (IntegrationState.notInstalled, false), (.notInstalled, true), (.installed, true), (.installed, false),
+        (.partial, true), (.conflict, true), (.updateAvailable, true), (.unavailable, true),
+    ])
+    func statusJSONProcess(state: IntegrationState, agentInstalled: Bool) throws {
+        let fixture = try CLIFixture(copyResources: state != .unavailable)
+        let install = ["integration", "install", "hooks", "--only", "opencode"]
+        if agentInstalled || state == .installed {
+            try fixture.installAgent("opencode", script: "#!/bin/sh\necho 1.2.3\n")
+        }
+        switch state {
+        case .installed, .partial, .updateAvailable:
+            try #require(try fixture.run(install).status == 0)
+        case .conflict, .unavailable:
+            try fixture.write("user plugin\n", to: fixture.home.appendingPathComponent(".config/opencode/plugins/agterm-status.js"))
+        case .notInstalled:
+            break
+        }
+        if state == .installed, !agentInstalled {
+            try FileManager.default.moveItem(at: fixture.root.appendingPathComponent("agent-bin/opencode"),
+                                             to: fixture.root.appendingPathComponent("offline-opencode"))
+        }
+        if state == .partial {
+            try #require(try fixture.run(install + ["--opencode-version", "skip"]).status == 0)
+        }
+        if state == .updateAvailable {
+            let source = fixture.resources.appendingPathComponent("agent-status/" + AgentHooksInstall.OpenCode.relativePath(version: .v1))
+            let bundled = try String(contentsOf: source, encoding: .utf8)
+            try fixture.write(bundled + "\n// updated bundled plugin\n", to: source)
+        }
+
         let result = try fixture.run(["integration", "status", "--json"])
         #expect(result.status == 0)
         let object = try #require(JSONSerialization.jsonObject(with: Data(result.output.utf8)) as? [String: Any])
@@ -339,11 +420,178 @@ struct IntegrationCommandTests {
         #expect(items.compactMap { $0["kind"] as? String } == [
             "cli", "claude-hooks", "codex-hooks", "pi-hooks", "opencode-plugin", "copilot-hooks", "agy-hooks", "agent-skill",
         ])
+        let openCode = try #require(items.first { $0["kind"] as? String == "opencode-plugin" })
+        #expect(openCode["state"] as? String == state.rawValue)
+        let presence = try #require(openCode["agentInstalled"] as? NSNumber)
+        #expect(CFGetTypeID(presence) == CFBooleanGetTypeID())
+        #expect(presence.boolValue == agentInstalled)
         #expect(!result.output.contains("socket"))
 
         let text = try fixture.run(["integration", "status"])
         #expect(text.status == 0)
         #expect(text.output.contains("Pi Extension: Not installed"))
+        #expect(text.output.contains("OpenCode Plugin: \(state.label)"))
+    }
+
+    @Test func openCodeShimFailureDoesNotBlockOtherHooks() throws {
+        let fixture = try CLIFixture()
+        try fixture.installAgent("pi")
+        try fixture.installAgent("opencode", script: "#!/bin/sh\necho 'mise: opencode is not installed' >&2\nexit 42\n")
+        let profile = fixture.home.appendingPathComponent(".config/opencode", isDirectory: true)
+        try FileManager.default.createDirectory(at: profile, withIntermediateDirectories: true)
+
+        let result = try fixture.run(["integration", "install", "hooks"])
+        #expect(result.status == 0, Comment(rawValue: result.error))
+        #expect(result.output.contains("opencode: skipped: version probe failed"))
+        #expect(result.output.contains("--opencode-version skip"))
+        #expect(result.output.contains("opencode --version"))
+        #expect(result.output.contains("exit status 42"))
+        #expect(result.output.contains("mise: opencode is not installed"))
+        #expect(!result.output.contains("major version is unknown"))
+        #expect(FileManager.default.fileExists(atPath: fixture.home.appendingPathComponent(".pi/agent/extensions/agterm-status.ts").path))
+        #expect(try FileManager.default.contentsOfDirectory(atPath: profile.path).isEmpty)
+    }
+
+    @Test func openCodeSkipPersistsUntilExplicitlyEnabled() throws {
+        let fixture = try CLIFixture()
+        let marker = fixture.root.appendingPathComponent("opencode-probed")
+        try fixture.installAgent("opencode", script: "#!/bin/sh\ntouch '\(marker.path)'\necho 1.2.3\n")
+        let install = ["integration", "install", "hooks"]
+        let skip = install + ["--only", "opencode", "--opencode-version", "skip"]
+        let enable = ["integration", "opencode", "enable"]
+        let status = ["integration", "status"]
+        let plugin = fixture.home.appendingPathComponent(".config/opencode/plugins/agterm-status.js")
+        let preference = fixture.home.appendingPathComponent(".config/agterm/opencode-hooks")
+        let backup = preference.appendingPathExtension("bak")
+        let fm = FileManager.default
+
+        #expect(try fixture.run(skip + ["--dry-run"]).status == 0)
+        #expect(!fm.fileExists(atPath: preference.path))
+        #expect(try fixture.run(skip).status == 0)
+        #expect(fm.fileExists(atPath: preference.path))
+        #expect(try fixture.run(skip).status == 0)
+        #expect(try fixture.run(install).status == 0)
+        #expect(try fixture.run(install + ["--only", "opencode", "--opencode-version", "v1"]).status == 0)
+        #expect(!fm.fileExists(atPath: marker.path))
+        #expect(!fm.fileExists(atPath: plugin.path))
+        let skipped = try fixture.run(status)
+        #expect(skipped.output.contains("OpenCode hook installation is opted out"))
+        #expect(!skipped.output.contains("OpenCode major version is unknown"))
+        #expect(!fm.fileExists(atPath: marker.path))
+
+        #expect(try fixture.run(enable).status == 0)
+        #expect(try fixture.run(enable).status == 0)
+        #expect(!fm.fileExists(atPath: marker.path))
+        #expect(!fm.fileExists(atPath: preference.path))
+        #expect(fm.fileExists(atPath: backup.path))
+        #expect(try fixture.run(install).status == 0)
+        #expect(fm.fileExists(atPath: marker.path))
+        #expect(fm.fileExists(atPath: plugin.path))
+        #expect(try fixture.run(status).output.contains("OpenCode Plugin: Installed"))
+    }
+
+    @Test func openCodeStatusTracksThePluginInsteadOfTheShim() throws {
+        let fixture = try CLIFixture()
+        try fixture.installAgent("opencode", script: "#!/bin/sh\necho 'mise: opencode is not installed' >&2\nexit 42\n")
+        let profile = fixture.home.appendingPathComponent(".config/opencode", isDirectory: true)
+        try FileManager.default.createDirectory(at: profile, withIntermediateDirectories: true)
+        let command = ["integration", "status"]
+
+        let missing = try fixture.run(command)
+        #expect(missing.status == 0)
+        #expect(missing.output.contains("OpenCode Plugin: Not installed"))
+        #expect(!missing.output.contains("OpenCode major version is unknown"))
+        let removal = try fixture.run(["integration", "uninstall", "hooks", "--only", "opencode", "--dry-run"])
+        #expect(removal.status == 0)
+        #expect(removal.output.contains("No changes are needed."))
+
+        try FileManager.default.removeItem(at: profile)
+        let removed = try fixture.run(command)
+        #expect(removed.status == 0)
+        #expect(removed.output.contains("OpenCode Plugin: Not installed"))
+        #expect(!removed.output.contains(profile.path))
+        #expect(!removed.output.contains("OpenCode major version is unknown"))
+
+        try fixture.installAgent("opencode", script: "#!/bin/sh\necho 1.2.3\n")
+        let withoutPlugin = try fixture.run(command + ["--json"])
+        let snapshot = try JSONDecoder().decode(IntegrationSnapshot.self, from: Data(withoutPlugin.output.utf8))
+        #expect(snapshot[.opencodePlugin]?.state == .notInstalled)
+        #expect(try fixture.run(command).output.contains("OpenCode Plugin: Not installed"))
+    }
+
+    @Test func openCodeEnableBacksUpTheMarkerEvenWhenAnUnrelatedBackupExists() throws {
+        let fixture = try CLIFixture()
+        let preference = fixture.home.appendingPathComponent(".config/agterm/opencode-hooks")
+        let backup = preference.appendingPathExtension("bak")
+        let skip = ["integration", "install", "hooks", "--only", "opencode", "--opencode-version", "skip"]
+        try #require(try fixture.run(skip).status == 0)
+        let contents = try Data(contentsOf: preference)
+        let unrelated = Data("unrelated backup\n".utf8)
+        try unrelated.write(to: backup)
+
+        let enabled = try fixture.run(["integration", "opencode", "enable"])
+        #expect(enabled.status == 0, Comment(rawValue: enabled.output + enabled.error))
+        #expect(!FileManager.default.fileExists(atPath: preference.path))
+        #expect(try Data(contentsOf: backup) == unrelated)
+        let siblings = try FileManager.default.contentsOfDirectory(
+            at: preference.deletingLastPathComponent(), includingPropertiesForKeys: nil)
+        let freshBackups = siblings.filter { $0.lastPathComponent.hasPrefix(backup.lastPathComponent + ".") }
+        #expect(try freshBackups.map { try Data(contentsOf: $0) } == [contents])
+    }
+
+    @Test(arguments: [1, 2])
+    func openCodeStatusTracksTheDetectedMajorAfterVersionChange(currentMajor: Int) throws {
+        let fixture = try CLIFixture()
+        let previousMajor = 3 - currentMajor
+        let install = ["integration", "install", "hooks", "--only", "opencode"]
+        let skip = install + ["--opencode-version", "skip"]
+        let status = ["integration", "status", "--json"]
+        let profile = fixture.home.appendingPathComponent(".config/opencode/plugins")
+        let entrypoints = [1: "agterm-status.js", 2: "agterm-v2/tui.js"]
+        let previous = try profile.appendingPathComponent(#require(entrypoints[previousMajor]))
+        let current = try profile.appendingPathComponent(#require(entrypoints[currentMajor]))
+
+        try fixture.installAgent("opencode", script: "#!/bin/sh\necho \(previousMajor).1.0\n")
+        try #require(try fixture.run(install).status == 0)
+        try #require(FileManager.default.fileExists(atPath: previous.path))
+
+        try #require(try fixture.run(skip).status == 0)
+        try fixture.installAgent("opencode", script: "#!/bin/sh\necho \(currentMajor).1.0\n")
+        let optedOut = try fixture.run(status)
+        try #require(optedOut.status == 0)
+        let optedOutSnapshot = try JSONDecoder().decode(IntegrationSnapshot.self, from: Data(optedOut.output.utf8))
+        let optedOutStatus = try #require(optedOutSnapshot[.opencodePlugin])
+        #expect(optedOutStatus.state == .partial)
+        #expect(optedOutStatus.path == previous.path)
+        #expect(optedOutStatus.detail.contains("compatibility with the current OpenCode major has not been verified"))
+        #expect(optedOutStatus.detail.contains("opted out"))
+        try #require(try fixture.run(install).status == 0)
+        #expect(!FileManager.default.fileExists(atPath: current.path))
+        try #require(try fixture.run(["integration", "opencode", "enable"]).status == 0)
+
+        let before = try fixture.run(status)
+        try #require(before.status == 0)
+        let beforeSnapshot = try JSONDecoder().decode(IntegrationSnapshot.self, from: Data(before.output.utf8))
+        #expect(beforeSnapshot[.opencodePlugin]?.state == .notInstalled)
+        #expect(beforeSnapshot[.opencodePlugin]?.path != previous.path)
+
+        try #require(try fixture.run(install).status == 0)
+        #expect(FileManager.default.fileExists(atPath: previous.path))
+        try #require(FileManager.default.fileExists(atPath: current.path))
+        let after = try fixture.run(status)
+        try #require(after.status == 0)
+        let afterSnapshot = try JSONDecoder().decode(IntegrationSnapshot.self, from: Data(after.output.utf8))
+        #expect(afterSnapshot[.opencodePlugin]?.state == .installed)
+        #expect(afterSnapshot[.opencodePlugin]?.path == current.path)
+
+        try #require(try fixture.run(skip).status == 0)
+        let both = try fixture.run(status)
+        try #require(both.status == 0)
+        let bothSnapshot = try JSONDecoder().decode(IntegrationSnapshot.self, from: Data(both.output.utf8))
+        let bothStatus = try #require(bothSnapshot[.opencodePlugin])
+        #expect(bothStatus.state == .partial)
+        #expect(bothStatus.path?.contains(previous.path) == true)
+        #expect(bothStatus.path?.contains(current.path) == true)
     }
 
     @Test("dry-run JSON previews without mutating HOME")
@@ -423,8 +671,10 @@ private final class CLIFixture {
     let root: URL
     let home: URL
     let resources: URL
+    private let didStageExecutable: ((Process, URL) throws -> Void)?
 
-    init(copyResources: Bool = true) throws {
+    init(copyResources: Bool = true, didStageExecutable: ((Process, URL) throws -> Void)? = nil) throws {
+        self.didStageExecutable = didStageExecutable
         root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString,
                                                                              isDirectory: true)
         home = root.appendingPathComponent("home", isDirectory: true)
@@ -447,23 +697,21 @@ private final class CLIFixture {
     func claudeCLI(createLauncher: Bool = true) throws -> URL {
         let cli = root.appendingPathComponent("prefix/lib/agterm/bin/agtermctl")
         if !FileManager.default.fileExists(atPath: cli.path) {
-            try FileManager.default.createDirectory(at: cli.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try FileManager.default.copyItem(at: testProductsDirectory.appendingPathComponent("agtermctl-linux"), to: cli)
+            let source = testProductsDirectory.appendingPathComponent("agtermctl-linux")
+            try publishExecutable(from: source, to: cli)
         }
         if createLauncher {
             let launcher = cli.deletingLastPathComponent().appendingPathComponent("agterm-agent-status")
             if !FileManager.default.fileExists(atPath: launcher.path) {
-                try write("#!/bin/sh\nexit 0\n", to: launcher)
-                try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: launcher.path)
+                try writeExecutable("#!/bin/sh\nexit 0\n", to: launcher)
             }
         }
         return cli
     }
 
-    func installAgent(_ name: String) throws {
+    func installAgent(_ name: String, script: String = "#!/bin/sh\nexit 0\n") throws {
         let binary = root.appendingPathComponent("agent-bin/\(name)")
-        try write("#!/bin/sh\nexit 0\n", to: binary)
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: binary.path)
+        try writeExecutable(script, to: binary)
     }
 
     func run(_ arguments: [String], home selectedHome: URL? = nil, path: String = "",
@@ -512,6 +760,36 @@ private final class CLIFixture {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
                                                 withIntermediateDirectories: true)
         try text.write(to: url, atomically: true, encoding: .utf8)
+    }
+
+    func writeExecutable(_ script: String, to url: URL, mode: Int = 0o755) throws {
+        // This input is only ever read by install. Its inode is never executed.
+        let source = root.appendingPathComponent("fixture-\(UUID().uuidString).txt")
+        defer { _ = unlink(source.path) }
+        try Data(script.utf8).write(to: source)
+        try publishExecutable(from: source, to: url, mode: mode)
+    }
+
+    private func publishExecutable(from source: URL, to url: URL, mode: Int = 0o755) throws {
+        let directory = url.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let staged = directory.appendingPathComponent(".fixture-\(UUID().uuidString)")
+        defer { _ = unlink(staged.path) }
+
+        // Keep the executable's writer in a separate process. A parallel fork could inherit a
+        // writer opened here and cause ETXTBSY until exec, even with O_CLOEXEC.
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/install")
+        process.arguments = ["-m", String(mode, radix: 8), source.path, staged.path]
+        try process.run()
+        process.waitUntilExit()
+        guard process.terminationReason == .exit, process.terminationStatus == 0 else {
+            throw NSError(domain: "Fixture executable installer", code: Int(process.terminationStatus),
+                          userInfo: [NSFilePathErrorKey: url.path])
+        }
+
+        try didStageExecutable?(process, url)
+        guard rename(staged.path, url.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
     }
 
     func copyKeymapProfile() throws {

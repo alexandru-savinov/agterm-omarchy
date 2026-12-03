@@ -104,6 +104,7 @@ cp -R "$APP/vendor/ghostty/share/terminfo" "$DEST/share/terminfo"
 
 [[ -d "$APP/Resources/icons" ]] && cp -R "$APP/Resources/icons" "$DEST/share/icons"
 mkdir -p "$DEST/share/agterm"
+cp -R "$APP/Resources/icon-fallbacks" "$DEST/share/agterm/icon-fallbacks"
 cp -R "$ROOT/agterm/Resources/agent-status" "$DEST/share/agterm/agent-status"
 cp -R "$ROOT/agterm/Resources/markdown" "$DEST/share/agterm/markdown"
 cp -R "$ROOT/packaging/linux/licenses" "$DEST/share/agterm/licenses"

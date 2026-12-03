@@ -975,8 +975,6 @@ final class AppController {
         }
         let fg = colors.foreground ?? (LinuxChromePalette.luminance(themeBg) < 0.18 ? "#FFFFFF" : "#000000")
         let fallbackColors = Self.themeColors(for: theme)
-        // The Sidebar Tint setting now washes the whole chrome, which the sidebar shares with the header
-        // bars and the gaps between panes.
         let settings = linuxSettingsStore().load()
         let shift = settings.sidebarBackgroundShift ?? AppSettings.defaultSidebarBackgroundShift
         let palette = LinuxChromePalette(
