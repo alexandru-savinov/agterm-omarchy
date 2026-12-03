@@ -8,8 +8,8 @@ import time
 
 from atspi_prefs_combo import (close_preferences, label_counts, open_preferences,
                               preferences_row, read_settings)
-from atspi_smoke import (activate, control_json, launch, mouse_click, press_x11_key,
-                         stop, type_x11_text, wait_for)
+from atspi_smoke import (NEGATIVE_SETTLE_SECONDS, activate, control_json, launch, mouse_click,
+                         preferences_window, press_x11_key, stop, type_x11_text, wait_for)
 from x11_capture import capture
 
 
@@ -134,6 +134,8 @@ def verify_omarchy_theme(env):
         assert not resumed["result"]["sync"] and "dark" not in resumed["result"], resumed
         listed = control_json(local, "theme", "list", "--json")
         assert listed["result"]["theme"] == automatic and automatic in listed["result"]["themes"], listed
+        assert not wait_for(lambda: preferences_window(app), "", timeout=NEGATIVE_SETTLE_SECONDS, required=False), (
+            "theme.set opened Preferences while resuming Automatic (Omarchy)")
         expect(theme_a, "resuming Automatic (Omarchy) over the control socket")
     finally:
         stop(process)

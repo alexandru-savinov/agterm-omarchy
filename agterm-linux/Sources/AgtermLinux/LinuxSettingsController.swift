@@ -255,7 +255,7 @@ extension AppController {
         }
         saveThemeSettings(settings, explicitAgtermTheme: !automatic)
         applySettings(settings)
-        if automatic && wasFollowingAppearance { rebuildSettings(page: .appearance) }
+        if automatic && wasFollowingAppearance && settingsDialog != nil { rebuildSettings(page: .appearance) }
     }
 
     func setAlternateThemeAtIndex(_ index: Int) {
