@@ -262,6 +262,51 @@ struct AgentHooksFilesTests {
         #expect(present.copilot.text(copilotHome: custom.path).contains(custom.path + "/hooks/agterm-status.json"))
     }
 
+    @Test func reinstallPreservesRedirectedEventsAndUpgradesFullRelocations() throws {
+        let home = try makeHome()
+        let fm = FileManager.default
+        defer { try? fm.removeItem(at: home) }
+        let agy = home.appendingPathComponent(".gemini/config/hooks.json")
+        let copilot = home.appendingPathComponent(".copilot/hooks/agterm-status.json")
+        for config in [agy, copilot] {
+            try fm.createDirectory(at: config.deletingLastPathComponent(), withIntermediateDirectories: true)
+        }
+        let files = AgentHooksFiles(source: scripts, home: home, toolPath: toolPath)
+        let first = try files.install()
+        try #require(first.agy == .merged && first.copilot == .installed)
+        let agyGenerated = try Data(contentsOf: agy)
+        let copilotGenerated = try Data(contentsOf: copilot)
+        let oldDir = "/old agterm hooks"
+        let relocated = try [(agy, AgentHooksInstall.Agy.wrapperName), (copilot, AgentHooksInstall.Copilot.wrapperName)].map { config, wrapper in
+            let generated = try String(contentsOf: config, encoding: .utf8)
+            let allMoved = generated.replacingOccurrences(of: files.destination.path, with: oldDir)
+            let stop = AgentHooksInstall.shellQuote(oldDir + "/" + wrapper) + " stop"
+            let customStop = AgentHooksInstall.shellQuote("/custom hooks/" + wrapper) + " stop"
+            let oneRedirected = allMoved.replacingOccurrences(of: stop, with: customStop)
+            try #require(oneRedirected != allMoved)
+            let bytes = Data(oneRedirected.utf8)
+            try bytes.write(to: config)
+            return (config: config, allMoved: Data(allMoved.utf8), oneRedirected: bytes)
+        }
+
+        let mixed = try files.install()
+
+        #expect(mixed.agy == .userOwned)
+        #expect(mixed.copilot == .userOwned)
+        #expect(mixed.isWarning)
+        for fixture in relocated {
+            #expect(try Data(contentsOf: fixture.config) == fixture.oneRedirected)
+            try fixture.allMoved.write(to: fixture.config)
+        }
+
+        let upgraded = try files.install()
+
+        #expect(upgraded.agy == .merged)
+        #expect(upgraded.copilot == .installed)
+        #expect(try Data(contentsOf: agy) == agyGenerated)
+        #expect(try Data(contentsOf: copilot) == copilotGenerated)
+    }
+
     @Test func copilotHooksReplaceTheCookbookRecipeFile() throws {
         let home = try makeHome()
         defer { try? FileManager.default.removeItem(at: home) }

@@ -148,7 +148,7 @@ public enum AgentHooksInstall {
                 guard let existingBlock = current as? [String: Any] else { return .userOwned }
                 let generated = adapterShape(block, key: "command", wrapper: wrapperName, actions: actions)
                 let installed = adapterShape(existingBlock, key: "command", wrapper: wrapperName, actions: actions)
-                guard installed == generated || matchesCookbook(existingBlock) else { return .userOwned }
+                guard (installed != nil && installed == generated) || matchesCookbook(existingBlock) else { return .userOwned }
             }
             root[hookName] = block
             return .merged(contents: serialize(root, escapingSlashes: false))
@@ -161,35 +161,40 @@ public enum AgentHooksInstall {
         }
     }
 
-    /// isAdapterCommand accepts only a path for `wrapper`, bare or shell-quoted, followed by one of
-    /// `actions`, so a command with anything chained onto it is the user's.
-    private static func isAdapterCommand(_ command: String, wrapper: String, actions: Set<String>) -> Bool {
-        guard let space = command.lastIndex(of: " "), actions.contains(String(command[command.index(after: space)...])) else {
-            return false
-        }
-        var path = Substring(command[..<space])
+    /// An adapter invocation is a bare or shell-quoted path followed by exactly one recognized action.
+    private static func adapterCommand(_ command: String, wrapper: String, actions: Set<String>) -> (path: String, action: String)? {
+        guard let space = command.lastIndex(of: " ") else { return nil }
+        let action = String(command[command.index(after: space)...])
+        guard actions.contains(action) else { return nil }
+        let filename = Substring(wrapper)
+        let token = command[..<space]
+        var path = token
         if path.first == "'", path.last == "'", path.count > 1 {
             let unquoted = path.dropFirst().dropLast().replacingOccurrences(of: "'\\''", with: "'")
-            return shellQuote(unquoted) == String(path) && unquoted.split(separator: "/").last.map { $0 == wrapper } == true
+            guard shellQuote(unquoted) == String(token), unquoted.split(separator: "/").last == filename else { return nil }
+            return (String(token), action)
         }
         var rejected = "'\";|&`<>()\n \t"
         if path.first == "\"", path.last == "\"", path.count > 1 {
             path = path.dropFirst().dropLast()
             rejected.removeLast(2)
         }
-        guard !path.contains(where: { rejected.contains($0) }) else { return false }
-        return path.split(separator: "/").last.map { $0 == wrapper } == true
+        guard !path.contains(where: { rejected.contains($0) }), path.split(separator: "/").last == filename else { return nil }
+        // Preserve the quoting of shell expressions. For example, only some forms expand $HOME.
+        let usesShellSyntax = path.first == "~" || path.first == "#" || path.contains { "$\\*?[]{}=".contains($0) }
+        return (usesShellSyntax ? String(token) : shellQuote(String(path)), action)
     }
 
-    /// Compare the whole JSON shape after reducing recognized adapter invocations to filename and action.
-    private static func adapterShape(_ object: [String: Any], key: String, wrapper: String, actions: Set<String>) -> String {
+    /// Ignore the adapter directory only when all recognized invocations point to the same path.
+    private static func adapterShape(_ object: [String: Any], key: String, wrapper: String, actions: Set<String>) -> String? {
+        var paths = Set<Data>()
         func normalized(_ dictionary: [String: Any]) -> [String: Any] {
             var result = dictionary
             for (field, value) in dictionary {
                 if field == key, let command = value as? String,
-                   isAdapterCommand(command, wrapper: wrapper, actions: actions),
-                   let action = command.split(separator: " ").last {
-                    result[field] = "\(wrapper) \(action)"
+                   let adapter = adapterCommand(command, wrapper: wrapper, actions: actions) {
+                    paths.insert(Data(adapter.path.utf8))
+                    result[field] = "\(wrapper) \(adapter.action)"
                 } else if let nested = value as? [String: Any] {
                     result[field] = normalized(nested)
                 } else if let entries = value as? [[String: Any]] {
@@ -198,7 +203,8 @@ public enum AgentHooksInstall {
             }
             return result
         }
-        return serialize(normalized(object))
+        let shape = normalized(object)
+        return paths.count == 1 ? serialize(shape) : nil
     }
 
     /// GitHub Copilot CLI hooks: one agterm-owned file among the `*.json` files Copilot loads from its `hooks`
@@ -260,8 +266,8 @@ public enum AgentHooksInstall {
             }
             guard let root = try? parsedObject(existing) else { return .unparseable }
             if serialize(root, escapingSlashes: false) == contents { return .unchanged }
-            guard adapterShape(root, key: "bash", wrapper: wrapperName, actions: actions)
-                == adapterShape(generated, key: "bash", wrapper: wrapperName, actions: actions) else { return .userOwned }
+            guard let installed = adapterShape(root, key: "bash", wrapper: wrapperName, actions: actions),
+                  installed == adapterShape(generated, key: "bash", wrapper: wrapperName, actions: actions) else { return .userOwned }
             return .merged(contents: contents)
         }
 
