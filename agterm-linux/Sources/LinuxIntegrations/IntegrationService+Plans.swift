@@ -285,11 +285,14 @@ extension IntegrationService {
         let piProfiles = [environment.defaultPiAgentDirectory, environment.piAgentDirectory]
         let openCodeProfiles = [home.appendingPathComponent(".config/opencode"), globalOpenCodeDirectory,
                                 openCodeActivationDirectory].compactMap { $0 }
+        let agyProfile = URL(fileURLWithPath: AgentHooksInstall.Agy.configDirectory(home: home.path), isDirectory: true)
         let profiles = [
             (codexProfiles, ["config.toml", "hooks.json"]),
             (claudeProfiles, ["settings.json", "settings.local.json"]),
             (piProfiles, ["settings.json", "models.json", "keybindings.json"]),
             (openCodeProfiles, ["config.json", "opencode.json", "opencode.jsonc", "tui.json", "tui.jsonc"]),
+            ([environment.copilotDirectory], ["hooks/\(AgentHooksInstall.Copilot.fileName)"]),
+            ([agyProfile], ["hooks.json"]),
         ]
         for (directories, files) in profiles {
             for directory in Set(directories.map(\.path)).sorted() {
@@ -550,76 +553,77 @@ extension IntegrationService {
         }
     }
 
-    // Only an existing Copilot root is touched; the hooks file is agterm's alone, so it gets no backup. A cookbook
-    // recipe file would post every status twice; the planner cannot remove files, so it is reported for removal.
+    // Returns whether the agent's hooks are current or can be written, so activation can refresh their shared scripts.
+    @discardableResult
     func appendCopilotPlan(steps: inout [IntegrationPlanStep], warnings: inout [String],
-                           conflicts: inout [String], operations: inout [IntegrationOperation]) {
+                           conflicts: inout [String], operations: inout [IntegrationOperation]) -> Bool {
         let base = environment.copilotDirectory
-        guard FileManager.default.fileExists(atPath: base.path) else { return }
+        guard FileManager.default.fileExists(atPath: base.path) else { return false }
         let hooks = base.appendingPathComponent("hooks", isDirectory: true)
         let path = hooks.appendingPathComponent(AgentHooksInstall.Copilot.fileName)
+        defer {
+            let cookbook = hooks.appendingPathComponent(AgentHooksInstall.Copilot.cookbookFileName)
+            if let text = try? IntegrationFilesystem.read(cookbook), AgentHooksInstall.Copilot.callsAgtermWrapper(text) {
+                warnings.append("Remove \(cookbook.path): it posts every Copilot CLI status a second time.")
+            }
+        }
         do {
-            let existing = try IntegrationFilesystem.read(path)
+            let target = try hookPluginTarget(at: path)
+            let expected = HookWriteTarget(path: path, target: target)
+            let existing = try IntegrationFilesystem.read(target)
             switch AgentHooksInstall.Copilot.mergeHooks(existing: existing, scriptDir: environment.hooksDirectory.path) {
             case .merged(let contents):
-                let target = IntegrationFilesystem.resolvedWriteTarget(path)
-                operations.append(.writeText(
-                    path: path.path, target: target.path, contents: contents, backup: false,
-                    expectedPath: IntegrationFilesystem.fingerprint(path),
-                    expectedTarget: IntegrationFilesystem.fingerprint(target), expectedBackup: nil
-                ))
-                steps.append(IntegrationPlanStep(action: existing == nil ? "Create" : "Update", path: path.path,
-                                                 detail: "Configure GitHub Copilot CLI lifecycle hooks."))
+                try appendProtectedHookWrite(expected: expected, contents: (existing, contents),
+                                             steps: &steps, operations: &operations, validations: [])
             case .unchanged:
                 break
             case .userOwned:
-                conflicts.append("\(path.path) runs commands that are not agterm's and will not be changed.")
+                conflicts.append("\(path.path) contains custom or edited Copilot hooks and will not be changed.")
+                return false
             case .unparseable:
                 conflicts.append("\(path.path) is invalid JSON and will not be changed.")
+                return false
             }
+            return true
+        } catch let error as IntegrationServiceError {
+            conflicts.append(error.description)
         } catch {
             conflicts.append("\(path.path) could not be read and will not be changed.")
         }
-        let cookbook = hooks.appendingPathComponent(AgentHooksInstall.Copilot.cookbookFileName)
-        if let text = try? IntegrationFilesystem.read(cookbook), AgentHooksInstall.Copilot.callsAgtermWrapper(text) {
-            warnings.append("Remove \(cookbook.path): it posts every Copilot CLI status a second time.")
-        }
+        return false
     }
 
     // Only an existing agy config directory is touched, and the named hook merges beside the user's own.
+    @discardableResult
     func appendAgyPlan(steps: inout [IntegrationPlanStep], conflicts: inout [String],
-                       operations: inout [IntegrationOperation]) {
+                       operations: inout [IntegrationOperation]) -> Bool {
         let base = URL(fileURLWithPath: AgentHooksInstall.Agy.configDirectory(home: environment.homeDirectory.path), isDirectory: true)
-        guard FileManager.default.fileExists(atPath: base.path) else { return }
+        guard FileManager.default.fileExists(atPath: base.path) else { return false }
         let path = base.appendingPathComponent("hooks.json")
         do {
-            let existing = try IntegrationFilesystem.read(path)
+            let target = try hookPluginTarget(at: path)
+            let expected = HookWriteTarget(path: path, target: target)
+            let existing = try IntegrationFilesystem.read(target)
             switch AgentHooksInstall.Agy.mergeHooks(existing: existing, scriptDir: environment.hooksDirectory.path) {
             case .merged(let contents):
-                let backup = existing?.isEmpty == false
-                let target = IntegrationFilesystem.resolvedWriteTarget(path)
-                operations.append(.writeText(
-                    path: path.path, target: target.path, contents: contents, backup: backup,
-                    expectedPath: IntegrationFilesystem.fingerprint(path),
-                    expectedTarget: IntegrationFilesystem.fingerprint(target),
-                    expectedBackup: backup ? backupFingerprint(for: target) : nil
-                ))
-                if backup {
-                    steps.append(IntegrationPlanStep(action: "Backup", path: AgentHooksInstall.backupPath(for: target.path),
-                                                     detail: "Save the existing Antigravity CLI hooks."))
-                }
-                steps.append(IntegrationPlanStep(action: backup ? "Merge" : "Create", path: path.path,
-                                                 detail: "Configure Antigravity CLI lifecycle hooks."))
+                try appendProtectedHookWrite(expected: expected, contents: (existing, contents),
+                                             steps: &steps, operations: &operations, validations: [])
             case .unchanged:
                 break
             case .userOwned:
-                conflicts.append("\(path.path) has its own \"agterm-status\" hook and will not be changed.")
+                conflicts.append("\(path.path) has a custom \"agterm-status\" hook and will not be changed.")
+                return false
             case .unparseable:
                 conflicts.append("\(path.path) is invalid JSON and will not be changed.")
+                return false
             }
+            return true
+        } catch let error as IntegrationServiceError {
+            conflicts.append(error.description)
         } catch {
             conflicts.append("\(path.path) could not be read and will not be changed.")
         }
+        return false
     }
 
     func appendPiPlan(source package: URL, steps: inout [IntegrationPlanStep],

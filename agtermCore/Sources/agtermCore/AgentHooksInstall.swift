@@ -113,7 +113,7 @@ public enum AgentHooksInstall {
         public enum MergeOutcome: Equatable, Sendable {
             case merged(contents: String)
             case unchanged
-            /// The named hook carries a handler that is neither ours nor the cookbook's.
+            /// The named hook differs from both the generated hook and the published recipe.
             case userOwned
             case unparseable
         }
@@ -125,69 +125,80 @@ public enum AgentHooksInstall {
 
         /// The named hook's value: PreInvocation is the turn's work (and the answer after a question), PreToolUse on
         /// a prompt tool its prompt, Stop its end.
-        static func hookBlock(scriptDir: String) -> [String: Any] {
-            let wrapper = shellQuote(scriptDir + "/" + wrapperName)
-            func handler(_ action: String) -> [String: Any] {
-                ["type": "command", "command": wrapper + " " + action, "timeout": AgentHooksInstall.statusHookTimeout]
-            }
+        private static func hookBlock(wrapper: String, timeout: Int) -> [String: Any] {
             return [
-                "PreInvocation": [handler("invocation")],
-                "PreToolUse": [["matcher": "ask_question|ask_permission", "hooks": [handler("ask")]]],
-                "Stop": [handler("stop")],
+                "PreInvocation": [handler(wrapper, "invocation", timeout: timeout)],
+                "PreToolUse": [["matcher": "ask_question|ask_permission", "hooks": [handler(wrapper, "ask", timeout: timeout)]]],
+                "Stop": [handler(wrapper, "stop", timeout: timeout)],
             ]
         }
 
-        /// merge the named hook into `existing` (nil or blank = no file yet), preserving every other named hook.
-        /// An existing block is replaced only when every command it holds is our adapter's or the cookbook's.
+        private static func handler(_ wrapper: String, _ action: String, timeout: Int) -> [String: Any] {
+            ["type": "command", "command": wrapper + " " + action, "timeout": timeout]
+        }
+
+        /// Merge the named hook while preserving every other named hook. Adapter paths can move,
+        /// but a user change to the generated block or published recipe makes the block user-owned.
         public static func mergeHooks(existing: String?, scriptDir: String) -> MergeOutcome {
             guard var root = try? parsedObject(existing) else { return .unparseable }
-            let block = hookBlock(scriptDir: scriptDir)
+            let wrapper = shellQuote(scriptDir + "/" + wrapperName)
+            let block = hookBlock(wrapper: wrapper, timeout: AgentHooksInstall.statusHookTimeout)
             if let current = root[hookName] {
                 if serialize([hookName: current]) == serialize([hookName: block]) { return .unchanged }
-                let commands = (current as? [String: Any]).flatMap(handlerCommands) ?? []
-                guard !commands.isEmpty, commands.allSatisfy(isAdapterCommand) else { return .userOwned }
+                guard let existingBlock = current as? [String: Any] else { return .userOwned }
+                let generated = adapterShape(block, key: "command", wrapper: wrapperName, actions: actions)
+                let installed = adapterShape(existingBlock, key: "command", wrapper: wrapperName, actions: actions)
+                guard installed == generated || matchesCookbook(existingBlock) else { return .userOwned }
             }
             root[hookName] = block
             return .merged(contents: serialize(root, escapingSlashes: false))
         }
 
-        static func isAdapterCommand(_ command: String) -> Bool {
-            AgentHooksInstall.isAdapterCommand(command, names: [wrapperName, cookbookAdapterName], actions: actions)
-        }
-
-        // every handler's command in a named hook, flat events and matcher groups alike; nil for any other key or a
-        // handler without a command, such as `"enabled": false`, so a block we did not generate reads as foreign
-        private static func handlerCommands(_ block: [String: Any]) -> [String]? {
-            var commands: [String] = []
-            for value in block.values {
-                guard let entries = value as? [[String: Any]] else { return nil }
-                for entry in entries {
-                    let handlers = entry["hooks"].map { $0 as? [[String: Any]] } ?? [entry]
-                    guard let handlers else { return nil }
-                    for handler in handlers {
-                        guard let command = handler["command"] as? String else { return nil }
-                        commands.append(command)
-                    }
-                }
-            }
-            return commands
+        private static func matchesCookbook(_ block: [String: Any]) -> Bool {
+            var recipe = hookBlock(wrapper: cookbookAdapterName, timeout: 5)
+            recipe["PostToolUse"] = [["matcher": "", "hooks": [handler(cookbookAdapterName, "tool-done", timeout: 5)]]]
+            return adapterShape(block, key: "command", wrapper: cookbookAdapterName, actions: actions) == serialize(recipe)
         }
     }
 
-    /// isAdapterCommand accepts only a path named in `names`, bare or wrapped in one pair of quotes, followed by one of
+    /// isAdapterCommand accepts only a path for `wrapper`, bare or shell-quoted, followed by one of
     /// `actions`, so a command with anything chained onto it is the user's.
-    static func isAdapterCommand(_ command: String, names: Set<String>, actions: Set<String>) -> Bool {
+    private static func isAdapterCommand(_ command: String, wrapper: String, actions: Set<String>) -> Bool {
         guard let space = command.lastIndex(of: " "), actions.contains(String(command[command.index(after: space)...])) else {
             return false
         }
         var path = Substring(command[..<space])
+        if path.first == "'", path.last == "'", path.count > 1 {
+            let unquoted = path.dropFirst().dropLast().replacingOccurrences(of: "'\\''", with: "'")
+            return shellQuote(unquoted) == String(path) && unquoted.split(separator: "/").last.map { $0 == wrapper } == true
+        }
         var rejected = "'\";|&`<>()\n \t"
-        if let quote = path.first, quote == "'" || quote == "\"", path.count > 1, path.last == quote {
+        if path.first == "\"", path.last == "\"", path.count > 1 {
             path = path.dropFirst().dropLast()
             rejected.removeLast(2)
         }
         guard !path.contains(where: { rejected.contains($0) }) else { return false }
-        return path.split(separator: "/").last.map { names.contains(String($0)) } ?? false
+        return path.split(separator: "/").last.map { $0 == wrapper } == true
+    }
+
+    /// Compare the whole JSON shape after reducing recognized adapter invocations to filename and action.
+    private static func adapterShape(_ object: [String: Any], key: String, wrapper: String, actions: Set<String>) -> String {
+        func normalized(_ dictionary: [String: Any]) -> [String: Any] {
+            var result = dictionary
+            for (field, value) in dictionary {
+                if field == key, let command = value as? String,
+                   isAdapterCommand(command, wrapper: wrapper, actions: actions),
+                   let action = command.split(separator: " ").last {
+                    result[field] = "\(wrapper) \(action)"
+                } else if let nested = value as? [String: Any] {
+                    result[field] = normalized(nested)
+                } else if let entries = value as? [[String: Any]] {
+                    result[field] = entries.map(normalized)
+                }
+            }
+            return result
+        }
+        return serialize(normalized(object))
     }
 
     /// GitHub Copilot CLI hooks: one agterm-owned file among the `*.json` files Copilot loads from its `hooks`
@@ -202,13 +213,11 @@ public enum AgentHooksInstall {
         /// The actions the adapter takes as its one argument.
         static let actions: Set<String> = ["work", "ask", "stop", "end"]
 
-        private static let handlerKeys: Set<String> = ["type", "bash", "command", "timeoutSec", "matcher"]
-
         /// The outcome of writing the hooks file over an existing one.
         public enum MergeOutcome: Equatable, Sendable {
             case merged(contents: String)
             case unchanged
-            /// The file holds a hook that is not our adapter's.
+            /// The file differs from the generated hooks.
             case userOwned
             case unparseable
         }
@@ -242,17 +251,17 @@ public enum AgentHooksInstall {
             ]]
         }
 
-        /// mergeHooks returns the hooks file to write over `existing` (nil or blank = no file yet), rewriting a file only
-        /// while every hook in it runs our adapter with one action.
+        /// Rewrite the generated hooks file when the adapter moves. A change to the rest of the file is user-owned.
         public static func mergeHooks(existing: String?, scriptDir: String) -> MergeOutcome {
-            let contents = serialize(hooksFile(scriptDir: scriptDir), escapingSlashes: false)
+            let generated = hooksFile(scriptDir: scriptDir)
+            let contents = serialize(generated, escapingSlashes: false)
             guard let existing, !existing.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 return .merged(contents: contents)
             }
             guard let root = try? parsedObject(existing) else { return .unparseable }
             if serialize(root, escapingSlashes: false) == contents { return .unchanged }
-            let isOurs: (String) -> Bool = { isAdapterCommand($0, names: [wrapperName], actions: actions) }
-            guard let commands = commands(in: root), !commands.isEmpty, commands.allSatisfy(isOurs) else { return .userOwned }
+            guard adapterShape(root, key: "bash", wrapper: wrapperName, actions: actions)
+                == adapterShape(generated, key: "bash", wrapper: wrapperName, actions: actions) else { return .userOwned }
             return .merged(contents: contents)
         }
 
@@ -284,21 +293,6 @@ public enum AgentHooksInstall {
             ]]
         }
 
-        // every handler's command; nil for any shape we would not write, such as a top-level `disableAllHooks`, an `env`
-        // or `cwd` on a handler, a handler with no command, or an event the user emptied to switch it off
-        private static func commands(in root: [String: Any]) -> [String]? {
-            guard Set(root.keys).isSubset(of: ["version", "hooks"]), let hooks = root["hooks"] as? [String: Any] else { return nil }
-            var commands: [String] = []
-            for value in hooks.values {
-                guard let handlers = value as? [[String: Any]], !handlers.isEmpty else { return nil }
-                for handler in handlers {
-                    let lines = ["bash", "command"].compactMap { handler[$0] }
-                    guard Set(handler.keys).isSubset(of: handlerKeys), !lines.isEmpty, let lines = lines as? [String] else { return nil }
-                    commands += lines
-                }
-            }
-            return commands
-        }
     }
 
     public enum Codex {

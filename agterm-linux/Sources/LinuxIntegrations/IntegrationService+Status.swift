@@ -670,7 +670,7 @@ extension IntegrationService {
                                                           ? "Copilot CLI hooks are not installed." : "Copilot CLI hooks can be updated.")
             case .userOwned:
                 configuration = IntegrationItemStatus(kind: .copilotHooks, state: .conflict, path: path.path,
-                                                      detail: "The hooks file runs commands that are not agterm's.")
+                                                      detail: "The hooks file contains custom or edited hooks.")
             case .unparseable:
                 configuration = IntegrationItemStatus(kind: .copilotHooks, state: .conflict, path: path.path,
                                                       detail: "The hooks file is invalid JSON.")
@@ -704,7 +704,7 @@ extension IntegrationService {
                                                           ? "Antigravity CLI hooks can be updated." : "Antigravity CLI hooks are not installed.")
             case .userOwned:
                 configuration = IntegrationItemStatus(kind: .agyHooks, state: .conflict, path: path.path,
-                                                      detail: "hooks.json has its own \"agterm-status\" hook.")
+                                                      detail: "hooks.json has a custom \"agterm-status\" hook.")
             case .unparseable:
                 configuration = IntegrationItemStatus(kind: .agyHooks, state: .conflict, path: path.path,
                                                       detail: "hooks.json is invalid JSON.")

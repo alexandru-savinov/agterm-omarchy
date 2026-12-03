@@ -158,9 +158,9 @@ private extension IntegrationService {
         var warnings: [String] = []
         var conflicts: [String] = []
         var operations: [IntegrationOperation] = []
-        appendCopilotPlan(steps: &steps, warnings: &warnings, conflicts: &conflicts, operations: &operations)
-        appendAgyPlan(steps: &steps, conflicts: &conflicts, operations: &operations)
-        guard !operations.isEmpty else {
+        let copilot = appendCopilotPlan(steps: &steps, warnings: &warnings, conflicts: &conflicts, operations: &operations)
+        let agy = appendAgyPlan(steps: &steps, conflicts: &conflicts, operations: &operations)
+        guard copilot || agy else {
             return IntegrationPlan(kind: .hooks, steps: steps, warnings: warnings, conflicts: conflicts, operations: [])
         }
         guard let source = environment.resource(named: "agent-status") else {

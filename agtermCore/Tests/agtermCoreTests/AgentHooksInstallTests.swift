@@ -858,13 +858,6 @@ struct AgentHooksInstallTests {
       }
     """
 
-    private static let agyCookbookBlock = """
-      "agterm-status": {
-        "PreInvocation": [{"type": "command", "command": "\\"$HOME/.config/agterm/hooks/agy/agy-status-hook.sh\\" invocation", "timeout": 5}],
-        "PostToolUse": [{"matcher": "", "hooks": [{"type": "command", "command": "\\"$HOME/.config/agterm/hooks/agy/agy-status-hook.sh\\" tool-done"}]}]
-      }
-    """
-
     private func agyMerged(_ existing: String?) throws -> String {
         guard case .merged(let contents) = AgentHooksInstall.Agy.mergeHooks(existing: existing, scriptDir: scriptDir) else {
             Issue.record("expected a merge")
@@ -885,12 +878,22 @@ struct AgentHooksInstallTests {
     }
 
     @Test func agyMergeReplacesTheCookbookBlockAndKeepsOtherHooks() throws {
-        let existing = "{\n" + Self.agyChatBlock + ",\n" + Self.agyCookbookBlock + "\n}\n"
+        let rootDirectory = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let recipe = try String(contentsOf: rootDirectory
+            .appendingPathComponent("cookbook/antigravity-agent-status/agy-status-hooks.json"), encoding: .utf8)
+        var installed = object(recipe)
+        installed["chat"] = object("{\n" + Self.agyChatBlock + "\n}")["chat"]
+        let existing = String(decoding: try JSONSerialization.data(withJSONObject: installed), as: UTF8.self)
         let contents = try agyMerged(existing)
         let root = object(contents)
         #expect(NSDictionary(dictionary: root["chat"] as? [String: Any] ?? [:]).isEqual(object(existing)["chat"]))
         #expect(!contents.contains("agy-status-hook.sh"))
         #expect(contents.contains("agterm-agy-status.sh"))
+
+        let modified = existing.replacingOccurrences(of: "ask_question|ask_permission", with: "ask_permission")
+        try #require(modified != existing)
+        #expect(AgentHooksInstall.Agy.mergeHooks(existing: modified, scriptDir: scriptDir) == .userOwned)
     }
 
     @Test func agyMergeOfItsOwnOutputChangesNothing() throws {
@@ -928,12 +931,18 @@ struct AgentHooksInstallTests {
     }
 
     @Test(arguments: [
-        #""$HOME/.config/agterm/hooks/agy/agy-status-hook.sh" tool-done"#,
-        "'/Users/me/my dir/agterm-agy-status.sh' ask",
-        "/opt/agterm/agterm-agy-status.sh invocation",
+        #""$HOME/my hooks/agterm-agy-status.sh""#,
+        "'/Users/me/my dir/agterm-agy-status.sh'",
+        AgentHooksInstall.shellQuote("/Users/me/it's here/agterm-agy-status.sh"),
+        "/opt/agterm/agterm-agy-status.sh",
     ])
-    func agyAdapterCommandAcceptsEachQuoting(_ command: String) {
-        #expect(AgentHooksInstall.Agy.isAdapterCommand(command))
+    func agyMoveAcceptsEachAdapterQuoting(_ wrapper: String) throws {
+        let contents = try agyMerged(nil)
+        let originalWrapper = AgentHooksInstall.shellQuote(scriptDir + "/agterm-agy-status.sh")
+        let escapedWrapper = wrapper.replacingOccurrences(of: "\"", with: "\\\"")
+        let moved = contents.replacingOccurrences(of: originalWrapper, with: escapedWrapper)
+        try #require(moved != contents)
+        #expect(AgentHooksInstall.Agy.mergeHooks(existing: moved, scriptDir: scriptDir) == .merged(contents: contents))
     }
 
     @Test(arguments: ["not json", "[1, 2]"])

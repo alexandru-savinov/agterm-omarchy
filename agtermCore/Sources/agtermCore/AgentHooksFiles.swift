@@ -186,6 +186,22 @@ public struct AgentHooksFiles {
         }
     }
 
+    /// Publish an independent backup of the original bytes without replacing an existing backup.
+    private func saveFirstHookBackup(at path: URL, target: URL) throws {
+        let fm = FileManager.default
+        let backup = URL(fileURLWithPath: AgentHooksInstall.backupPath(for: path.path))
+        if let attributes = try? fm.attributesOfItem(atPath: backup.path) {
+            guard attributes[.type] as? FileAttributeType == .typeRegular, fm.isReadableFile(atPath: backup.path) else {
+                throw Failure(message: "The existing hook backup cannot be used.")
+            }
+            return
+        }
+        let staged = backup.deletingLastPathComponent().appendingPathComponent(".agterm-hooks-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: staged) }
+        try fm.copyItem(at: target, to: staged)
+        try fm.linkItem(at: staged, to: backup)
+    }
+
     /// mergeClaudeSettings returns true when the merge was skipped (unreadable or invalid JSON) and the file left alone.
     private func mergeClaudeSettings() throws -> Bool {
         let claudeDir = home.appendingPathComponent(".claude")
@@ -259,11 +275,10 @@ public struct AgentHooksFiles {
         case .userOwned: return .userOwned
         case .unparseable: return .unparseable
         case .merged(let contents):
-            let mode = AgentHooksInstall.posixMode(ofFile: (Self.symlinkTarget(of: hooks) ?? hooks).path)
+            let target = Self.symlinkTarget(of: hooks) ?? hooks
+            let mode = AgentHooksInstall.posixMode(ofFile: target.path)
             do {
-                if let existing, !existing.isEmpty {
-                    try AgentHooksInstall.writeFile(existing, toPath: AgentHooksInstall.backupPath(for: hooks.path), posixMode: mode)
-                }
+                if existing != nil { try saveFirstHookBackup(at: hooks, target: target) }
                 try writePreservingSymlink(contents, to: hooks, posixMode: mode)
             } catch {
                 return .writeFailed
@@ -272,8 +287,7 @@ public struct AgentHooksFiles {
         }
     }
 
-    // only an existing Copilot root is touched; the file is ours alone, so it gets no backup, and a failed write is
-    // reported like agy's so the installer's later steps still run
+    // Only an existing Copilot root is touched. Report a failed write like agy's so the later steps still run.
     private func installCopilotHooks() -> CopilotResult {
         let configDir = copilotHome ?? URL(fileURLWithPath: AgentHooksInstall.Copilot.configDirectory(home: home.path))
         guard FileManager.default.fileExists(atPath: configDir.path) else { return .noCopilot }
@@ -289,7 +303,9 @@ public struct AgentHooksFiles {
         case .merged(let contents):
             do {
                 try FileManager.default.createDirectory(at: hooksDir, withIntermediateDirectories: true)
-                let mode = AgentHooksInstall.posixMode(ofFile: (Self.symlinkTarget(of: target) ?? target).path)
+                let resolved = Self.symlinkTarget(of: target) ?? target
+                let mode = AgentHooksInstall.posixMode(ofFile: resolved.path)
+                if existing != nil { try saveFirstHookBackup(at: target, target: resolved) }
                 try writePreservingSymlink(contents, to: target, posixMode: mode)
             } catch {
                 return .writeFailed
@@ -461,7 +477,7 @@ extension AgentHooksFiles.AgyResult {
         case .alreadyConfigured:
             return "agy hooks are already present in ~/.gemini/config/hooks.json."
         case .userOwned:
-            return "~/.gemini/config/hooks.json has its own \"agterm-status\" hook, so agterm left it untouched."
+            return "~/.gemini/config/hooks.json has a custom \"agterm-status\" hook, so agterm left it untouched."
         case .unparseable:
             return "Your ~/.gemini/config/hooks.json isn't valid JSON, so agterm left it untouched. Fix it and run this again."
         case .unreadable:
@@ -493,7 +509,7 @@ extension AgentHooksFiles.CopilotResult {
             return "Copilot CLI hooks are set up in \(file), but \(cookbook) was left in place because it differs from the "
                 + "published recipe or could not be read or moved; remove agterm's hooks from it, then restart Copilot."
         case .userOwned:
-            return "\(file) holds hooks agterm did not write, so agterm left it untouched."
+            return "\(file) holds custom or edited hooks, so agterm left it untouched."
         case .unparseable:
             return "Your \(file) isn't valid JSON, so agterm left it untouched. Fix or remove it and run this again."
         case .unreadable:

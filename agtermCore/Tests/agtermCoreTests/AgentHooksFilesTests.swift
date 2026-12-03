@@ -215,6 +215,34 @@ struct AgentHooksFilesTests {
         #expect(!FileManager.default.fileExists(atPath: home.appendingPathComponent(".copilot").path))
     }
 
+    @Test func sharedInstallerBacksUpHookRewritesAndKeepsTheOriginalBackup() throws {
+        let home = try makeHome()
+        let fm = FileManager.default
+        defer { try? fm.removeItem(at: home) }
+        let agy = home.appendingPathComponent(".gemini/config/hooks.json")
+        let copilot = home.appendingPathComponent(".copilot/hooks/agterm-status.json")
+        for config in [agy, copilot] {
+            try fm.createDirectory(at: config.deletingLastPathComponent(), withIntermediateDirectories: true)
+        }
+        let original = Data([0xEF, 0xBB, 0xBF]) + Data("{ \"mine\": {} }\n".utf8)
+        try original.write(to: agy)
+        let files = AgentHooksFiles(source: scripts, home: home, toolPath: toolPath)
+        let first = try files.install()
+        try #require(first.agy == .merged && first.copilot == .installed)
+        let agyBackup = URL(fileURLWithPath: AgentHooksInstall.backupPath(for: agy.path))
+        let copilotBackup = URL(fileURLWithPath: AgentHooksInstall.backupPath(for: copilot.path))
+        let oldAgy = try String(contentsOf: agy, encoding: .utf8)
+            .replacingOccurrences(of: files.destination.path, with: "/old agterm hooks")
+        let oldCopilot = try String(contentsOf: copilot, encoding: .utf8)
+            .replacingOccurrences(of: files.destination.path, with: "/old agterm hooks")
+        try oldAgy.write(to: agy, atomically: true, encoding: .utf8)
+        try oldCopilot.write(to: copilot, atomically: true, encoding: .utf8)
+        let second = try files.install()
+        #expect(second.agy == .merged && second.copilot == .installed)
+        #expect(try Data(contentsOf: agyBackup) == original)
+        #expect(try Data(contentsOf: copilotBackup) == Data(oldCopilot.utf8))
+    }
+
     @Test func copilotHomeOverridesTheDefaultRootWithoutFallback() throws {
         let home = try makeHome()
         defer { try? FileManager.default.removeItem(at: home) }
