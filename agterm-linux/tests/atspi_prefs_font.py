@@ -96,9 +96,9 @@ def glyph_pixels(process, destination):
              if left >= 0 and left % 3 == 0 and right % 3 == 0 and right - left > width * 3 // 2]
     if not spans:
         return None
-    top, bottom = spans[0][0], spans[-1][0]
-    left, right = min(item[1] for item in spans), max(item[2] for item in spans)
-    points = [(x, y) for y in range(top, bottom + 1) for x in range(left, right + 1)
+    # The terminal card has rounded corners. A rectangle enclosing all rows includes chrome
+    # near its corners and changes with window size even when the specimen's font is unchanged.
+    points = [(x, y) for y, left, right in spans for x in range(left, right + 1)
               if rows[y][x * 3:x * 3 + 3] != BACKGROUND]
     if not points:
         return None
