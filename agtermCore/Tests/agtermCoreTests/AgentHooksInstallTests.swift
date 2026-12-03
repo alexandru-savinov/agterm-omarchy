@@ -58,6 +58,30 @@ struct AgentHooksInstallTests {
         #expect(second.json == first.json)
     }
 
+    @Test func guardedClaudeHooksAddTheStockTimeoutAndPreserveACustomOne() throws {
+        let launcher = "/opt/personal/lib/agterm/bin/agterm-agent-status"
+        let stop = "[ -x '\(launcher)' ] || exit 0; exec '\(launcher)' completed --auto-reset"
+        let existing = """
+        {"hooks":{"Stop":[{"hooks":[{"type":"command","command":"\(stop)"},
+        {"type":"command","command":"\(stop)","timeout":17}]}]}}
+        """
+        let installed = try AgentHooksInstall.configureClaudeSettings(
+            existing: existing, scriptDir: scriptDir, guardedExecutable: launcher, install: true)
+        let group = try #require(events(installed.json)["Stop"]?.first)
+        let hooks = try #require(group["hooks"] as? [[String: Any]])
+        #expect(hooks.compactMap { $0["timeout"] as? Int } == [5, 17])
+        let repeated = try AgentHooksInstall.configureClaudeSettings(
+            existing: installed.json, scriptDir: scriptDir, guardedExecutable: launcher, install: true)
+        #expect(!repeated.changed)
+
+        let removed = try AgentHooksInstall.configureClaudeSettings(
+            existing: installed.json, scriptDir: scriptDir, guardedExecutable: launcher, install: false)
+        let remaining = try #require(events(removed.json)["Stop"]?.first?["hooks"] as? [[String: Any]])
+        #expect(remaining.count == 1)
+        #expect(remaining.first?["timeout"] as? Int == 17)
+        #expect(remaining.first?["command"] as? String == stop)
+    }
+
     @Test func mergePreservesUnrelatedHooksAndKeys() throws {
         let existing = """
         {

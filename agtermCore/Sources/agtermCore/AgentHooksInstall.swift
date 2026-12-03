@@ -447,14 +447,19 @@ public enum AgentHooksInstall {
             var entries = original.compactMap { entry -> [String: Any]? in
                 guard claudeMatcherMatches(entry, hook.matcher),
                       let commands = entry["hooks"] as? [[String: Any]] else { return entry }
-                let kept = commands.filter { item in
-                    if legacy.contains(where: { isClaudeCommand(item, $0) }) { return false }
-                    guard isGuardedClaudeCommand(item, state: hook.state) else { return true }
-                    guard install, !keptLauncher, isClaudeCommand(item, command) else { return false }
+                var addedTimeout = false
+                let kept = commands.compactMap { item -> [String: Any]? in
+                    if legacy.contains(where: { isClaudeCommand(item, $0) }) { return nil }
+                    guard isGuardedClaudeCommand(item, state: hook.state) else { return item }
+                    guard install, !keptLauncher, isClaudeCommand(item, command) else { return nil }
                     keptLauncher = true
-                    return true
+                    guard item["timeout"] == nil else { return item }
+                    var updated = item
+                    updated["timeout"] = statusHookTimeout
+                    addedTimeout = true
+                    return updated
                 }
-                guard kept.count != commands.count else { return entry }
+                guard addedTimeout || kept.count != commands.count else { return entry }
                 changed = true
                 if kept.isEmpty, Set(entry.keys).isSubset(of: ["matcher", "hooks"]) { return nil }
                 var updated = entry
@@ -486,7 +491,9 @@ public enum AgentHooksInstall {
     }
 
     private static func isClaudeCommand(_ item: [String: Any], _ command: String) -> Bool {
-        (item as? [String: String]) == ["type": "command", "command": command]
+        var fields = item
+        if let timeout = fields.removeValue(forKey: "timeout"), timeout as? Int != statusHookTimeout { return false }
+        return (fields as? [String: String]) == ["type": "command", "command": command]
     }
 
     private static func isGuardedClaudeCommand(_ item: [String: Any], state: String) -> Bool {

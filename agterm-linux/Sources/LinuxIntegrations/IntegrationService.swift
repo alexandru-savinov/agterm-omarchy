@@ -16,7 +16,7 @@ public struct IntegrationService: Sendable {
     public func status(agentActivation: Bool = false) -> IntegrationSnapshot {
         if agentActivation {
             return IntegrationSnapshot(items: [cliStatus()] + IntegrationHookAgent.allCases.map(activationStatus)
-                                       + [skillStatus()])
+                                       + [copilotHooksStatus(), agyHooksStatus(), skillStatus()])
         }
         return IntegrationSnapshot(items: [
             cliStatus(), claudeHooksStatus(), codexHooksStatus(), piHooksStatus(),

@@ -17,8 +17,8 @@ struct IntegrationAgentHooksTests {
         #expect(!FileManager.default.fileExists(atPath: fixture.home.appendingPathComponent(".gemini").path))
     }
 
-    @Test("hooks install beside the user's own agy hooks, backed up, and idempotent")
-    func installs() throws {
+    @Test("hooks install beside the user's own agy hooks, backed up, and idempotent", arguments: [false, true])
+    func installs(agentActivation: Bool) throws {
         let fixture = try Fixture()
         try fixture.makeHookResources()
         try FileManager.default.createDirectory(at: fixture.home.appendingPathComponent(".copilot"),
@@ -29,15 +29,17 @@ struct IntegrationAgentHooksTests {
         #expect(service.status()[.copilotHooks]?.state == .notInstalled)
         #expect(service.status()[.agyHooks]?.state == .notInstalled)
 
-        #expect(try service.apply(service.planHooks()).succeeded)
-        #expect(service.status()[.copilotHooks]?.state == .installed)
-        #expect(service.status()[.agyHooks]?.state == .installed)
+        let plan = try agentActivation ? service.planAgentHooks() : service.planHooks()
+        #expect(try service.apply(plan).succeeded)
+        #expect(service.status(agentActivation: agentActivation)[.copilotHooks]?.state == .installed)
+        #expect(service.status(agentActivation: agentActivation)[.agyHooks]?.state == .installed)
         let merged = try String(contentsOf: agy, encoding: .utf8)
         #expect(merged.contains("echo done") && merged.contains(AgentHooksInstall.Agy.wrapperName))
         #expect(FileManager.default.fileExists(atPath: agy.path + ".bak"))
         let copilot = fixture.home.appendingPathComponent(".copilot/hooks/\(AgentHooksInstall.Copilot.fileName)")
         #expect(try String(contentsOf: copilot, encoding: .utf8).contains(AgentHooksInstall.Copilot.wrapperName))
-        #expect(try service.planHooks().canApply == false)
+        let repeatPlan = try agentActivation ? service.planAgentHooks() : service.planHooks()
+        #expect(repeatPlan.canApply == false)
     }
 
     @Test("files holding foreign or invalid hooks are conflicts and stay untouched")
