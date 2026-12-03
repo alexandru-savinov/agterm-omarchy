@@ -14,7 +14,7 @@ base name of the calling object with the main executable spelled `main`.
     GL_CREATE kind= name=                  GL_DELETE kind= name= err=<hex|none>      GL_ERROR value=
     TEX_IMAGE width= height= name=         NEW_BEGIN / NEW_END surface=              DRAW_BEGIN / DRAW_END surface=
     FREE_BEGIN / FREE_END surface=         SYMBOL_MISSING name=                      END
-    FREE_DECLINED surface=                 a try_free whose threads still ran: the attempt and its bracket are void
+    FREE_DECLINED surface=                 a try_free that left the surface live and still owes a binding restore
     GATE_BEGIN gdk=                       GATE_END gdk= ok=<0|1>
     HOST call=<area_context|get_current|make_current|clear_current|ref|unref> arg= ret=
 
@@ -131,7 +131,7 @@ class Replay:
         self.gtk_traffic = False
         self.ended = False
         self.host = []
-        self.frees = []
+        self.free_attempts = []
         self.host_floor = 0
         self.refs = collections.Counter()
 
@@ -400,8 +400,8 @@ class Replay:
             if seed.surface is surface and self.path == seed.path:
                 seed.live_at_free = seed.key in self.ledger
         self.open_bracket(record, "free", surface)
-        self.frees.append({"surface": surface, "path": self.path, "pre": self.host[self.host_floor:],
-                           "post": len(self.host)})
+        self.free_attempts.append({"surface": surface, "path": self.path, "pre": self.host[self.host_floor:],
+                                   "post": len(self.host)})
 
     def on_free_end(self, record):
         opened = self.bracket(record, "free")
@@ -409,7 +409,7 @@ class Replay:
             return
         del self.brackets[record["tid"]]
         surface = opened[1]
-        self.frees[-1]["post"] = self.host_floor = len(self.host)
+        self.free_attempts[-1]["post"] = self.host_floor = len(self.host)
         if self.path:
             self.path_state[self.path]["frees"] += 1
         if surface.pointer == record["surface"]:
@@ -425,8 +425,7 @@ class Replay:
             return
         del self.brackets[record["tid"]]
         opened[1].freed_in = None
-        self.frees.pop()
-        self.host_floor = len(self.host)
+        self.free_attempts[-1]["post"] = self.host_floor = len(self.host)
         for seed in self.seeds.values():
             if seed.surface is opened[1]:
                 seed.live_at_free = False
@@ -482,7 +481,7 @@ class Replay:
         self.path = None
 
     def check_host(self):
-        for free in self.frees:
+        for free in self.free_attempts:
             self.path = free["path"]
             prior = self.check_save(free)
             if prior is not None:
