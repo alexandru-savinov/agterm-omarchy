@@ -8,6 +8,7 @@ enum LinuxSoftwareRenderingFallback {
     static let guardKey = "AGTERM_GL_SOFTWARE_FALLBACK"
     /// `AGTERM_DISABLE_GL_FALLBACK=1` keeps the GL-error overlay instead of relaunching.
     static let disableKey = "AGTERM_DISABLE_GL_FALLBACK"
+    static let noticeTimeout: UInt32 = 20
 
     static let softwareSetting = "To try software rendering, set share/agterm/RENDERER in the installation " +
         "to software, or launch with LIBGL_ALWAYS_SOFTWARE=1."

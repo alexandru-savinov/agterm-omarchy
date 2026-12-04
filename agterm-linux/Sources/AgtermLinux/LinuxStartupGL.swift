@@ -95,7 +95,7 @@ import agtermCore
         controller.fallbackNoticeCancel = MainTimer.schedule(after: 0) { [weak controller] in
             guard let controller else { return }
             controller.fallbackNoticeCancel = nil
-            controller.showToast(notice, timeout: 0)
+            controller.showToast(notice, timeout: LinuxSoftwareRenderingFallback.noticeTimeout)
         }
     }
 

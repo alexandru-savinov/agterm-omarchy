@@ -94,6 +94,11 @@ struct LinuxSoftwareRenderingFallbackTests {
         #expect(Fallback.notice(renderer: renderer)?.contains("restarted with software rendering.") == true)
     }
 
+    @Test("the fallback notice uses a 20-second timeout")
+    func noticeTimeout() {
+        #expect(Fallback.noticeTimeout == 20)
+    }
+
     @Test func glFailureExplainsThePackagedSoftwareSetting() {
         let presentation = LinuxSurfaceFailurePresentation.resolve(.glContext, role: .main)
         #expect(presentation.message.contains("share/agterm/RENDERER"))
