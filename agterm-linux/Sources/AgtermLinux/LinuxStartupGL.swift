@@ -89,7 +89,9 @@ import Glibc
         let renderer = owner != nil && gdk_gl_context_get_current() == owner
             ? agterm_get_current_gl_renderer().map { String(cString: $0) } : nil
         log("agterm: OpenGL renderer after software-rendering retry: \(renderer ?? "unknown")")
-        controller?.showToast(LinuxSoftwareRenderingFallback.notice(renderer: renderer), timeout: 0)
+        if let notice = LinuxSoftwareRenderingFallback.notice(renderer: renderer) {
+            controller?.showToast(notice, timeout: 0)
+        }
     }
 
     private static func log(_ line: String) {

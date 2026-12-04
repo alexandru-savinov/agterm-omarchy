@@ -12,11 +12,10 @@ enum LinuxSoftwareRenderingFallback {
     static let softwareSetting = "To try software rendering, set share/agterm/RENDERER in the installation " +
         "to software, or launch with LIBGL_ALWAYS_SOFTWARE=1."
 
-    static func notice(renderer: String?) -> String {
-        let driver = renderer?.split(separator: " ").first?.lowercased()
-        let verified = driver.map { ["llvmpipe", "softpipe", "swrast"].contains($0) } ?? false
-        let outcome = verified ? "software rendering." : "software rendering requested."
-        return "OpenGL failed with the default renderer, so agterm restarted with \(outcome) " + softwareSetting
+    static func notice(renderer: String?) -> String? {
+        guard let driver = renderer?.split(separator: " ").first?.lowercased(),
+              ["llvmpipe", "softpipe", "swrast"].contains(driver) else { return nil }
+        return "OpenGL failed with the default renderer, so agterm restarted with software rendering. " + softwareSetting
     }
 
     /// Mesa's own boolean reading of the variable (`env_var_as_boolean`): only these spellings select

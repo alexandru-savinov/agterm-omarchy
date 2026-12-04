@@ -84,14 +84,14 @@ struct LinuxSoftwareRenderingFallbackTests {
         #expect(LinuxSurfaceFailureInjection.failure(for: .split, environment: hardware) == nil)
     }
 
-    @Test(arguments: [nil, "NVIDIA RTX A4000", "Mesa Intel(R) Arc(TM)"])
-    func unverifiedNoticeDescribesOnlyTheRequest(renderer: String?) {
-        #expect(Fallback.notice(renderer: renderer).contains("software rendering requested"))
+    @Test(arguments: [nil, "", "NVIDIA RTX A4000", "Mesa Intel(R) Arc(TM)"])
+    func unverifiedRendererDoesNotProduceANotice(renderer: String?) {
+        #expect(Fallback.notice(renderer: renderer) == nil)
     }
 
     @Test(arguments: ["llvmpipe (LLVM 21.1.8, 256 bits)", "softpipe", "swrast"])
     func verifiedNoticeDescribesTheActiveRenderer(renderer: String) {
-        #expect(Fallback.notice(renderer: renderer).contains("restarted with software rendering."))
+        #expect(Fallback.notice(renderer: renderer)?.contains("restarted with software rendering.") == true)
     }
 
     @Test func glFailureExplainsThePackagedSoftwareSetting() {

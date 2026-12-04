@@ -370,8 +370,8 @@ The Omarchy build requires desktop OpenGL 4.3 or newer for terminal rendering.
 On a fresh launch, agterm checks a GTK terminal GL context before restoring windows or running launch hooks.
 If the context is unavailable, fails to become current, or reports an older version (such as OpenGL 4.2 on some virgl VMs),
 agterm logs the reason and restarts once with `LIBGL_ALWAYS_SOFTWARE=1`.
-After a terminal draws, the notice confirms software rendering if the active renderer reports a recognized software driver.
-If a driver ignores the Mesa setting, agterm reports that software rendering was requested.
+After a terminal draws, agterm shows a notice only if the active renderer reports a recognized software driver.
+The startup log records the renderer reported after the retry.
 
 On Mesa 26.3.1 with affected GTK builds, the packaged launcher retries GTK's failed
 EGL window-config query for desktop OpenGL before agterm decides whether to restart.
