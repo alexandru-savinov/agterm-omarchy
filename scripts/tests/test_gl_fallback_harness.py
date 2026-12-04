@@ -13,13 +13,36 @@ SPEC = importlib.util.spec_from_file_location("atspi_gl_fallback", ROOT / "agter
 fallback = importlib.util.module_from_spec(SPEC)
 with patch.dict(sys.modules, {
     "atspi_launcher_environment": SimpleNamespace(make_debug_payload=None),
-    "atspi_smoke": SimpleNamespace(BIN=None, app_stderr_sink=None, control_json=None, find_app=None,
+    "atspi_smoke": SimpleNamespace(Atspi=SimpleNamespace(CoordType=SimpleNamespace(WINDOW=object())),
+                                   BIN=None, app_stderr_sink=None, control_json=None, find_app=None,
                                    named_prefix=None, stop=None, wait_for=None, window_list=None, window_sessions=None),
 }):
     SPEC.loader.exec_module(fallback)
 
 
 class GLFallbackHarnessTests(unittest.TestCase):
+    def test_fallback_notice_requires_positive_bounds(self):
+        bounds = SimpleNamespace(width=0, height=24)
+        component = Mock()
+        component.get_extents.return_value = bounds
+        notice = SimpleNamespace(get_component_iface=lambda: component)
+        with (
+            patch.object(fallback, "find_app", return_value=object()),
+            patch.object(fallback, "named_prefix", return_value=notice),
+        ):
+            self.assertIsNone(fallback.fallback_notice_bounds(42))
+            bounds.width, bounds.height = 240, 0
+            self.assertIsNone(fallback.fallback_notice_bounds(42))
+            bounds.height = 24
+            self.assertIs(fallback.fallback_notice_bounds(42), bounds)
+            component.get_extents.assert_called_with(fallback.Atspi.CoordType.WINDOW)
+
+    def test_snapshot_allocation_warning_fails_recovery(self):
+        warning = "Gtk-WARNING **: Trying to snapshot AdwToastWidget 0x1 without a current allocation"
+        with self.assertRaisesRegex(AssertionError, "without a current allocation"):
+            fallback.assert_no_snapshot_allocation_warnings([fallback.RELAUNCH_LINE, warning])
+        fallback.assert_no_snapshot_allocation_warnings([fallback.RELAUNCH_LINE])
+
     def test_legs_do_not_inherit_driver_or_injection_settings(self):
         parent = {
             "LIBGL_ALWAYS_SOFTWARE": "1",

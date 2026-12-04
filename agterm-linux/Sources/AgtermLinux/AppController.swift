@@ -32,6 +32,7 @@ final class AppController {
     var switcherRows: [UUID: OpaquePointer] = [:]  // that card's rows, built once per cycle
     var switcherRevealTick: guint = 0  // pending frame-clock retry revealing the highlighted row
     var toastOverlay: OpaquePointer? // AdwToastOverlay wrapping the content, for transient banners
+    var fallbackNoticeCancel: (@MainActor () -> Void)?
     var bottomBar: OpaquePointer?    // the sidebar footer toolbar (compact/tall padding setting)
     var sidebarHeader: OpaquePointer? // sidebar AdwHeaderBar (hidden-toolbar mode)
     var contentHeader: OpaquePointer? // content AdwHeaderBar (hidden-toolbar mode)

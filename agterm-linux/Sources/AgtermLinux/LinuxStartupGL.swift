@@ -1,6 +1,7 @@
 import CGtk
 import Foundation
 import Glibc
+import agtermCore
 
 /// Resolve the startup renderer before activation can restore windows or start any hooks or panes.
 @MainActor enum LinuxStartupGL {
@@ -89,8 +90,12 @@ import Glibc
         let renderer = owner != nil && gdk_gl_context_get_current() == owner
             ? agterm_get_current_gl_renderer().map { String(cString: $0) } : nil
         log("agterm: OpenGL renderer after software-rendering retry: \(renderer ?? "unknown")")
-        if let notice = LinuxSoftwareRenderingFallback.notice(renderer: renderer) {
-            controller?.showToast(notice, timeout: 0)
+        guard let notice = LinuxSoftwareRenderingFallback.notice(renderer: renderer), let controller else { return }
+        // GtkGLArea renders during snapshot. Insert the toast after GTK finishes traversing the widget tree.
+        controller.fallbackNoticeCancel = MainTimer.schedule(after: 0) { [weak controller] in
+            guard let controller else { return }
+            controller.fallbackNoticeCancel = nil
+            controller.showToast(notice, timeout: 0)
         }
     }
 

@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 
 from atspi_launcher_environment import make_debug_payload
-from atspi_smoke import (BIN, app_stderr_sink, control_json, find_app, named_prefix, stop, wait_for,
+from atspi_smoke import (Atspi, BIN, app_stderr_sink, control_json, find_app, named_prefix, stop, wait_for,
                          window_list, window_sessions)
 
 NOTICE = "OpenGL failed with the default renderer, so agterm restarted with software rendering."
@@ -35,6 +35,21 @@ def proc_environ(pid):
 
 def visible(pid, prefix):
     return named_prefix(find_app(pid), prefix) is not None
+
+
+def fallback_notice_bounds(pid):
+    notice = named_prefix(find_app(pid), NOTICE)
+    component = notice.get_component_iface() if notice else None
+    if component:
+        bounds = component.get_extents(Atspi.CoordType.WINDOW)
+        if bounds.width > 0 and bounds.height > 0:
+            return bounds
+    return None
+
+
+def assert_no_snapshot_allocation_warnings(lines):
+    warnings = [line for line in lines if "without a current allocation" in line]
+    assert not warnings, f"GTK snapshot allocation warnings: {warnings}"
 
 
 def start(env, binary, label, artifacts, arguments=(), pass_fds=()):
@@ -183,7 +198,8 @@ def verify_recovers_through_launcher(env, artifacts):
             assert "libagterm-egl-compat.so" in Path(f"/proc/{process.pid}/maps").read_text(), \
                 "the relaunch dropped the launcher's EGL shim"
             assert (Path(f"/proc/{process.pid}/fd/{fd}").resolve() != inherited), "an inherited fd survived exec"
-            wait_for(lambda: visible(process.pid, NOTICE), "software-rendering notice was not shown")
+            bounds = wait_for(lambda: fallback_notice_bounds(process.pid),
+                              "software-rendering notice never received a positive GTK allocation")
             assert not visible(process.pid, OVERLAY), "the relaunched image still showed the GL-error overlay"
             new_windows = {w["id"] for w in window_list(local)} - original_ids
             assert len(new_windows) == 1, f"cold launch persisted {len(new_windows)} windows"
@@ -216,10 +232,13 @@ def verify_recovers_through_launcher(env, artifacts):
             child = json.loads(output.read_text())
             assert child == {"LIBGL_ALWAYS_SOFTWARE": None, GUARD: None}, child
             lines = log()
+            assert_no_snapshot_allocation_warnings(lines)
             assert lines.count(RELAUNCH_LINE) == 1, lines
             version = "agterm: startup desktop OpenGL check failed: OpenGL 4.3 is required (4.2 available)"
             assert version in lines and lines.index(version) < lines.index(RELAUNCH_LINE), lines
             assert starts.read_text().splitlines() == ["start"], "app.launched hook ran more than once"
+            print(f"OK: software-rendering notice has bounds {bounds.width}x{bounds.height} "
+                  "and GTK logged no snapshot allocation warnings", flush=True)
             print("OK: GL 4.2 relaunched once, preserving activation tokens, three requests, "
                   "one runtime directory and one launch hook", flush=True)
         finally:
