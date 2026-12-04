@@ -3,6 +3,7 @@ import Foundation
 extension AppStore {
     /// Projects this store's workspace/session model into the control-channel `tree` payload. Foreground
     /// command lookup is supplied by the host because live process inspection is platform-specific.
+    /// A host can supply a daemon lookup factory to share one scan across the read.
     /// `paneForeground` takes no default on purpose: the argv-shaped compatibility overload defaults every
     /// closure, so one here would leave a bare `controlTree()` ambiguous between the two.
     public func controlTree(paneForeground: (Session) -> CommandRestore.PaneForeground?,
@@ -23,11 +24,14 @@ extension AppStore {
                             liveReset: ControlLiveResetReadback? = nil, indexUnsaved: Bool = false,
                             flaggedLayout: FlaggedViewLayout? = nil, htmlZoom: Double? = nil,
                             linkOpenMode: LinkOpenMode? = nil, sidebarDensity: SidebarDensity? = nil,
+                            makeDaemonProbe: (() -> (UUID) -> DaemonProbe?)? = nil,
                             includeEmptyRoot: Bool = true) -> ControlTree {
         let activeID = selectedSessionID
         // `currentWorkspaceID`, not the selected session's owner: an EMPTY destination selects nothing, so
         // deriving this from the selection alone made `tree` name the workspace `workspace.go` just left.
         let activeWorkspaceID = currentWorkspaceID
+        // Only take the snapshot if a pane needs daemon evidence, then reuse it across workspaces.
+        lazy var treeDaemonProbe = makeDaemonProbe?() ?? { [self] in daemonProbe?($0) }
         let nodes = controlWorkspaces(includeEmptyRoot: includeEmptyRoot).map { workspace in
             let parents = Set(workspace.sessions.compactMap(\.parentID))
             let sessions = workspace.sessions.map { session in
@@ -42,7 +46,7 @@ extension AppStore {
                 let mainStale = mainAttribution != nil && liveHostStale(session.paneIdentity)
                 let splitStale = splitAttribution != nil && session.splitPaneIdentity.map(liveHostStale) == true
                 // one pass per session, ahead of the scratch read-back, so each pane's daemon is checked before its count
-                let mailPanes = headless ? [] : livePanes(of: session).map(\.pane)
+                let mailPanes = headless ? [] : livePanes(of: session, probeDaemon: { treeDaemonProbe($0) }).map(\.pane)
                 let idle = session.agentIndicator.status == .idle
                 let status = idle ? nil : session.agentIndicator.status.rawValue
                 let statusPane = idle ? nil : session.agentIndicator.statusPane?.rawValue

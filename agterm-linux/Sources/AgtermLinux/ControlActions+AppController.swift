@@ -75,8 +75,11 @@ extension AppController: ControlActions {
     }
 
     func controlTree(window: String?) -> ControlResponse {
-        for session in store.workspaces.flatMap(\.sessions) { cacheOverlayBounds(session) }
-        let zmxSnapshot = gZmxForegroundResolver?.passSnapshot(for: store.workspaces.flatMap(\.sessions), timeout: nil)
+        let sessions = store.workspaces.flatMap(\.sessions)
+        for session in sessions { cacheOverlayBounds(session) }
+        // Foreground commands and hidden-pane mail use the same kernel scan for this read.
+        lazy var daemons = gZmxClient.map { LinuxZmxDaemonForeground.snapshot(directory: $0.socketDirectory) }
+        let zmxSnapshot = gZmxForegroundResolver?.passSnapshot(for: sessions, timeout: nil, daemons: { daemons })
         let baseTree = store.controlTree(
             paneForeground: { ($0.surface as? GhosttySurface)?.paneForeground(zmxSnapshot: zmxSnapshot) },
             splitPaneForeground: { ($0.splitSurface as? GhosttySurface)?.paneForeground(zmxSnapshot: zmxSnapshot) },
@@ -104,6 +107,10 @@ extension AppController: ControlActions {
             htmlZoom: linuxSettingsStore().load().effectiveHtmlOverlayZoom,
             linkOpenMode: linuxSettingsStore().load().effectiveLinkOpenMode,
             sidebarDensity: linuxSettingsStore().load().effectiveSidebarDensity,
+            makeDaemonProbe: gRestoreLaunchDecision.active == .live ? {
+                let snapshot = daemons
+                return { snapshot?.probe(pane: $0) }
+            } : nil,
             includeEmptyRoot: false
         )
         var tree = projectingLinuxAutoFollow(baseTree)

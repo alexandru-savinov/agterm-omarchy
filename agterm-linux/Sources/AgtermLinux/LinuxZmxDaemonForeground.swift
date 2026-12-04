@@ -7,6 +7,7 @@ import agtermCore
 /// Neither a stopped daemon nor zmx's unlinked temporary bind path requires a daemon request.
 enum LinuxZmxDaemonForeground {
     struct Snapshot: Sendable {
+        let directory: String
         let daemons: [String: Int32]
 
         func foreground(name: String) -> Int32? {
@@ -17,6 +18,13 @@ enum LinuxZmxDaemonForeground {
         func leader(name: String) -> Int32? {
             guard let daemon = daemons[name] else { return nil }
             return ZmxDaemonLeader.leader(ofDaemon: daemon, children: children(daemon), row: row)
+        }
+
+        /// Only a missing socket proves the daemon is absent. A socket with no leader is unknown.
+        func probe(pane: UUID) -> DaemonProbe {
+            let name = ZmxSupport.daemonName(for: pane)
+            if let leader = leader(name: name) { return .running(leader: leader) }
+            return access(directory + "/" + name, F_OK) != 0 && errno == ENOENT ? .absent : .unknown
         }
     }
 
@@ -32,21 +40,18 @@ enum LinuxZmxDaemonForeground {
 
     static func foreground(directory: String, name: String) -> Int32? { snapshot(directory: directory).foreground(name: name) }
 
-    /// `pane`'s daemon in `directory`: its leader, or absent when no socket exists at the pane's name. A socket with no
-    /// leader found, or a lookup that fails otherwise, proves nothing.
     static func probe(directory: String, pane: UUID) -> DaemonProbe {
-        let name = ZmxSupport.daemonName(for: pane)
-        if let leader = leader(directory: directory, name: name) { return .running(leader: leader) }
-        return access(directory + "/" + name, F_OK) != 0 && errno == ENOENT ? .absent : .unknown
+        snapshot(directory: directory).probe(pane: pane)
     }
     static func leader(directory: String, name: String) -> Int32? { snapshot(directory: directory).leader(name: name) }
 
     /// A capture shares one socket/fd walk; each pane then reads only its own daemon's child and terminal record.
     static func snapshot(directory: String) -> Snapshot {
-        guard let processes = try? FileManager.default.contentsOfDirectory(atPath: "/proc") else { return Snapshot(daemons: [:]) }
+        let empty = Snapshot(directory: directory, daemons: [:])
+        guard let processes = try? FileManager.default.contentsOfDirectory(atPath: "/proc") else { return empty }
         var listeners = [agterm_unix_listener_t](repeating: agterm_unix_listener_t(), count: 16384)
         let count = listeners.withUnsafeMutableBufferPointer { agterm_unix_listeners($0.baseAddress, $0.count) }
-        guard count >= 0 else { return Snapshot(daemons: [:]) }
+        guard count >= 0 else { return empty }
         let root = URL(fileURLWithPath: directory)
         let names = (try? FileManager.default.contentsOfDirectory(atPath: directory)) ?? []
         var endpoints: [FileID: Set<String>] = [:]
@@ -64,7 +69,7 @@ enum LinuxZmxDaemonForeground {
             sockets[name] = endpoints[file]
         }
         let wanted = Set(sockets.values.flatMap { $0 })
-        guard !wanted.isEmpty else { return Snapshot(daemons: [:]) }
+        guard !wanted.isEmpty else { return empty }
         var owners: [String: Set<Int32>] = [:]
         for process in processes {
             guard let pid = Int32(process) else { continue }
@@ -84,7 +89,7 @@ enum LinuxZmxDaemonForeground {
             guard inodes.count == 1, let inode = inodes.first, let pids = owners[inode], pids.count == 1 else { return nil }
             return pids.first
         }
-        return Snapshot(daemons: daemons)
+        return Snapshot(directory: directory, daemons: daemons)
     }
 
     private static func children(_ pid: Int32) -> [Int32] {

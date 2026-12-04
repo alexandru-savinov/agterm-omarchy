@@ -36,15 +36,20 @@ final class LinuxZmxForegroundResolver {
 
     /// Exit capture must not wait on a listing that serially asks every daemon, including unrelated stalled ones.
     func captureSnapshot() -> Snapshot {
-        let daemons = LinuxZmxDaemonForeground.snapshot(directory: client.socketDirectory)
-        return Snapshot(leaders: [:], probe: probe, daemonForeground: {
+        foregroundSnapshot(LinuxZmxDaemonForeground.snapshot(directory: client.socketDirectory))
+    }
+
+    private func foregroundSnapshot(_ daemons: LinuxZmxDaemonForeground.Snapshot) -> Snapshot {
+        Snapshot(leaders: [:], probe: probe, daemonForeground: {
             daemons.foreground(name: $0)
         })
     }
 
-    func passSnapshot(for sessions: [Session], timeout: TimeInterval?) -> Snapshot? {
-        ZmxForegroundRefreshPolicy.hasWrappedPane(in: sessions.filter(\.isPersistable))
-            ? freshSnapshot(timeout: timeout) : nil
+    func passSnapshot(for sessions: [Session], timeout: TimeInterval?,
+                      daemons: (() -> LinuxZmxDaemonForeground.Snapshot?)? = nil) -> Snapshot? {
+        guard ZmxForegroundRefreshPolicy.hasWrappedPane(in: sessions.filter(\.isPersistable)) else { return nil }
+        if let daemons { return daemons().map(foregroundSnapshot) }
+        return freshSnapshot(timeout: timeout)
     }
 
     /// A wrapped pane's local pty foreground is its zmx attach client, so a failed daemon lookup reports
