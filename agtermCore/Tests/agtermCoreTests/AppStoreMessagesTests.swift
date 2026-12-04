@@ -351,9 +351,17 @@ struct AppStoreMessagesTests {
                 scans += 1
                 return { [pids] in pids[$0].map(DaemonProbe.running) ?? .absent }
             })
-            let sessions = tree.workspaces.flatMap(\.sessions)
-            let splits = sessions.flatMap { $0.surfaces ?? [] }.filter { $0.kind == "right" && $0.pendingMessages == 1 }
-            return Set(splits.compactMap(\.paneID))
+            let sessions: [ControlSessionNode] = tree.workspaces.flatMap { (workspace: ControlWorkspaceNode) in
+                workspace.sessions
+            }
+            var paneIDs = Set<String>()
+            for session in sessions {
+                for surface: ControlSurfaceNode in session.surfaces ?? []
+                    where surface.kind == "right" && surface.pendingMessages == 1 {
+                    if let paneID = surface.paneID { paneIDs.insert(paneID) }
+                }
+            }
+            return paneIDs
         }
 
         #expect(readTree().isEmpty)
