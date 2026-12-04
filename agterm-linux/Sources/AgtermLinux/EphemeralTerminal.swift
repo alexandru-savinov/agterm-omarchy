@@ -48,6 +48,7 @@ import agtermCore
     }
 
     func show(in app: OpaquePointer?) {
+        LinuxStartupGL.check()
         installGLibMainTimer()
         installAppCSS()
         let settings = Self.readSettings()

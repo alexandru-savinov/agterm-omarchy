@@ -207,11 +207,14 @@ class Scenario:
         environ = {key: value for key, _, value in (item.partition("=") for item in raw.split("\0") if "=" in item)}
         if "LIBGL_ALWAYS_SOFTWARE" in environ:
             raise Failed(f"the app runs with LIBGL_ALWAYS_SOFTWARE={environ['LIBGL_ALWAYS_SOFTWARE']}")
+        if "AGTERM_GL_SOFTWARE_FALLBACK" in environ:
+            raise Failed("the app runs with AGTERM_GL_SOFTWARE_FALLBACK present")
         maps = Path(f"/proc/{self.app.pid}/maps").read_text()
         mesa = sorted({os.path.basename(line.split()[-1]) for line in maps.splitlines()
                        if re.search(r"/(libgallium|libEGL_mesa|libGLX_mesa|dri/|libvulkan_)", line)})
         compat = "libagterm-egl-compat.so" in environ.get("LD_PRELOAD", "")
-        return (f"{identity} LIBGL_ALWAYS_SOFTWARE=unset egl_compat_preload={compat} "
+        return (f"{identity} LIBGL_ALWAYS_SOFTWARE=unset AGTERM_GL_SOFTWARE_FALLBACK=unset "
+                f"egl_compat_preload={compat} "
                 f"mesa_mapped={','.join(mesa) or 'none'}")
 
     def window_mapped(self):

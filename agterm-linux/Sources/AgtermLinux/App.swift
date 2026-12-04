@@ -16,7 +16,7 @@ import agtermCore
 let gdkEnvironment = LinuxGdkPolicy.PreLaunchEnvironment(
     gtkMajor: Int(gtk_get_major_version()),
     gtkMinor: Int(gtk_get_minor_version()),
-    environment: ProcessInfo.processInfo.environment)
+    environment: preLaunchProcessEnvironment)
 
 @main
 struct AgtermApp {
@@ -39,14 +39,15 @@ struct AgtermApp {
             setenv(DebugStateDirectory.environmentKey, state, 1)
         }
         #endif
-        if case .terminal(let launch) = LinuxApplicationInvocation.parse(arguments: Array(CommandLine.arguments.dropFirst())),
-           launch.isEphemeral {
+        let invocation = LinuxApplicationInvocation.parse(arguments: Array(CommandLine.arguments.dropFirst()))
+        if case .terminal(let launch) = invocation, launch.isEphemeral {
             exit(runEphemeralTerminal(launch))
         }
         // Both resource environment writes and libghostty's locale setup must finish before GTK
         // starts worker threads that read the process environment.
         GhosttyApp.shared.initializeRuntime()
         LinuxLaunchTrace.mark("runtime ready")
+
         // AGTERM_APP_ID overrides the GApplication id so a dev/test instance registers separately on
         // the session bus and runs ALONGSIDE a deployed one (the Linux analogue of the macOS .debug
         // bundle id) instead of forwarding its launch to the running instance.
@@ -60,6 +61,13 @@ struct AgtermApp {
         connect(app, "open", unsafeBitCast(onOpen, to: GCallback.self), nil)
         connect(app, "command-line", unsafeBitCast(onCommandLine, to: GCallback.self), nil)
         connect(app, "shutdown", unsafeBitCast(onShutdown, to: GCallback.self), nil)
+        // Only a prospective primary needs a renderer. Keep its probe before primary registration
+        // so a re-exec cannot interrupt command lines from other launches.
+        switch invocation {
+        case .activate, .open, .desktopAction, .terminal:
+            LinuxStartupGL.check { agterm_try_register_remote(GAPP(app)) != 0 }
+        case .invalid: break
+        }
         LinuxLaunchTrace.mark("entering application main loop")
         let status = g_application_run(GAPP(app), CommandLine.argc, CommandLine.unsafeArgv)
         exit(status)
@@ -209,6 +217,12 @@ private let onOpen: @MainActor @convention(c) (OpaquePointer?, UnsafeMutablePoin
         let id = gLibrary.frontmostWindowID ?? gLibrary.windows.first?.id
         if let id, let ctl = gWindows[id] { gtk_window_present(WIN(ctl.windowPointer)) }
         return
+    }
+    // A caller without a display may still forward to the primary. If it wins registration,
+    // stop before building any UI, even on GTK versions that cache a failed initialization.
+    guard gdk_display_get_default() != nil else {
+        FileHandle.standardError.write(Data("agterm: failed to open a display\n".utf8))
+        exit(1)
     }
     gApp = app
     LinuxLaunchTrace.mark("activation begin")

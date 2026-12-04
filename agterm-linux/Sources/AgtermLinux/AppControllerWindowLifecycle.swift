@@ -76,6 +76,8 @@ extension AppController {
     /// The window is closing: capture its size for restore-on-reopen, then tear down its surfaces and
     /// drop it from the library + registry.
     func windowWillClose() {
+        fallbackNoticeCancel?()
+        fallbackNoticeCancel = nil
         LinuxRemoteCatalogs.closed(windowID)
         gControlServer.originWindowClosed(windowID)
         LinuxHtmlOverlayRegistry.shared.releasePages(in: store)

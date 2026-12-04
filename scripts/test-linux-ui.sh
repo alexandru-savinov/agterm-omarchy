@@ -203,13 +203,13 @@ fail_on_log_pattern() {
 # sources (the CI runner's ubuntu-24.04 version) -- same format string, same `<data>` fallback.
 fail_on_log_pattern -E "Theme parser (error|warning): <data>" "GTK rejected app CSS; see $APP_LOG"
 
-# A failed GL context is the terminal itself failing: GhosttySurface.realize() logs this line, returns
-# before createSurface(), and every pane shows the generic "needs OpenGL" overlay -- while the scenarios
+# A failed GL context stops the surface before it enters libghostty and logs this line.
+# The window shows the "needs OpenGL" overlay while the scenarios
 # that exercise sidebar, dashboard and window chrome can still pass, so the build stays green with a dead
 # terminal. It is also the tripwire for the pre-GTK-init ordering contract: moving anything that opens a
 # display above main()'s setenv block turns the GDK assignment into a silent no-op and lands here. The
-# surface-failures scenario deliberately injects one context failure to prove #29's display-wide overlay;
-# its exact test-only suffix keeps that synthetic line distinguishable without masking any real failure.
+# gl-software-fallback scenario injects context failures to test the display-wide overlay.
+# Its exact test-only suffix keeps synthetic failures distinguishable from real failures.
 gl_failure_pattern="agterm: GtkGLArea failed to create a GL context"
 injected_gl_failure="$gl_failure_pattern: injected by AGTERM_ATSPI_SURFACE_FAILURE"
 unexpected_gl_failures="$(grep -F -e "$gl_failure_pattern" "$APP_LOG" 2>/dev/null \

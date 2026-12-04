@@ -30,33 +30,10 @@ extension GhosttySurface: LinuxEngineSurfaceOwner {
     /// Run on each creation, including a paced spawn that resumes after GtkGLArea's realize signal.
     func prepareGLContext(readVersion: (OpaquePointer) -> (Int32, Int32)?) -> OpaquePointer? {
         traceGLGate?(GLGateEvent.begin.rawValue)
-        let (owner, failure) = checkGLContext(readVersion: readVersion)
+        let (owner, failure) = checkTerminalGLContext(GLA(glArea), readVersion: readVersion)
         traceGLGate?((owner == nil ? GLGateEvent.rejected : .passed).rawValue)
         if owner == nil { reportGLContextFailure(message: failure) }
         return owner
-    }
-
-    private func checkGLContext(readVersion: (OpaquePointer) -> (Int32, Int32)?) -> (OpaquePointer?, String?) {
-        let area = GLA(glArea)
-        if let error = gtk_gl_area_get_error(area) {
-            return (nil, error.pointee.message.map { String(cString: $0) })
-        }
-        let owner = gtk_gl_area_get_context(area)
-        if let owner, gdk_display_is_closed(gdk_gl_context_get_display(owner)) != 0 {
-            return (nil, "GtkGLArea's display is closed")
-        }
-        let prior = gdk_gl_context_get_current()
-        if let prior { g_object_ref(RAW(prior)) }
-        defer { if let prior { g_object_unref(RAW(prior)) } }
-        if owner != nil { gtk_gl_area_make_current(area) }
-        if let failure = LinuxSurfaceGLContext.failure(owner: owner, current: gdk_gl_context_get_current(),
-                                                       readVersion: readVersion) {
-            if owner != nil {
-                if let prior { gdk_gl_context_make_current(prior) } else { gdk_gl_context_clear_current() }
-            }
-            return (nil, failure)
-        }
-        return (owner, nil)
     }
 
     func reportGLContextFailure(message: String?) {
@@ -132,6 +109,38 @@ extension GhosttySurface: LinuxEngineSurfaceOwner {
     func dischargeEngineSurface() {
         if let surface { freeEngineSurface(surface) }
     }
+}
+
+@MainActor func makeTerminalGLArea() -> OpaquePointer {
+    let area: OpaquePointer = OpaquePointer(gtk_gl_area_new())
+    gtk_gl_area_set_allowed_apis(GLA(area), GDK_GL_API_GL)
+    gtk_gl_area_set_has_depth_buffer(GLA(area), 0)
+    return area
+}
+
+/// On success the area's context remains current for the engine. On rejection restore the caller's binding.
+@MainActor func checkTerminalGLContext(
+    _ area: UnsafeMutablePointer<GtkGLArea>?, readVersion: (OpaquePointer) -> (Int32, Int32)?
+) -> (owner: OpaquePointer?, failure: String?) {
+    if let error = gtk_gl_area_get_error(area) {
+        return (nil, error.pointee.message.map { String(cString: $0) } ?? "GtkGLArea reported a context error")
+    }
+    let owner = gtk_gl_area_get_context(area)
+    if let owner, gdk_display_is_closed(gdk_gl_context_get_display(owner)) != 0 {
+        return (nil, "GtkGLArea's display is closed")
+    }
+    let prior = gdk_gl_context_get_current()
+    if let prior { g_object_ref(RAW(prior)) }
+    defer { if let prior { g_object_unref(RAW(prior)) } }
+    if owner != nil { gtk_gl_area_make_current(area) }
+    if let failure = LinuxSurfaceGLContext.failure(owner: owner, current: gdk_gl_context_get_current(),
+                                                   readVersion: readVersion) {
+        if owner != nil {
+            if let prior { gdk_gl_context_make_current(prior) } else { gdk_gl_context_clear_current() }
+        }
+        return (nil, failure)
+    }
+    return (owner, nil)
 }
 
 func readDesktopGLVersion(_ owner: OpaquePointer) -> (Int32, Int32)? {

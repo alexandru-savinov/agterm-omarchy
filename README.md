@@ -66,7 +66,9 @@ Use `--only` to activate or remove hooks for Claude Code, Codex, Pi, or OpenCode
 Pass `--opencode-version skip` to opt out of OpenCode hooks on future installs.
 See [Agent status hooks](packaging/linux/omarchy.md#agent-status-hooks).
 
-If the window stays blank or agterm reports an EGL or OpenGL error, try software rendering.
+On Omarchy, agterm checks for desktop OpenGL 4.3 before restoring windows and can retry startup once
+with Mesa software rendering requested.
+If agterm still reports an EGL or OpenGL error, try software rendering explicitly.
 Save your work and quit agterm completely, because a new launch while it runs only raises the existing window
 and keeps its renderer. Then, from another terminal, run
 `LIBGL_ALWAYS_SOFTWARE=1 ~/.local/bin/agterm-linux`.

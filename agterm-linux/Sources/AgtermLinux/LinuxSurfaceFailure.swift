@@ -20,7 +20,8 @@ struct LinuxSurfaceFailurePresentation: Sendable, Equatable {
             Self(
                 scope: .displayWide,
                 message: "Terminal rendering needs OpenGL.\n\nA desktop OpenGL 4.3 or newer context is required. " +
-                    "Check your GPU drivers, or enable 3D acceleration if you're running in a VM."
+                    "Check your GPU drivers, or enable 3D acceleration if you're running in a VM. " +
+                    LinuxSoftwareRenderingFallback.softwareSetting
             )
         case .creation:
             Self(
@@ -47,12 +48,28 @@ struct LinuxSurfaceFailureInjection: Sendable, Equatable {
               let request = environment[environmentKey] else { return nil }
         switch request {
         case "gl-context:\(role.failureInjectionName)": return .glContext
+        // Fails only off Mesa software rendering, so the software-rendering relaunch recovers.
+        case "gl-context-hardware:\(role.failureInjectionName)":
+            return LinuxSoftwareRenderingFallback.requestsSoftware(
+                environment[LinuxSoftwareRenderingFallback.softwareKey]) ? nil : .glContext
         case "creation:\(role.failureInjectionName)": return .creation
         default: return nil
         }
         #else
         return nil
         #endif
+    }
+
+    /// Model a real 4.2 driver at the version query, with the rest of the GL context gate intact.
+    static func startupGLVersion(environment: [String: String]) -> (Int32, Int32)? {
+        #if DEBUG
+        if environment["AGTERM_ATSPI_SCENARIO"] != nil,
+           environment[environmentKey] == "gl-version-hardware:main",
+           !LinuxSoftwareRenderingFallback.requestsSoftware(environment[LinuxSoftwareRenderingFallback.softwareKey]) {
+            return (4, 2)
+        }
+        #endif
+        return nil
     }
 
     /// `gl-skip-free:<role>` fails the owner make-current and the clear at free only, so the engine stays running.

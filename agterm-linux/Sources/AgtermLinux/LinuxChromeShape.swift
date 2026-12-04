@@ -1,4 +1,6 @@
+import CGtk
 import Foundation
+import Glibc
 import agtermCore
 
 /// Corner radii for the chrome, from one base radius: pane cards take it as is, floating surfaces (menus,

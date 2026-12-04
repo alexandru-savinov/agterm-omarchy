@@ -367,14 +367,18 @@ See the [Omarchy terminal manual at `fa3c8332`](https://github.com/omacom/omarch
 ## Rendering
 
 The Omarchy build requires desktop OpenGL 4.3 or newer for terminal rendering.
-When the current context is too old, agterm shows the OpenGL notice and logs the detected version.
+On a fresh launch, agterm checks a GTK terminal GL context before restoring windows or running launch hooks.
+If the context is unavailable, fails to become current, or reports an older version (such as OpenGL 4.2 on some virgl VMs),
+agterm logs the reason and restarts once with `LIBGL_ALWAYS_SOFTWARE=1`.
+After a terminal draws, agterm shows a notice with a 20-second timeout if the active renderer reports a recognized software driver.
+The startup log records the renderer reported after the retry.
 
 On Mesa 26.3.1 with affected GTK builds, the packaged launcher retries GTK's failed
-EGL window-config query for desktop OpenGL. To check whether the system GTK or Mesa
-fix works, start a fresh app process with the compatibility retry disabled:
+EGL window-config query for desktop OpenGL before agterm decides whether to restart.
+To check whether the system GTK or Mesa fix works, start a fresh app process with both retries disabled:
 
 ```bash
-AGTERM_DISABLE_EGL_COMPAT=1 "$HOME/.local/bin/agterm-linux"
+AGTERM_DISABLE_EGL_COMPAT=1 AGTERM_DISABLE_GL_FALLBACK=1 "$HOME/.local/bin/agterm-linux"
 ```
 
 Track the removal of this retry in [#485](https://github.com/alexandru-savinov/agterm-omarchy/issues/485).
@@ -415,8 +419,14 @@ value, or removed if the caller had none.
 A caller-supplied one-shot value can therefore reach those children.
 A root-owned system package, such as the planned Omarchy package, has no writable marker: set
 `LIBGL_ALWAYS_SOFTWARE=1` in the session environment (for example in `~/.config/uwsm/env`) instead.
-The opt-in addresses the tested VM's EGL limitation; it is not enabled automatically for other Linux machines.
-Hardware rendering remains dependent on each machine's Mesa/driver configuration.
+
+The automatic restart is available on the initial startup check and preserves the desktop launcher's activation tokens.
+A launcher that forwards its request to a running instance skips the OpenGL startup check.
+The "Terminal rendering needs OpenGL" notice points to the manual setting when the context fails again,
+when software rendering was already requested, when automatic fallback is disabled, or when a launch
+uses an inherited `WAYLAND_SOCKET` connection.
+Context failures after startup also use that notice and keep existing sessions running.
+The automatic restart preserves the caller's renderer environment for panes, hooks and other children.
 
 ## Verification
 

@@ -138,12 +138,10 @@ final class GhosttySurface: PaneRoleMutableSurface {
         self.env = gdkEnvironment.childEnvironment(merging: env)
         environmentUnsets = gdkEnvironment.childEnvironmentUnsets(merging: env) + unsettingEnvironment
         rootWidget = OpaquePointer(gtk_overlay_new())
-        glArea = OpaquePointer(gtk_gl_area_new())
+        glArea = makeTerminalGLArea()
         gtk_overlay_set_child(rootWidget, W(glArea))
         gtk_widget_set_hexpand(W(rootWidget), 1)
         gtk_widget_set_vexpand(W(rootWidget), 1)
-        gtk_gl_area_set_allowed_apis(GLA(glArea), GDK_GL_API_GL)
-        gtk_gl_area_set_has_depth_buffer(GLA(glArea), 0)
         gtk_widget_set_hexpand(W(glArea), 1)
         gtk_widget_set_vexpand(W(glArea), 1)
         gtk_widget_set_focusable(W(glArea), 1)
@@ -331,6 +329,7 @@ final class GhosttySurface: PaneRoleMutableSurface {
     func render() {
         guard let surface else { return }
         ghostty_surface_draw(surface)
+        LinuxStartupGL.surfaceRendered(owner: retainedGLOwner, controller: controller)
     }
 
     func queueRender() {
