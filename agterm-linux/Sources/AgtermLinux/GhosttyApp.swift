@@ -96,14 +96,15 @@ final class GhosttyApp: @unchecked Sendable {
         ghostty_config_free(cfg)
     }
 
-    /// The caller must tear down all window surfaces first. Retained config paths stay valid through
-    /// ghostty_app_free, including any final conditional reload; queued ticks then see a nil app.
+    /// The caller tears down all window surfaces first. Wait for surfaces retired by either app host,
+    /// with config paths still valid through ghostty_app_free. Queued ticks then see a nil app.
     /// A quarantined surface was never freed and is still registered with the app, and App.zig `deinit` frees every
     /// registered surface, so freeing the app would free the one engine the quarantine exists to keep alive. The app
     /// and its config paths are then left to process exit, like the quarantined engine itself.
     @MainActor func shutdown() {
         guard !isShutDown else { return }
         isShutDown = true
+        LinuxSurfaceRetirement.shared.drainForQuit()
         guard gSurfaceQuarantine.count == 0 else {
             FileHandle.standardError.write(Data("agterm: libghostty app left to process exit: a surface is quarantined\n".utf8))
             return

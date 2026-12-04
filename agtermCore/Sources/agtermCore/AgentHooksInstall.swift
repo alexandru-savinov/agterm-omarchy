@@ -98,6 +98,209 @@ public enum AgentHooksInstall {
         }
     }
 
+    /// Antigravity CLI (`agy`) hooks: one named hook in `~/.gemini/config/hooks.json`, whose events the adapter maps.
+    public enum Agy {
+        /// The adapter every generated command invokes.
+        public static let wrapperName = "agterm-agy-status.sh"
+        /// The named hook this installer owns in `hooks.json`.
+        static let hookName = "agterm-status"
+        /// The cookbook recipe's adapter, whose block under the same name an install replaces in place.
+        static let cookbookAdapterName = "agy-status-hook.sh"
+        /// The actions the adapter, or the cookbook's, takes as its one argument.
+        static let actions: Set<String> = ["invocation", "ask", "tool-done", "stop"]
+
+        /// The outcome of merging the named hook into an existing `hooks.json`.
+        public enum MergeOutcome: Equatable, Sendable {
+            case merged(contents: String)
+            case unchanged
+            /// The named hook differs from both the generated hook and the published recipe.
+            case userOwned
+            case unparseable
+        }
+
+        /// The config directory agy reads, fixed beneath the home.
+        public static func configDirectory(home: String) -> String {
+            home + "/.gemini/config"
+        }
+
+        /// The named hook's value: PreInvocation is the turn's work (and the answer after a question), PreToolUse on
+        /// a prompt tool its prompt, Stop its end.
+        private static func hookBlock(wrapper: String, timeout: Int) -> [String: Any] {
+            return [
+                "PreInvocation": [handler(wrapper, "invocation", timeout: timeout)],
+                "PreToolUse": [["matcher": "ask_question|ask_permission", "hooks": [handler(wrapper, "ask", timeout: timeout)]]],
+                "Stop": [handler(wrapper, "stop", timeout: timeout)],
+            ]
+        }
+
+        private static func handler(_ wrapper: String, _ action: String, timeout: Int) -> [String: Any] {
+            ["type": "command", "command": wrapper + " " + action, "timeout": timeout]
+        }
+
+        /// Merge the named hook while preserving every other named hook. Adapter paths can move,
+        /// but a user change to the generated block or published recipe makes the block user-owned.
+        public static func mergeHooks(existing: String?, scriptDir: String) -> MergeOutcome {
+            guard var root = try? parsedObject(existing) else { return .unparseable }
+            let wrapper = shellQuote(scriptDir + "/" + wrapperName)
+            let block = hookBlock(wrapper: wrapper, timeout: AgentHooksInstall.statusHookTimeout)
+            if let current = root[hookName] {
+                if serialize([hookName: current]) == serialize([hookName: block]) { return .unchanged }
+                guard let existingBlock = current as? [String: Any] else { return .userOwned }
+                let generated = adapterShape(block, key: "command", wrapper: wrapperName, actions: actions)
+                let installed = adapterShape(existingBlock, key: "command", wrapper: wrapperName, actions: actions)
+                guard (installed != nil && installed == generated) || matchesCookbook(existingBlock) else { return .userOwned }
+            }
+            root[hookName] = block
+            return .merged(contents: serialize(root, escapingSlashes: false))
+        }
+
+        private static func matchesCookbook(_ block: [String: Any]) -> Bool {
+            var recipe = hookBlock(wrapper: cookbookAdapterName, timeout: 5)
+            recipe["PostToolUse"] = [["matcher": "", "hooks": [handler(cookbookAdapterName, "tool-done", timeout: 5)]]]
+            return adapterShape(block, key: "command", wrapper: cookbookAdapterName, actions: actions) == serialize(recipe)
+        }
+    }
+
+    /// An adapter invocation is a bare or shell-quoted path followed by exactly one recognized action.
+    private static func adapterCommand(_ command: String, wrapper: String, actions: Set<String>) -> (path: String, action: String)? {
+        guard let space = command.lastIndex(of: " ") else { return nil }
+        let action = String(command[command.index(after: space)...])
+        guard actions.contains(action) else { return nil }
+        let filename = Substring(wrapper)
+        let token = command[..<space]
+        var path = token
+        if path.first == "'", path.last == "'", path.count > 1 {
+            let unquoted = path.dropFirst().dropLast().replacingOccurrences(of: "'\\''", with: "'")
+            guard shellQuote(unquoted) == String(token), unquoted.split(separator: "/").last == filename else { return nil }
+            return (String(token), action)
+        }
+        var rejected = "'\";|&`<>()\n \t"
+        if path.first == "\"", path.last == "\"", path.count > 1 {
+            path = path.dropFirst().dropLast()
+            rejected.removeLast(2)
+        }
+        guard !path.contains(where: { rejected.contains($0) }), path.split(separator: "/").last == filename else { return nil }
+        // Preserve the quoting of shell expressions. For example, only some forms expand $HOME.
+        let usesShellSyntax = path.first == "~" || path.first == "#" || path.contains { "$\\*?[]{}=".contains($0) }
+        return (usesShellSyntax ? String(token) : shellQuote(String(path)), action)
+    }
+
+    /// Ignore the adapter directory only when all recognized invocations point to the same path.
+    private static func adapterShape(_ object: [String: Any], key: String, wrapper: String, actions: Set<String>) -> String? {
+        var paths = Set<Data>()
+        func normalized(_ dictionary: [String: Any]) -> [String: Any] {
+            var result = dictionary
+            for (field, value) in dictionary {
+                if field == key, let command = value as? String,
+                   let adapter = adapterCommand(command, wrapper: wrapper, actions: actions) {
+                    paths.insert(Data(adapter.path.utf8))
+                    result[field] = "\(wrapper) \(adapter.action)"
+                } else if let nested = value as? [String: Any] {
+                    result[field] = normalized(nested)
+                } else if let entries = value as? [[String: Any]] {
+                    result[field] = entries.map(normalized)
+                }
+            }
+            return result
+        }
+        let shape = normalized(object)
+        return paths.count == 1 ? serialize(shape) : nil
+    }
+
+    /// GitHub Copilot CLI hooks: one agterm-owned file among the `*.json` files Copilot loads from its `hooks`
+    /// directory, whose events the adapter maps.
+    public enum Copilot {
+        /// The adapter every generated command invokes.
+        public static let wrapperName = "agterm-copilot-status.sh"
+        /// The hooks file this installer owns.
+        public static let fileName = "agterm-status.json"
+        /// The cookbook recipe's hooks file, removed by an install while it is the recipe exactly as published.
+        public static let cookbookFileName = "copilot-status-hooks.json"
+        /// The actions the adapter takes as its one argument.
+        static let actions: Set<String> = ["work", "ask", "stop", "end"]
+
+        /// The outcome of writing the hooks file over an existing one.
+        public enum MergeOutcome: Equatable, Sendable {
+            case merged(contents: String)
+            case unchanged
+            /// The file differs from the generated hooks.
+            case userOwned
+            case unparseable
+        }
+
+        /// The config directory Copilot reads when `COPILOT_HOME` names none.
+        public static func configDirectory(home: String) -> String {
+            home + "/.copilot"
+        }
+
+        /// home resolves a `COPILOT_HOME` value as `Codex.home` resolves `CODEX_HOME`, nil for the default `~/.copilot`.
+        public static func home(copilotHome: String?, workingDirectory: String) -> String? {
+            Codex.home(codexHome: copilotHome, workingDirectory: workingDirectory)
+        }
+
+        /// The hooks file: a prompt and every finished tool are work, a permission prompt blocked, the main
+        /// agent's stop completed, and the session's end idle unless a `-p` run completed.
+        static func hooksFile(scriptDir: String) -> [String: Any] {
+            let wrapper = shellQuote(scriptDir + "/" + wrapperName)
+            func handler(_ action: String, matcher: String? = nil) -> [[String: Any]] {
+                var entry: [String: Any] = ["type": "command", "bash": wrapper + " " + action, "timeoutSec": AgentHooksInstall.statusHookTimeout]
+                entry["matcher"] = matcher
+                return [entry]
+            }
+            return ["version": 1, "hooks": [
+                "userPromptSubmitted": handler("work"),
+                "postToolUse": handler("work"),
+                "postToolUseFailure": handler("work"),
+                "notification": handler("ask", matcher: "permission_prompt"),
+                "agentStop": handler("stop"),
+                "sessionEnd": handler("end"),
+            ]]
+        }
+
+        /// Rewrite the generated hooks file when the adapter moves. A change to the rest of the file is user-owned.
+        public static func mergeHooks(existing: String?, scriptDir: String) -> MergeOutcome {
+            let generated = hooksFile(scriptDir: scriptDir)
+            let contents = serialize(generated, escapingSlashes: false)
+            guard let existing, !existing.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return .merged(contents: contents)
+            }
+            guard let root = try? parsedObject(existing) else { return .unparseable }
+            if serialize(root, escapingSlashes: false) == contents { return .unchanged }
+            guard let installed = adapterShape(root, key: "bash", wrapper: wrapperName, actions: actions),
+                  installed == adapterShape(generated, key: "bash", wrapper: wrapperName, actions: actions) else { return .userOwned }
+            return .merged(contents: contents)
+        }
+
+        /// isCookbookFile is true when `text` is the cookbook recipe's hooks file as published, events, matcher and timeouts
+        /// included, so a recipe the user adjusted is never moved aside.
+        public static func isCookbookFile(_ text: String) -> Bool {
+            guard let root = try? parsedObject(text) else { return false }
+            return serialize(root) == serialize(cookbookRecipe)
+        }
+
+        /// callsAgtermWrapper is true when `text` runs agterm's generic status wrapper or this adapter anywhere, so a file
+        /// holding it would post statuses beside the installed hooks.
+        public static func callsAgtermWrapper(_ text: String) -> Bool {
+            text.contains(AgentHooksInstall.wrapperName) || text.contains(wrapperName)
+        }
+
+        private static var cookbookRecipe: [String: Any] {
+            func handler(_ arguments: String, matcher: String? = nil) -> [[String: Any]] {
+                var entry: [String: Any] = ["type": "command", "timeoutSec": 5,
+                                            "bash": "$HOME/.config/agterm/agent-status/" + AgentHooksInstall.wrapperName + " " + arguments]
+                entry["matcher"] = matcher
+                return [entry]
+            }
+            return ["version": 1, "hooks": [
+                "userPromptSubmitted": handler("active --blink"),
+                "postToolUse": handler("active --blink"),
+                "agentStop": handler("completed --auto-reset"),
+                "notification": handler("blocked", matcher: "permission_prompt"),
+            ]]
+        }
+
+    }
+
     public enum Codex {
         /// home resolves a `CODEX_HOME` value to Codex's root, nil for the default `~/.codex`: unset, empty, or no
         /// absolute `workingDirectory`. A relative value joins `workingDirectory`, never expanded.
@@ -149,6 +352,10 @@ public enum AgentHooksInstall {
         ("Stop", "stop"),
     ]
 
+    /// statusHookTimeout is the seconds an agent gives one generated status hook before cancelling it; the
+    /// agent's action goes ahead either way. Claude Code and Codex otherwise wait 600 s.
+    static let statusHookTimeout = 5
+
     /// The destination directory for Pi's auto-discovered global extensions.
     static func piExtensionDirectory(home: String) -> String {
         home + "/.pi/agent/extensions"
@@ -184,7 +391,8 @@ public enum AgentHooksInstall {
     ///
     /// `existing` is the current contents (nil/empty = start from a fresh object). Returns the new JSON and
     /// whether it differs; idempotent — hooks already present (detected by the adapter command) return the
-    /// input with `changed == false`. Unrelated hooks and keys are preserved; invalid JSON, and a `hooks` or
+    /// input with `changed == false` unless one matching the generated command exactly lacks a `timeout`,
+    /// which then gets one in place. Unrelated hooks and keys are preserved; invalid JSON, and a `hooks` or
     /// written-event value of the wrong shape, throw rather than overwrite what could not be read. Entries a
     /// PRIOR install pointed straight at the generic wrapper are migrated onto the Claude adapter first, so
     /// the ownership guard reaches an existing install rather than only a fresh one.
@@ -196,6 +404,7 @@ public enum AgentHooksInstall {
 
         var hooks = try claudeHooksObject(root)
         var didChange = migrateClaudeEntriesToAdapter(&hooks, scriptDir: scriptDir)
+        if addClaudeHookTimeouts(&hooks, scriptDir: scriptDir) { didChange = true }
         for hook in claudeHooks {
             var entries = hooks[hook.event] as? [[String: Any]] ?? [] // shape already checked above
             if entries.contains(where: { entryUsesWrapper($0, scriptDir: scriptDir) }) ||
@@ -238,14 +447,19 @@ public enum AgentHooksInstall {
             var entries = original.compactMap { entry -> [String: Any]? in
                 guard claudeMatcherMatches(entry, hook.matcher),
                       let commands = entry["hooks"] as? [[String: Any]] else { return entry }
-                let kept = commands.filter { item in
-                    if legacy.contains(where: { isClaudeCommand(item, $0) }) { return false }
-                    guard isGuardedClaudeCommand(item, state: hook.state) else { return true }
-                    guard install, !keptLauncher, isClaudeCommand(item, command) else { return false }
+                var addedTimeout = false
+                let kept = commands.compactMap { item -> [String: Any]? in
+                    if legacy.contains(where: { isClaudeCommand(item, $0) }) { return nil }
+                    guard isGuardedClaudeCommand(item, state: hook.state) else { return item }
+                    guard install, !keptLauncher, isClaudeCommand(item, command) else { return nil }
                     keptLauncher = true
-                    return true
+                    guard item["timeout"] == nil else { return item }
+                    var updated = item
+                    updated["timeout"] = statusHookTimeout
+                    addedTimeout = true
+                    return updated
                 }
-                guard kept.count != commands.count else { return entry }
+                guard addedTimeout || kept.count != commands.count else { return entry }
                 changed = true
                 if kept.isEmpty, Set(entry.keys).isSubset(of: ["matcher", "hooks"]) { return nil }
                 var updated = entry
@@ -277,7 +491,9 @@ public enum AgentHooksInstall {
     }
 
     private static func isClaudeCommand(_ item: [String: Any], _ command: String) -> Bool {
-        (item as? [String: String]) == ["type": "command", "command": command]
+        var fields = item
+        if let timeout = fields.removeValue(forKey: "timeout"), timeout as? Int != statusHookTimeout { return false }
+        return (fields as? [String: String]) == ["type": "command", "command": command]
     }
 
     private static func isGuardedClaudeCommand(_ item: [String: Any], state: String) -> Bool {
@@ -446,7 +662,7 @@ public enum AgentHooksInstall {
         let actions = ["idle", "active --blink", "active --blink", "active --blink", "blocked", "completed --auto-reset"]
         let wrapper = shellQuote(wrapperPath(scriptDir: scriptDir))
         let legacy = Set(zip(codexHooks, actions).map {
-            codexHookDefinition(event: $0.0.event, command: wrapper + " " + $0.1)
+            codexHookDefinition(event: $0.0.event, command: wrapper + " " + $0.1, timeout: nil)
         })
         return definitions.components(separatedBy: "\n\n").allSatisfy(legacy.contains)
     }
@@ -580,13 +796,13 @@ public enum AgentHooksInstall {
         }.joined(separator: "\n\n")
     }
 
-    private static func codexHookDefinition(event: String, command: String) -> String {
+    private static func codexHookDefinition(event: String, command: String, timeout: Int? = statusHookTimeout) -> String {
         """
         [[hooks.\(event)]]
         [[hooks.\(event).hooks]]
         type = "command"
         command = \(tomlBasicString(command))
-        """
+        """ + (timeout.map { "\ntimeout = \($0)" } ?? "")
     }
 
     /// the POSIX permission bits of the file at `path`, or nil when it is absent or unreadable — captured
@@ -654,10 +870,40 @@ public enum AgentHooksInstall {
         return didChange
     }
 
-    // a single Claude hook entry: { (matcher?), hooks: [{ type: command, command }] }.
+    // add `timeout` to every entry this installer generated without one, returning whether anything changed.
+    // claude code otherwise waits up to 600 s on a status write the agent's turn does not need. a command is
+    // ours only when it matches the generated one byte for byte, and a timeout the user set is kept.
+    private static func addClaudeHookTimeouts(_ hooks: inout [String: Any], scriptDir: String) -> Bool {
+        let command = wrapperCommand(scriptDir: scriptDir)
+        var didChange = false
+        for hook in claudeHooks {
+            guard var entries = hooks[hook.event] as? [[String: Any]] else { continue }
+            var eventChanged = false
+            for index in entries.indices {
+                guard var commands = entries[index]["hooks"] as? [[String: Any]] else { continue }
+                var entryChanged = false
+                for slot in commands.indices
+                where commands[slot]["command"] as? String == command + hook.state && commands[slot]["timeout"] == nil {
+                    commands[slot]["timeout"] = statusHookTimeout
+                    entryChanged = true
+                }
+                if entryChanged {
+                    entries[index]["hooks"] = commands
+                    eventChanged = true
+                }
+            }
+            if eventChanged {
+                hooks[hook.event] = entries
+                didChange = true
+            }
+        }
+        return didChange
+    }
+
+    // a single Claude hook entry: { (matcher?), hooks: [{ type: command, command, timeout }] }.
     private static func hookEntry(command: String, state: String, matcher: String?) -> [String: Any] {
         var entry: [String: Any] = [
-            "hooks": [["type": "command", "command": command + state]],
+            "hooks": [["type": "command", "command": command + state, "timeout": statusHookTimeout]],
         ]
         if let matcher {
             entry["matcher"] = matcher
@@ -705,8 +951,10 @@ public enum AgentHooksInstall {
     }
 
     // serialize a dictionary to pretty-printed, sorted JSON text (deterministic for tests + diffs).
-    private static func serialize(_ object: [String: Any]) -> String {
-        guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys]),
+    private static func serialize(_ object: [String: Any], escapingSlashes: Bool = true) -> String {
+        var options: JSONSerialization.WritingOptions = [.prettyPrinted, .sortedKeys]
+        if !escapingSlashes { options.insert(.withoutEscapingSlashes) }
+        guard let data = try? JSONSerialization.data(withJSONObject: object, options: options),
               let text = String(data: data, encoding: .utf8) else {
             return "{}"
         }

@@ -91,9 +91,12 @@ agtermctl integration install hooks
 Run these commands as your desktop user from the agterm installation you want the hooks to use.
 Use `/usr/bin/agtermctl` to select the Arch package when a personal install also appears on your PATH.
 The package leaves activation to you.
-The installer creates missing profiles for detected agent executables and reports skipped agents.
+The installer creates missing profiles for detected Claude Code, Codex, Pi, and OpenCode executables and reports skipped agents.
+The bulk install also adds GitHub Copilot CLI and Antigravity CLI hooks when their profile directories already exist.
+Copilot CLI uses `COPILOT_HOME` or `~/.copilot`, and Antigravity CLI uses `~/.gemini/config`.
 It keeps existing settings and other integrations such as herdr, saves the first version of each changed configuration file as `.bak`, and can be rerun safely.
-Same-named user-owned plugins and incompatible Codex TOML are reported as conflicts.
+Same-named user-owned plugins, incompatible Codex TOML, and custom or edited Copilot and Antigravity hooks are reported as conflicts.
+Rerun the bulk install after moving agtermctl to refresh the shared scripts even when the hook JSON is current.
 Updates publish complete files and shared assets atomically.
 First backups are independent copies synced before a change.
 An unusable backup path blocks the affected update or removal.

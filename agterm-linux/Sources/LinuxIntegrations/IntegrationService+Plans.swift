@@ -130,6 +130,8 @@ public extension IntegrationService {
         }
         appendShellPlans(steps: &steps, conflicts: &conflicts, operations: &operations)
         appendCodexPlan(steps: &steps, warnings: &warnings, conflicts: &conflicts, operations: &operations)
+        appendCopilotPlan(steps: &steps, warnings: &warnings, conflicts: &conflicts, operations: &operations)
+        appendAgyPlan(steps: &steps, conflicts: &conflicts, operations: &operations)
         try appendPiPlan(source: source, steps: &steps, warnings: &warnings,
                          conflicts: &conflicts, operations: &operations)
         try appendOpenCodePlan(source: source, steps: &steps, warnings: &warnings,
@@ -283,11 +285,14 @@ extension IntegrationService {
         let piProfiles = [environment.defaultPiAgentDirectory, environment.piAgentDirectory]
         let openCodeProfiles = [home.appendingPathComponent(".config/opencode"), globalOpenCodeDirectory,
                                 openCodeActivationDirectory].compactMap { $0 }
+        let agyProfile = URL(fileURLWithPath: AgentHooksInstall.Agy.configDirectory(home: home.path), isDirectory: true)
         let profiles = [
             (codexProfiles, ["config.toml", "hooks.json"]),
             (claudeProfiles, ["settings.json", "settings.local.json"]),
             (piProfiles, ["settings.json", "models.json", "keybindings.json"]),
             (openCodeProfiles, ["config.json", "opencode.json", "opencode.jsonc", "tui.json", "tui.jsonc"]),
+            ([environment.copilotDirectory], ["hooks/\(AgentHooksInstall.Copilot.fileName)"]),
+            ([agyProfile], ["hooks.json"]),
         ]
         for (directories, files) in profiles {
             for directory in Set(directories.map(\.path)).sorted() {
@@ -546,6 +551,79 @@ extension IntegrationService {
         } catch {
             conflicts.append("\(path.path) could not be read or is not a regular hook file.")
         }
+    }
+
+    // Returns whether the agent's hooks are current or can be written, so activation can refresh their shared scripts.
+    @discardableResult
+    func appendCopilotPlan(steps: inout [IntegrationPlanStep], warnings: inout [String],
+                           conflicts: inout [String], operations: inout [IntegrationOperation]) -> Bool {
+        let base = environment.copilotDirectory
+        guard FileManager.default.fileExists(atPath: base.path) else { return false }
+        let hooks = base.appendingPathComponent("hooks", isDirectory: true)
+        let path = hooks.appendingPathComponent(AgentHooksInstall.Copilot.fileName)
+        defer {
+            let cookbook = hooks.appendingPathComponent(AgentHooksInstall.Copilot.cookbookFileName)
+            if let text = try? IntegrationFilesystem.read(cookbook), AgentHooksInstall.Copilot.callsAgtermWrapper(text) {
+                warnings.append("Remove \(cookbook.path): it posts every Copilot CLI status a second time.")
+            }
+        }
+        do {
+            let target = try hookPluginTarget(at: path)
+            let expected = HookWriteTarget(path: path, target: target)
+            let existing = try IntegrationFilesystem.read(target)
+            switch AgentHooksInstall.Copilot.mergeHooks(existing: existing, scriptDir: environment.hooksDirectory.path) {
+            case .merged(let contents):
+                try appendProtectedHookWrite(expected: expected, contents: (existing, contents),
+                                             steps: &steps, operations: &operations, validations: [])
+            case .unchanged:
+                break
+            case .userOwned:
+                conflicts.append("\(path.path) contains custom or edited Copilot hooks and will not be changed.")
+                return false
+            case .unparseable:
+                conflicts.append("\(path.path) is invalid JSON and will not be changed.")
+                return false
+            }
+            return true
+        } catch let error as IntegrationServiceError {
+            conflicts.append(error.description)
+        } catch {
+            conflicts.append("\(path.path) could not be read and will not be changed.")
+        }
+        return false
+    }
+
+    // Only an existing agy config directory is touched, and the named hook merges beside the user's own.
+    @discardableResult
+    func appendAgyPlan(steps: inout [IntegrationPlanStep], conflicts: inout [String],
+                       operations: inout [IntegrationOperation]) -> Bool {
+        let base = URL(fileURLWithPath: AgentHooksInstall.Agy.configDirectory(home: environment.homeDirectory.path), isDirectory: true)
+        guard FileManager.default.fileExists(atPath: base.path) else { return false }
+        let path = base.appendingPathComponent("hooks.json")
+        do {
+            let target = try hookPluginTarget(at: path)
+            let expected = HookWriteTarget(path: path, target: target)
+            let existing = try IntegrationFilesystem.read(target)
+            switch AgentHooksInstall.Agy.mergeHooks(existing: existing, scriptDir: environment.hooksDirectory.path) {
+            case .merged(let contents):
+                try appendProtectedHookWrite(expected: expected, contents: (existing, contents),
+                                             steps: &steps, operations: &operations, validations: [])
+            case .unchanged:
+                break
+            case .userOwned:
+                conflicts.append("\(path.path) has a custom \"agterm-status\" hook and will not be changed.")
+                return false
+            case .unparseable:
+                conflicts.append("\(path.path) is invalid JSON and will not be changed.")
+                return false
+            }
+            return true
+        } catch let error as IntegrationServiceError {
+            conflicts.append(error.description)
+        } catch {
+            conflicts.append("\(path.path) could not be read and will not be changed.")
+        }
+        return false
     }
 
     func appendPiPlan(source package: URL, steps: inout [IntegrationPlanStep],

@@ -89,6 +89,8 @@ verify_payload() {
   python3 "$ROOT/scripts/linux-notices.py" verify-staged-themes "$payload"
   test -x "$payload/share/agterm/agent-status/agterm-agent-status.sh"
   test -x "$payload/share/agterm/agent-status/agterm-codex-status.sh"
+  test -x "$payload/share/agterm/agent-status/agterm-copilot-status.sh"
+  test -x "$payload/share/agterm/agent-status/agterm-agy-status.sh"
   verify_pi_extension "$payload/share/agterm/agent-status/pi/agterm-status.ts"
   verify_opencode_plugin "$payload/share/agterm/agent-status/opencode/agterm-status.js"
   test -f "$payload/share/agterm/agent-skill/SKILL.md"
@@ -97,7 +99,7 @@ verify_payload() {
     markdown-it-14.1.0.LICENSE highlight-11.11.1.LICENSE; do
     test -s "$payload/share/agterm/markdown/$asset"
   done
-  for license in SWIFT-MARKDOWN-LICENSE.txt SWIFT-MARKDOWN-NOTICE.txt SWIFT-CMARK-COPYING.txt; do
+  for license in SWIFT-MARKDOWN-LICENSE.txt SWIFT-MARKDOWN-NOTICE.txt SWIFT-CMARK-COPYING.txt LUCIDE-LICENSE.txt; do
     test -s "$payload/share/agterm/licenses/$license"
   done
   [[ "$(<"$payload/share/agterm/VERSION")" == "$VERSION" ]]

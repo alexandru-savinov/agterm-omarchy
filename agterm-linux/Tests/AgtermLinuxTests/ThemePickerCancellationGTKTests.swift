@@ -64,6 +64,9 @@ struct ThemePickerCancellationGTKTests {
         }
         let owner = controllers[2]
         let survivors = Array(controllers.prefix(2))
+        // The window chrome is derived independently of the terminal background.
+        let previewChrome = "#f0f0f0"
+        let committedChrome = "#1d1e27"
         for route in ["Escape", "WM destroy", "parent close"] {
             owner.showThemePicker()
             owner.themePreviewDebouncer.cancel()
@@ -85,7 +88,7 @@ struct ThemePickerCancellationGTKTests {
             MainTimer.scheduleTimer = glibTimer
             positive()
             #expect(AppController.themePreviewSettings?.theme == "Atom One Light")
-            try expectChrome(survivors, hex: "#f9f9f9")
+            try expectChrome(survivors, hex: previewChrome)
 
             pending = nil
             cancelled = false
@@ -111,7 +114,7 @@ struct ThemePickerCancellationGTKTests {
             try #require(delivered, "the real GLib loop did not deliver the stale callback")
             #expect(AppController.themePreviewSettings == nil)
             #expect(try Data(contentsOf: directory.appendingPathComponent("settings.json")) == savedBytes)
-            try expectChrome(survivors, hex: "#282a36")
+            try expectChrome(survivors, hex: committedChrome)
             #expect(survivors.allSatisfy { gWindows[$0.windowID] === $0 })
             print("measured: \(route) cancelled=\(cancelled), late delivery=\(delivered), " +
                   "preview=\(String(describing: AppController.themePreviewSettings?.theme))")

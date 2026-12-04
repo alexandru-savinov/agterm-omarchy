@@ -40,7 +40,7 @@ def new(surface, ctx, gdk, objects=(), *, gate=None):
 
 
 def free(surface, owner_gdk, owner_ctx, deletes=(), prior_gdk="0xf", prior_ctx=GTK, delete_ctx=None, restore=True,
-         unref_owner=True):
+         unref_owner=True, declined=False):
     delete_ctx = owner_ctx if delete_ctx is None else delete_ctx
     lines = [host("get_current", prior_ctx, ret=prior_gdk)]
     if prior_gdk != "0":
@@ -48,7 +48,8 @@ def free(surface, owner_gdk, owner_ctx, deletes=(), prior_gdk="0xf", prior_ctx=G
     lines += [host("make_current", owner_ctx, arg=owner_gdk), host("get_current", owner_ctx, ret=owner_gdk),
               rec(f"FREE_BEGIN surface={surface}", delete_ctx)]
     lines += [ghostty(f"GL_DELETE kind={kind} name={name} err=0x0", delete_ctx) for kind, name in deletes]
-    lines.append(rec(f"FREE_END surface={surface}", delete_ctx))
+    outcome = "FREE_DECLINED" if declined else "FREE_END"
+    lines.append(rec(f"{outcome} surface={surface}", delete_ctx))
     if restore:
         if prior_gdk == "0":
             lines += [host("clear_current", "0"), host("get_current", "0")]
@@ -124,6 +125,27 @@ class Harness(Case):
 
     def test_a_torn_record(self):
         self.assert_diag([*clean_log()[:-1], "GL_DEL", "END"], "LOG_MALFORMED")
+
+    def declined_free_log(self, restore=True, retry=True):
+        surface, gdk = "0xd0", "0xe1"
+        declined = free(surface, gdk, OWNER, restore=restore, unref_owner=False, declined=True)
+        # A retry after a lost restore sees the owner's binding as its prior and faithfully restores it.
+        prior = {} if restore else {"prior_gdk": gdk, "prior_ctx": OWNER}
+        completed = free(surface, gdk, OWNER, **prior) if retry else []
+        name = PATHS[0]
+        block = [*new(surface, OWNER, gdk), f"MARK {name} begin", *declined, *completed, f"MARK {name} end"]
+        return clean_log({name: block})
+
+    def test_a_declined_try_free_then_the_retry_passes(self):
+        self.assert_clean(self.declined_free_log())
+
+    def test_a_declined_try_free_must_restore_the_prior_binding(self):
+        status, diags, _ = analyze(self.declined_free_log(restore=False), [])
+        self.assertEqual([(code, path) for code, path, _ in diags], [("RESTORE_MISSED", PATHS[0])])
+        self.assertEqual(status, 1)
+
+    def test_a_declined_try_free_does_not_exercise_the_path(self):
+        self.assert_diag(self.declined_free_log(retry=False), "PATH_NOT_EXERCISED")
 
     def test_missing_path(self):
         self.assert_diag(clean_log({"hud": ["MARK hud begin", "MARK hud end"]}), "PATH_NOT_EXERCISED")
