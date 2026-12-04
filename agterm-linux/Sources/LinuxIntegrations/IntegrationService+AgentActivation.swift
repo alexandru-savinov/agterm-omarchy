@@ -16,7 +16,7 @@ public extension IntegrationService {
         let agents = only.map { [$0] } ?? IntegrationHookAgent.allCases
         let preferences = try install && skipOpenCode && agents.contains(.opencode)
             ? [planOpenCodePreference(skip: true)] : []
-        let plans = try preferences + agents.map { agent in
+        var plans = try preferences + agents.map { agent in
             if agent == .opencode, install, skipsOpenCodeInstallation {
                 return IntegrationPlan(kind: .hooks, steps: [],
                                        warnings: [openCodeOptedOut ? Self.openCodeOptOutDetail : "Skipping the OpenCode plugin."],
@@ -31,6 +31,7 @@ public extension IntegrationService {
             }
             return plan
         }
+        if install, only == nil { plans.append(try planAdditionalAgentHooks()) }
         var seenSteps: Set<IntegrationPlanStep> = []
         var seenConflicts: Set<String> = []
         return IntegrationPlan(kind: .hooks, steps: plans.flatMap(\.steps).filter { seenSteps.insert($0).inserted },
@@ -150,6 +151,24 @@ private extension IntegrationService {
             }
         }
         return IntegrationPlan(kind: .hooks, steps: steps, warnings: warnings, conflicts: conflicts, operations: operations)
+    }
+
+    func planAdditionalAgentHooks() throws -> IntegrationPlan {
+        var steps: [IntegrationPlanStep] = []
+        var warnings: [String] = []
+        var conflicts: [String] = []
+        var operations: [IntegrationOperation] = []
+        let copilot = appendCopilotPlan(steps: &steps, warnings: &warnings, conflicts: &conflicts, operations: &operations)
+        let agy = appendAgyPlan(steps: &steps, conflicts: &conflicts, operations: &operations)
+        guard copilot || agy else {
+            return IntegrationPlan(kind: .hooks, steps: steps, warnings: warnings, conflicts: conflicts, operations: [])
+        }
+        guard let source = environment.resource(named: "agent-status") else {
+            throw IntegrationServiceError.invalidResource("The bundled agent-status scripts are unavailable.")
+        }
+        let plan = try planWithHookAssets(source: source, steps: steps, warnings: warnings, operations: operations)
+        return IntegrationPlan(kind: .hooks, steps: plan.steps, warnings: warnings,
+                               conflicts: conflicts + plan.conflicts, operations: plan.operations)
     }
 
     func planWithHookAssets(source: URL, steps: [IntegrationPlanStep], warnings: [String],

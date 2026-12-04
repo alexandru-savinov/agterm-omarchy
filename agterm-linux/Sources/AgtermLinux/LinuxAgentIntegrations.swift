@@ -28,6 +28,8 @@ extension AppController {
         addIntegrationRow(.codexHooks, action: .hooks, to: hooks)
         addIntegrationRow(.piHooks, action: .hooks, to: hooks)
         addIntegrationRow(.opencodePlugin, action: .hooks, to: hooks)
+        addIntegrationRow(.copilotHooks, action: .hooks, to: hooks)
+        addIntegrationRow(.agyHooks, action: .hooks, to: hooks)
         adw_preferences_page_add(cast(page), cast(hooks))
 
         let skill = preferencesGroup("Agent Skill")

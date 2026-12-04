@@ -1716,7 +1716,7 @@
     "linux/patches/ghostty-surface-env-unset.patch": "b9bdd2c5fb18acb54c0766448a451932051d39bd0c67db0354abaed3d043b340",
     "scripts/ghostty-patches/0001-drain-mailbox-during-surface-teardown.patch": "76d2f9c49e68a1ac89363cf0438d5e5aef19dd3ca5ff18b404873da382c98e8d",
     "scripts/ghostty-patches/0002-report-system-color-scheme.patch": "a1ffeb806054d6cdad27fd48747018249c823c711cf2985ec51fae8d81aaee2e",
-    "scripts/ghostty-patches/0003-surface-try-free.patch": "dbe598d4c79daa141fcdad9d29ac0cb2388d021b5a95bdacd6b4a088530c0c21",
+    "scripts/ghostty-patches/0003-surface-try-free.patch": "53d688d41c722899ec9230e5220cd0087293ab91b5b69ed3691aabb9ec2099c4",
     "scripts/ghostty-patches/0004-agterm-session-link-scheme.patch": "24dc1b56a90396d479fb23d60e688b68ef2fe6849bf5f105d184d7fda85a4027",
     "scripts/ghostty-patches/0005-drain-pty-on-hangup.patch": "3b7ad5943a3e396e1b1dc319363887e2458c16740031d8e8d5a1c1529e63a3ec",
     "scripts/ghostty-patches/0006-exit-message-after-final-output.patch": "d109b93494a93c799564a16a843a59e8a22308b1bedce4b03eb2ae2e05ef73c4"

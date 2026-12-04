@@ -416,9 +416,9 @@ struct IntegrationCommandTests {
         #expect(result.status == 0)
         let object = try #require(JSONSerialization.jsonObject(with: Data(result.output.utf8)) as? [String: Any])
         let items = try #require(object["items"] as? [[String: Any]])
-        #expect(items.count == 6)
+        #expect(items.count == 8)
         #expect(items.compactMap { $0["kind"] as? String } == [
-            "cli", "claude-hooks", "codex-hooks", "pi-hooks", "opencode-plugin", "agent-skill",
+            "cli", "claude-hooks", "codex-hooks", "pi-hooks", "opencode-plugin", "copilot-hooks", "agy-hooks", "agent-skill",
         ])
         let openCode = try #require(items.first { $0["kind"] as? String == "opencode-plugin" })
         #expect(openCode["state"] as? String == state.rawValue)

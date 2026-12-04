@@ -20,6 +20,8 @@ from atspi_prefs_combo import read_settings, seed_settings
 from atspi_theme_many_sessions import PROBE, THEMES
 
 COMMITTED = "Dracula"
+# Derived window chrome at neutral Sidebar Tint. The OSC probes still check the terminal colors.
+CHROME_COLORS = {"Atom One Light": "#f0f0f0", "Dracula": "#1d1e27"}
 
 
 def verify_theme_picker_cancel(env):
@@ -109,10 +111,11 @@ def verify_theme_picker_cancel(env):
                     successful = [value for value in seen if value is not None]
                     assert successful and successful[-1] == expected, (
                         f"{what}: session {session_id} reports OSC {query} {seen}, not the committed {expected}")
+            expected_chrome = CHROME_COLORS[COMMITTED]
             for window_id in survivors:
                 assert window_id in [item["id"] for item in window_list(env) if item["open"]]
-                assert wait_for(lambda: chrome(window_id) == background, "", timeout=5, required=False), (
-                    f"{what}: {titles[window_id]} chrome did not restore {background}")
+                assert wait_for(lambda: chrome(window_id) == expected_chrome, "", timeout=5, required=False), (
+                    f"{what}: {titles[window_id]} chrome did not restore {expected_chrome}")
 
         def picker():
             return named(app, "Select Theme", role="frame")
@@ -138,7 +141,7 @@ def verify_theme_picker_cancel(env):
         assert wait_for(lambda: (value := osc(*session, 11)) and value != THEMES[COMMITTED][0], "",
                         timeout=15, required=False), "a settled theme preview never reached the terminal"
         for window_id in survivors:
-            assert wait_for(lambda: chrome(window_id) != THEMES[COMMITTED][0], "", timeout=5, required=False), (
+            assert wait_for(lambda: chrome(window_id) != CHROME_COLORS[COMMITTED], "", timeout=5, required=False), (
                 "a settled preview never changed the rendered chrome")
         focus_accessible_window(preview_frame, process.pid)
         keys("Escape")

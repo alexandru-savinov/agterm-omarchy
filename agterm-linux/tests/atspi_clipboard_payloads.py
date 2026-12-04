@@ -11,7 +11,7 @@ import time
 import urllib.parse
 
 from atspi_smoke import (NEGATIVE_SETTLE_SECONDS, activate, control_json, focus_window, launch, named,
-                         press_x11_key, stop, wait_for, window_list)
+                         press_x11_key, raw_control_json, stop, wait_for, window_list)
 from gi.repository import Gdk, GLib, GObject, Gtk
 
 READ_HEADING = "Allow a program to read the clipboard?"
@@ -123,7 +123,15 @@ def verify_clipboard_payloads(env, state):
             assert result["ok"], result
             return session
 
-        def paste(text, drop=False):
+        def paste(text, drop=False, session=None):
+            if session is not None:
+                result = raw_control_json(local, {
+                    "cmd": "session.paste.text",
+                    "target": session,
+                    "args": {"window": window, "text": text},
+                })
+                assert result["ok"], result
+                return
             if not drop:
                 press_x11_key("ctrl+shift+v", process.pid)
                 return
@@ -227,17 +235,19 @@ def verify_clipboard_payloads(env, state):
             payloads = (("cr", "one\rtwo"), ("lf", "one\ntwo"))
             if label == "protected":
                 payloads += (("uri", uri), ("drop-cr", "one\rtwo"), ("drop-lf", "one\ntwo"), ("drop-uri", uri))
+            if label in ("protected", "bracketed"):
+                payloads += (("control-lf", "controlled\npaste"),)
             for kind, payload in payloads:
                 ready, output = root / f"{kind}.ready", artifacts / f"{label}-{kind}.input"
-                start(["/usr/bin/python3", str(collector), str(ready), str(output), str(bracketed).lower()],
-                      f"paste-{label}-{kind}")
+                session = start(["/usr/bin/python3", str(collector), str(ready), str(output), str(bracketed).lower()],
+                                f"paste-{label}-{kind}")
                 until(ready.exists, "raw paste receiver did not start")
                 if kind == "uri":
                     # The paths come from the owner's uri-list; plain file:// text round-trips as literal text.
                     set_copied_files(payload)
                 else:
-                    set_text("clipboard-fallback-sentinel-313" if kind.startswith("drop-") else payload)
-                paste(payload, drop=kind.startswith("drop-"))
+                    set_text("clipboard-fallback-sentinel-313" if kind.startswith(("drop-", "control-")) else payload)
+                paste(payload, drop=kind.startswith("drop-"), session=session if kind == "control-lf" else None)
                 must_ask = protection and not (bracketed and trust_bracketed) and not kind.endswith("uri")
                 if must_ask:
                     def unsafe_prompt():
@@ -246,7 +256,7 @@ def verify_clipboard_payloads(env, state):
                     until(unsafe_prompt, f"{label}/{kind}: unsafe paste was not confirmed")
                     answer(PASTE_HEADING, "Cancel")
                     remains_empty(output, "cancelled paste delivered bytes")
-                    paste(payload, drop=kind.startswith("drop-"))
+                    paste(payload, drop=kind.startswith("drop-"), session=session if kind == "control-lf" else None)
                     answer(PASTE_HEADING, "Paste")
                 # A drop and a clipboard paste both shell-escape file paths, so each stays one word
                 # (LinuxPastePolicy and LinuxClipboardPolicy.pastedPaths).

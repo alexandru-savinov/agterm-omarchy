@@ -268,6 +268,9 @@ private let onOpen: @MainActor @convention(c) (OpaquePointer?, UnsafeMutablePoin
             ).runningNames
         },
         launchPaneDrop: { identities in identities.forEach(gSpawnRegistry.pacer.discard) },
+        daemonProbe: restoreDecision.active == .live ? zmxClient.map { client in
+            { LinuxZmxDaemonForeground.probe(directory: client.socketDirectory, pane: $0) }
+        } : nil,
         defaultSessionCwd: ConfigPaths.defaultNewSessionCwd(),
         flaggedLayout: currentSettings.effectiveFlaggedViewLayout
     )
@@ -427,6 +430,7 @@ let appCSS = """
     .agterm-session-row-content { padding-right: 6px; }
     .agterm-companion-disclosure { min-width: 0; min-height: 0; padding: 0; }
     \(LinuxSidebarPolicy.sidebarRenameCSS)
+    \(LinuxPaneCard.css)
     """
 
 /// Install the app-wide CSS once, at the application priority so it layers over the theme without
