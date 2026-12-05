@@ -19,7 +19,8 @@ This repository adds:
 - automatic releases that publish only after native gates pass on both architectures:
   Hyprland in an Arch Linux container with Omarchy's desktop packages;
 - Omarchy-specific fixes, such as the EGL retry for Mesa 26.3.1 ([Rendering](packaging/linux/omarchy.md#rendering))
-  and the HTML overlay paste fix.
+  and the HTML overlay paste fix;
+- an [opt-in Omarchy keymap](packaging/linux/omarchy.md#opt-in-omarchy-keymap) based on Omarchy's tmux and Herdr shortcuts.
 
 Each `omarchy-v*` release carries GitHub build-provenance attestations; see [Releases and verification](#releases-and-verification).
 
@@ -47,11 +48,23 @@ The block runs in a subshell with `set -eu`, so a failed checksum or attestation
 )
 ```
 
-The archive needs GTK4, libadwaita, WebKitGTK 6 and platform system libraries; the installer needs `python3`.
+The archive uses the host's GTK4, libadwaita, WebKitGTK 6.0, libcurl, and other system libraries.
+On Omarchy or Arch, install the main dependencies with `sudo pacman -S --needed gtk4 libadwaita webkitgtk-6.0 curl python`.
+The installer checks the staged binaries for missing shared libraries and loader errors before adding the launcher.
+`ldd` may execute code from the payload.
+Use `--payload` only with trusted archives and verify `SHA256SUMS` and the build attestation first, as shown above.
+If `ldd` is unavailable, it warns and continues.
 The installer puts the runtime under `~/.local/lib/agterm`, commands under `~/.local/bin`,
 and an **agterm** entry in the application launcher.
 It does not change your Hyprland configuration or default terminal.
 Remove it from the same directory with `agterm-release/agterm-omarchy/scripts/install-linux.sh --uninstall`.
+
+Run `agtermctl integration install hooks` as your desktop user to activate status hooks for the installed
+Claude Code, Codex, Pi, and OpenCode agents in one step.
+The command also installs Copilot CLI and Antigravity CLI hooks in existing profiles.
+Use `--only` to activate or remove hooks for Claude Code, Codex, Pi, or OpenCode.
+Pass `--opencode-version skip` to opt out of OpenCode hooks on future installs.
+See [Agent status hooks](packaging/linux/omarchy.md#agent-status-hooks).
 
 If the window stays blank or agterm reports an EGL or OpenGL error, try software rendering.
 Save your work and quit agterm completely, because a new launch while it runs only raises the existing window
@@ -359,7 +372,7 @@ What it does:
 - **Remote sessions.** Attach a session from another host through key-based SSH, including its split and companions, with `agtermctl zmx attach --companions`. Status, notifications, HUD, and context follow the origin session.
 - **Three restore modes.** Restore fresh shells, rerun cleanly captured commands, or keep primary and split processes alive with zmx. Linux packages include the pinned zmx runtime.
 - **Agent skill.** An installable skill teaches Claude Code or Codex the control model and the `agtermctl` commands, so an agent running inside agterm can build its own layout, run overlays, manage windows, and show images inline without you explaining the API. On Linux, manage it from **Preferences ▸ Integrations**.
-- **Agent status.** A coding agent reports its state (active, blocked, or completed) onto its session's row, so you can see which of many running agents needs you. On Linux, inspect and install the Claude Code, Codex, Pi, OpenCode, and shell hooks from **Preferences ▸ Integrations**.
+- **Agent status.** A coding agent reports its state (active, blocked, or completed) onto its session's row, so you can see which of many running agents needs you. On Linux, inspect and install the Claude Code, Codex, Pi, OpenCode, GitHub Copilot CLI, Antigravity CLI, and shell hooks from **Preferences ▸ Integrations**.
 
 A lot of "does it have X?" questions have the same answer: bind X yourself. A `command` line in `keymap.conf` turns any shell line into a key chord, and an overlay gives an interactive program a real terminal over the session, so a file manager, a git UI, or a database browser is one line away. Bigger workflows become scripts, which is what the [cookbook](cookbook/) collects.
 
@@ -493,7 +506,7 @@ Each row shows its status and target, and every install, update, or repair prese
 - **Command Line Tool** reports a DEB/RPM-owned `/usr/bin/agtermctl` as package-managed and never replaces it.
   A relocatable tar or development build can create an agterm-owned launcher at `~/.local/bin/agtermctl`.
   Flatpak application paths are sandbox-local, so the app does not create a host launcher into one; install a native package or use the tar archive for a persistent CLI.
-- **Agent Status Hooks** safely installs Claude Code, Codex, Pi, OpenCode, and shell lifecycle hooks, preserves existing settings and file modes, and reports malformed or user-owned conflicts for manual resolution.
+- **Agent Status Hooks** safely installs Claude Code, Codex, Pi, OpenCode, GitHub Copilot CLI, Antigravity CLI, and shell lifecycle hooks, preserves existing settings and file modes, and reports malformed or user-owned conflicts for manual resolution.
   The Preferences action and `agtermctl integration install hooks` intentionally operate offline on host configuration.
   They do not use the control socket or add a `Command` case because requiring a running agterm instance would be less reliable and would put filesystem ownership in the wrong boundary.
   Pi must have created `~/.pi/agent` first; restart Pi or run `/reload` after installation so it loads the managed extension.

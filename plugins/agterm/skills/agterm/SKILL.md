@@ -56,7 +56,7 @@ the control channel is available:
 - `AGTERM_PANE` / `AGTERM_PANE_ID`: the surface's spawn role (`left`|`right`|`scratch`) and stable
   per-surface token. The role is not rewritten after promotion or swap; the token resolves the LIVE slot.
   Prefer `--pane-id "$AGTERM_PANE_ID"` where supported: `session status`, `session restore`,
-  `session text`, `session type`, `session restart`, `surface cursor` and `session hud`. `tree --json` lists each surface's
+  `session text`, `session type`, `session paste --stdin`, `session restart`, `surface cursor` and `session hud`. `tree --json` lists each surface's
   token as `surfaces[].paneID`. The agent-status hook forwards both values for compatibility.
 - `TERM_PROGRAM=agterm` / `TERM_PROGRAM_VERSION` (agterm's version): the terminal identity, replacing
   the `ghostty` pair embedded libghostty would set. A tool that decides a capability from a list of
@@ -465,7 +465,8 @@ omitted when expanded).
 - `session paste` — paste the system clipboard into the session (the socket analogue of ⌘V; read it back with
   `session text`). `--pane left|right|scratch` picks the pane, with the usual role and position aliases;
   omitted is the main pane. Copied files paste as paths and an image-only clipboard as a saved PNG's path; in a
-  remote pane they are copied to that host first ([details](reference.md#session)).
+  remote pane they are copied to that host first ([details](reference.md#session)). `--stdin` pastes text from
+  stdin instead, leaving the clipboard alone, and with it `--pane-id "$AGTERM_PANE_ID"` targets a pane by its token.
 - `session select-all` — select the session's entire terminal buffer (the socket analogue of ⌘A; read the
   selection back with `session copy`).
 - `session text [--all] [--lines N] [--pane left|right|scratch] [--pane-id TOKEN]`: print the session buffer
@@ -482,7 +483,7 @@ omitted when expanded).
   transposes a shown split of the other orientation. Hide keeps it alive; `close` destroys the pane and
   whatever runs in it.
 - `session lead [--pane left|right|scratch]`: for a session shared with another Mac, take the lead of a pane here
-  (what a key press on its "in use" cover does). `tree`'s `surfaces[].lead` reads `leader`/`follower`/
+  (what a key press or click on its "in use" cover does). `tree`'s `surfaces[].lead` reads `leader`/`follower`/
   `unowned`. On the Mac the session runs on, a covered pane still takes `session type`/`text`.
   During a managed remote pane's disconnected retry, the Linux viewer remembers `session lead` or a
   plain reconnect key and takes the lead after reconnecting, even if another viewer has typed meanwhile.
@@ -951,7 +952,7 @@ agtermctl session overlay search --next --target "$AGTERM_SESSION_ID"  # prints 
 
 Matching is case-insensitive plain text. A step pauses a following log page, so the match stays in view; setting the
 query does not. Read back `text.search` (`{query, matches, current}`). The user has the same search in the page's
-bar: `/` or ⌘F focuses it, `n`/`N` step, Esc clears; on a log page `F` toggles follow, `G`/End goes to the bottom and
+bar: `/` or ⌘F focuses it, `n`/`N` step, Esc clears the search or leaves the box, otherwise closes the page; on a log page `F` toggles follow, `G`/End goes to the bottom and
 follows, `g`/Home to the top. A step before the page loads is refused `page not loaded`.
 
 Long lines of a text, log or diff page run off its right edge until wrapped:
@@ -1223,11 +1224,17 @@ These commands never connect to the socket and work while agterm is stopped:
 ```bash
 agtermctl integration status [--json]
 agtermctl integration install hooks [--dry-run] [--json]
+agtermctl integration install hooks --only claude|codex|pi|opencode [--dry-run] [--json]
+agtermctl integration uninstall hooks --only claude|codex|pi|opencode [--dry-run] [--json]
 agtermctl integration install skill [--dry-run] [--json]
+agtermctl integration install keymap --profile omarchy [--dry-run] [--json]
+agtermctl integration uninstall keymap --profile omarchy [--dry-run] [--json]
 ```
 
 Use `--dry-run` before a mutation and show the user the plan when acting on their environment.
 The engine refuses unrelated executables, hooks, settings, and skills rather than overwriting them.
+The unscoped install activates hooks for the four supported agents it detects and creates missing profiles.
+Choose one agent with `--only` to install or remove its hooks.
 See **reference.md** for the JSON shapes, states, package behavior, and exit statuses.
 
 ## Reference files

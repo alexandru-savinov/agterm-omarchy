@@ -28,7 +28,7 @@ struct LinuxSurfaceFailureTests {
     func presentationScope() {
         let glContext = LinuxSurfaceFailurePresentation.resolve(.glContext, role: .main)
         #expect(glContext.scope == .displayWide)
-        #expect(glContext.message.contains("No GL context"))
+        #expect(glContext.message.contains("desktop OpenGL 4.3"))
 
         let quick = LinuxSurfaceFailurePresentation.resolve(.creation, role: .quick)
         let scratch = LinuxSurfaceFailurePresentation.resolve(.creation, role: .scratch)

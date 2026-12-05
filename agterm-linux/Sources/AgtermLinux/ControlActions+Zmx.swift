@@ -1,4 +1,5 @@
 import Foundation
+import Glibc
 import agtermCore
 
 private enum LinuxControlZmxError {
@@ -150,18 +151,20 @@ extension AppController {
         let session: @MainActor @Sendable (ZmxPaneClaim) -> Session? = { claim in
             gWindows[claim.windowID]?.store.session(withID: claim.sessionID)
         }
-        return ZmxKillStage.stage(client: client, daemon: row.daemon,
-                                  target: ZmxKillTarget(claim: claim, in: session(claim)),
-                                  session: session) { role, surface in
-            // The daemon is gone; close its pane only if that is still the zmx-backed surface it fed.
-            guard let controller = gWindows[claim.windowID], let surface = surface as? GhosttySurface,
-                  surface.backedByZmx, surface.claimProcessExit() else { return }
-            if role == .left {
-                controller.closePrimaryPane(claim.sessionID, alreadyFinalized: claim.paneIdentity)
-            } else {
-                controller.closeSplitPane(claim.sessionID, alreadyFinalized: claim.paneIdentity)
-            }
-        }
+        return ZmxKillStage.stage(
+            client: client, daemon: row.daemon, target: ZmxKillTarget(claim: claim, in: session(claim)),
+            session: session, forgetHidden: { pane in
+                gWindows[claim.windowID]?.store.daemonKilled(pane)
+            }, close: { role, surface in
+                // The daemon is gone; close its pane only if that is still the zmx-backed surface it fed.
+                guard let controller = gWindows[claim.windowID], let surface = surface as? GhosttySurface,
+                      surface.backedByZmx, surface.claimProcessExit() else { return }
+                if role == .left {
+                    controller.closePrimaryPane(claim.sessionID, alreadyFinalized: claim.paneIdentity)
+                } else {
+                    controller.closeSplitPane(claim.sessionID, alreadyFinalized: claim.paneIdentity)
+                }
+            })
     }
 
     private func localAttachableSessions(observed: [ZmxSessionRecord], client: LinuxZmxClient) -> ControlResponse {
@@ -264,11 +267,24 @@ extension AppController {
 final class ZmxKillTarget: @unchecked Sendable {
     let claim: ZmxPaneClaim
     private weak var surface: (any TerminalSurface)?
+    private let wasHidden: Bool
 
     /// Captures the surface in the claimed slot, or none when that slot no longer carries the claim's identity.
     @MainActor init(claim: ZmxPaneClaim, in session: Session?) {
         self.claim = claim
         surface = Self.slots(of: session).first { $0.role == claim.pane && $0.identity == claim.paneIdentity }?.surface
+        wasHidden = Self.isHidden(claim.paneIdentity, in: session)
+    }
+
+    /// A confirmed kill of a surface-less daemon still ends its mailbox.
+    @MainActor func remainsHidden(in session: Session?) -> Bool {
+        wasHidden && Self.isHidden(claim.paneIdentity, in: session)
+    }
+
+    @MainActor private static func isHidden(_ identity: UUID, in session: Session?) -> Bool {
+        guard let session else { return false }
+        return (session.paneIdentity == identity && session.surface == nil)
+            || (session.splitPaneIdentity == identity && session.splitSurface == nil)
     }
 
     /// The role the captured surface holds now, if it still sits in `session` under the claimed identity.
@@ -297,13 +313,20 @@ enum ZmxKillStage {
     /// reply always names the daemon and the role that were requested.
     static func stage(client: LinuxZmxClient, daemon: String, target: ZmxKillTarget,
                       session: @escaping @MainActor @Sendable (ZmxPaneClaim) -> Session?,
+                      forgetHidden: @escaping @MainActor @Sendable (UUID) -> Void = { _ in },
                       close: @escaping @MainActor @Sendable (ZmxPaneRole, any TerminalSurface) -> Void) -> ControlStage {
         .worker {
             switch client.killConfirmed(name: daemon) {
             case .killed:
                 return .main {
                     let claim = target.claim
-                    if let found = target.current(in: session(claim)) { close(found.role, found.surface) }
+                    let current = session(claim)
+                    if let found = target.current(in: current) {
+                        close(found.role, found.surface)
+                    } else if target.remainsHidden(in: current),
+                              access(client.socketDirectory + "/" + daemon, F_OK) != 0, errno == ENOENT {
+                        forgetHidden(claim.paneIdentity)
+                    }
                     return .done(ControlResponse(ok: true, result: ControlResult(
                         id: claim.sessionID.uuidString, text: "killed \(daemon)", pane: claim.pane.rawValue
                     )))

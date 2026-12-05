@@ -19,8 +19,8 @@ struct LinuxSurfaceFailurePresentation: Sendable, Equatable {
         case .glContext:
             Self(
                 scope: .displayWide,
-                message: "Terminal rendering needs OpenGL.\n\nNo GL context is available — check your GPU " +
-                    "drivers, or enable 3D acceleration if you're running in a VM."
+                message: "Terminal rendering needs OpenGL.\n\nA desktop OpenGL 4.3 or newer context is required. " +
+                    "Check your GPU drivers, or enable 3D acceleration if you're running in a VM."
             )
         case .creation:
             Self(

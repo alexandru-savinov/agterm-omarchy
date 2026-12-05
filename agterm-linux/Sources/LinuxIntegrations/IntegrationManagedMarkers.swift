@@ -7,11 +7,43 @@ enum ShellRCManagedState: Equatable, Sendable {
     case malformed
 }
 
-/// Linux installer safeguards layered around the upstream hook merge helpers.
-///
-/// The shared merger intentionally treats any begin marker as already managed. The Linux settings UI
-/// needs a stricter preflight so it can distinguish a complete block from truncated or foreign content
-/// before offering to write user configuration.
+enum LifecyclePlugin {
+    private static let checksumLine = "\n// agterm plugin checksum: "
+
+    // The installer stamps the exact bundled bytes so an older, unedited install can still be
+    // recognized on upgrade. The checksum detects edits; it is not an authentication mechanism.
+    static func seal(_ bundled: String) -> String {
+        bundled + checksumLine + checksum(bundled) + "\n"
+    }
+
+    static func isCurrent(_ existing: String, bundled: String) -> Bool {
+        existing.utf8.elementsEqual(bundled.utf8) || existing.utf8.elementsEqual(seal(bundled).utf8)
+    }
+
+    static func isOwned(_ existing: String, bundled: String) -> Bool {
+        isOwned(existing, marker: String(bundled.firstHookLine), bundled: bundled)
+    }
+
+    static func isOwned(_ existing: String, marker: String, bundled: String?) -> Bool {
+        guard existing.firstHookLine == marker else { return false }
+        if let bundled, isCurrent(existing, bundled: bundled) { return true }
+        if let stamp = existing.range(of: checksumLine, options: .backwards) {
+            let original = String(existing[..<stamp.lowerBound])
+            return existing[stamp.upperBound...] == checksum(original) + "\n"
+        }
+        // The only shipped plugin body superseded before Linux started stamping installs.
+        return marker == AgentHooksInstall.OpenCode.marker(version: .v1)
+            && existing.utf8.count == 7772 && checksum(existing) == "95fc8abcccb5a5f6"
+    }
+
+    private static func checksum(_ contents: String) -> String {
+        var digest = StableDigest()
+        digest.add(contents)
+        return digest.hex
+    }
+}
+
+/// Marker checks used by the Linux Settings planner and status rows.
 enum IntegrationManagedMarkers {
     static func shellRCState(
         existing: String,
@@ -37,19 +69,6 @@ enum IntegrationManagedMarkers {
     }
 
     static func codexBlockIsCurrent(existing: String, scriptDir: String) -> Bool {
-        let expectedWrapper = AgentHooksInstall.shellQuote(
-            scriptDir + "/" + AgentHooksInstall.codexWrapperName)
-        let lines = existing.components(separatedBy: "\n")
-        guard let begin = lines.firstIndex(where: {
-            $0.trimmingCharacters(in: .whitespaces) == AgentHooksInstall.rcMarkerBegin
-        }), let end = lines.indices.dropFirst(begin + 1).first(where: {
-            lines[$0].trimmingCharacters(in: .whitespaces) == AgentHooksInstall.rcMarkerEnd
-        }) else { return false }
-        let body = lines[(begin + 1)..<end].joined(separator: "\n")
-        guard body.contains(expectedWrapper) else { return false }
-        return AgentHooksInstall.mergeCodexConfig(
-            existing: existing,
-            scriptDir: scriptDir
-        ) == .unchanged
+        AgentHooksInstall.configureCodexConfig(existing: existing, scriptDir: scriptDir, install: true) == .unchanged
     }
 }

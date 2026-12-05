@@ -1,3 +1,26 @@
+diff --git a/pkg/opengl/glad.zig b/pkg/opengl/glad.zig
+--- a/pkg/opengl/glad.zig
++++ b/pkg/opengl/glad.zig
+@@ -7,7 +7,9 @@ pub const Context = c.GladGLContext;
+ /// any of this package's functions. I know its nasty to have a global but
+ /// this makes it match OpenGL API styles where it also operates on a
+ /// threadlocal global.
+-pub threadlocal var context: Context = undefined;
++// The built-in loader reads glad_loader_handle before it writes any GL
++// entry points. Start with a null handle so GLAD opens its own library.
++pub threadlocal var context: Context = std.mem.zeroes(Context);
+ 
+ /// Initialize Glad. This is guaranteed to succeed if no errors are returned.
+ /// The getProcAddress param is an anytype so that we can accept multiple
+@@ -33,7 +35,7 @@ pub fn load(getProcAddress: anytype) !c_int {
+ 
+ pub fn unload() void {
+     c.gladLoaderUnloadGLContext(&context);
+-    context = undefined;
++    context = std.mem.zeroes(Context);
+ }
+ 
+ pub fn versionMajor(res: c_uint) c_uint {
 diff --git c/include/ghostty.h w/include/ghostty.h
 index 9a12b9cad..6492ec642 100644
 --- c/include/ghostty.h
@@ -134,7 +157,7 @@ index 0abf318b9..05413fb3b 100644
      try self.device.display.makeCurrent(null, null, self.egl_context);
      // Load our function pointers for this thread's threadlocal.
      try prepareContext(&gl.egl.getProcAddress);
-@@ -209,6 +219,7 @@ pub fn threadEnter(self: *OpenGL, surface: *apprt.Surface) !void {
+@@ -209,9 +219,18 @@ pub fn threadEnter(self: *OpenGL, surface: *apprt.Surface) !void {
  /// thread; unbinds the context from this thread so it can be destroyed on
  /// the main thread.
  pub fn threadExit(self: *OpenGL) void {
@@ -142,7 +165,18 @@ index 0abf318b9..05413fb3b 100644
      self.device.display.releaseCurrent();
      gl.glad.unload();
  }
-@@ -230,6 +241,8 @@ pub fn surfaceSize(self: *const OpenGL) !struct { width: u32, height: u32 } {
+ 
++test "embedded GLAD starts and unloads with a null loader handle" {
++    try std.testing.expect(gl.glad.context.glad_loader_handle == null);
++    gl.glad.context.VERSION_4_3 = 1;
++    gl.glad.unload();
++    try std.testing.expect(gl.glad.context.glad_loader_handle == null);
++    try std.testing.expectEqual(@as(c_int, 0), gl.glad.context.VERSION_4_3);
++}
++
+ /// Get the current size of the runtime surface.
+ pub fn surfaceSize(self: *const OpenGL) !struct { width: u32, height: u32 } {
+@@ -230,6 +249,8 @@ pub fn surfaceSize(self: *const OpenGL) !struct { width: u32, height: u32 } {
  /// but now we need to do this manually.
  pub fn setViewport(self: *const OpenGL, width: u32, height: u32) void {
      _ = self;
@@ -151,7 +185,7 @@ index 0abf318b9..05413fb3b 100644
      gl.viewport(0, 0, @intCast(width), @intCast(height)) catch |err| {
          log.warn("failed to set OpenGL viewport err={}", .{err});
      };
-@@ -297,6 +310,39 @@ pub fn present(
+@@ -297,6 +318,39 @@ pub fn present(
      } };
  }
  

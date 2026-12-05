@@ -38,6 +38,14 @@ public enum ForegroundSpawn {
         try spawn(argv, input: .nothing, environment: environment, capture: true)
     }
 
+    /// Feeds data to a tool whose stdout is guaranteed to fit in a pipe, such as a checksum command.
+    /// Use this only when stdout is bounded, since input is sent before stdout is drained.
+    public static func captureSmallOutput(
+        _ argv: [String], input: Data, environment: [String: String]
+    ) throws -> (outcome: Outcome, output: Data) {
+        try spawn(argv, input: .data(input), environment: environment, capture: true)
+    }
+
     private static func spawn(_ argv: [String], input: Input, environment: [String: String],
                               capture: Bool) throws -> (outcome: Outcome, output: Data) {
         #if canImport(Darwin)

@@ -57,6 +57,8 @@ final class LinuxHtmlOverlayPage {
     private var focusController: OpaquePointer?
     private let clipboardPaste = LinuxHtmlClipboardPaste()
     private var refusedPrimaryPress = false
+    var escapeHeld = false
+    var escapePressTime: UInt32 = 0
     private var strip: OpaquePointer?
     let bridgeNonce = UUID().uuidString
     var closed = false
@@ -396,6 +398,7 @@ final class LinuxHtmlOverlayPage {
         gtk_widget_set_hexpand(W(webView), 1)
         gtk_widget_set_vexpand(W(webView), 1)
         gtk_overlay_set_child(content, W(webView))
+        installUnhandledEscape(on: content)
         gtk_widget_set_halign(W(errorLabel), GTK_ALIGN_CENTER)
         gtk_widget_set_valign(W(errorLabel), GTK_ALIGN_CENTER)
         gtk_label_set_wrap(errorLabel, 1)
@@ -614,10 +617,12 @@ final class LinuxHtmlOverlayPage {
         }
         if type == GDK_KEY_RELEASE {
             controller?.leaderKeyReleased(gdk_key_event_get_keycode(event))
+            if gdk_key_event_get_keyval(event) == UInt32(GDK_KEY_Escape) { escapeHeld = false }
         }
         if type == GDK_BUTTON_PRESS { clipboardPaste.cancel("button") }
         if type == GDK_BUTTON_PRESS || type == GDK_BUTTON_RELEASE,
            gdk_button_event_get_button(event) == 2, interceptPrimary(type) { return 1 }
+        if type == GDK_KEY_PRESS, dropsEscapeRepeat(event) { return 1 }
         if type == GDK_KEY_PRESS {
             clipboardPaste.keyPressed(isModifier: gdk_key_event_is_modifier(event) != 0)
             if handleNativeKey(event) { return 1 }

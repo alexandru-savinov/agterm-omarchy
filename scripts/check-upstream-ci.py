@@ -10,8 +10,8 @@ import subprocess
 LINUX_RELEASE = ".github/workflows/release-linux.yml"
 INHERITED = frozenset({".github/workflows/ci.yml", LINUX_RELEASE, ".github/workflows/publish-aur.yml"})
 # Accept the exact permission fix for Scorecard alert #453 against this upstream blob.
-UPSTREAM_LINUX_RELEASE = b"100644 blob ac30e74c38748203c97148731575d010dbf5b7f7"
-HARDENED_LINUX_RELEASE = b"100644 blob 044d888bf5e41f7a3232f7fb709b3c378ab8f7df"
+UPSTREAM_LINUX_RELEASE = b"100644 blob 414a064778b20edbc8f422fc4045e25640361af1"
+HARDENED_LINUX_RELEASE = b"100644 blob 66e64b22580afa74fda7bc62d6e5b6907887f1ae"
 ROOT_KEY = re.compile(r"""^(?P<key>[a-zA-Z][a-zA-Z0-9_-]*|'on'|"on")\s*:(?P<value>.*)$""")
 CALL_KEY = re.compile(r"""^(?:workflow_call|'workflow_call'|"workflow_call")\s*:\s*(?:\{\}\s*)?(?:#.*)?$""")
 
@@ -76,17 +76,23 @@ def registry_state(repository, path):
     return workflow["state"]
 
 
+def workflow_copy_error(path, expected, local):
+    if not expected.startswith(b"100644 blob "):
+        return f"linux-port must ship {path} as a regular workflow file"
+    if path == LINUX_RELEASE and expected == UPSTREAM_LINUX_RELEASE:
+        if local != HARDENED_LINUX_RELEASE:
+            return f"{path} must match the pinned linux-port copy with the reviewed token permissions"
+    elif local != expected:
+        return f"{path} must be byte-identical to the pinned linux-port copy"
+    return None
+
+
 def check_layout(linux_port, upstream, local, states, sources):
     errors = []
     for path in sorted(INHERITED):
-        expected = linux_port.get(path, b"")
-        if not expected.startswith(b"100644 blob "):
-            errors.append(f"linux-port must ship {path} as a regular workflow file")
-        elif path == LINUX_RELEASE and expected == UPSTREAM_LINUX_RELEASE:
-            if local.get(path) != HARDENED_LINUX_RELEASE:
-                errors.append(f"{path} must match the pinned linux-port copy with the reviewed token permissions")
-        elif local.get(path) != expected:
-            errors.append(f"{path} must be byte-identical to the pinned linux-port copy")
+        copy_error = workflow_copy_error(path, linux_port.get(path, b""), local.get(path))
+        if copy_error:
+            errors.append(copy_error)
         state = states[path]
         if state is None and workflow_call_only(sources.get(path, "")):
             continue
