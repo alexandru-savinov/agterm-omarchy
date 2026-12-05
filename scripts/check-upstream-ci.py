@@ -7,7 +7,11 @@ import os
 import re
 import subprocess
 
-INHERITED = frozenset(f".github/workflows/{name}" for name in ("ci.yml", "release-linux.yml", "publish-aur.yml"))
+LINUX_RELEASE = ".github/workflows/release-linux.yml"
+INHERITED = frozenset({".github/workflows/ci.yml", LINUX_RELEASE, ".github/workflows/publish-aur.yml"})
+# Accept the exact permission fix for Scorecard alert #453 against this upstream blob.
+UPSTREAM_LINUX_RELEASE = b"100644 blob 414a064778b20edbc8f422fc4045e25640361af1"
+HARDENED_LINUX_RELEASE = b"100644 blob 66e64b22580afa74fda7bc62d6e5b6907887f1ae"
 ROOT_KEY = re.compile(r"""^(?P<key>[a-zA-Z][a-zA-Z0-9_-]*|'on'|"on")\s*:(?P<value>.*)$""")
 CALL_KEY = re.compile(r"""^(?:workflow_call|'workflow_call'|"workflow_call")\s*:\s*(?:\{\}\s*)?(?:#.*)?$""")
 
@@ -72,13 +76,23 @@ def registry_state(repository, path):
     return workflow["state"]
 
 
+def workflow_copy_error(path, expected, local):
+    if not expected.startswith(b"100644 blob "):
+        return f"linux-port must ship {path} as a regular workflow file"
+    if path == LINUX_RELEASE and expected == UPSTREAM_LINUX_RELEASE:
+        if local != HARDENED_LINUX_RELEASE:
+            return f"{path} must match the pinned linux-port copy with the reviewed token permissions"
+    elif local != expected:
+        return f"{path} must be byte-identical to the pinned linux-port copy"
+    return None
+
+
 def check_layout(linux_port, upstream, local, states, sources):
     errors = []
     for path in sorted(INHERITED):
-        if not linux_port.get(path, b"").startswith(b"100644 blob "):
-            errors.append(f"linux-port must ship {path} as a regular workflow file")
-        elif local.get(path) != linux_port[path]:
-            errors.append(f"{path} must be byte-identical to the pinned linux-port copy")
+        copy_error = workflow_copy_error(path, linux_port.get(path, b""), local.get(path))
+        if copy_error:
+            errors.append(copy_error)
         state = states[path]
         if state is None and workflow_call_only(sources.get(path, "")):
             continue
@@ -103,7 +117,9 @@ def main():
         raise SystemExit("\n".join(errors))
     for path in sorted(INHERITED):
         state = states[path] or "unregistered with workflow_call as its only trigger"
-        print(f"{path} matches linux-port at {args.linux_port}: {state}")
+        suffix = " with the reviewed token permissions" if path == LINUX_RELEASE and (
+            linux_port[path] == UPSTREAM_LINUX_RELEASE) else ""
+        print(f"{path} matches linux-port at {args.linux_port}{suffix}: {state}")
 
 
 if __name__ == "__main__":

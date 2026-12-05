@@ -27,6 +27,20 @@ class WorkflowGuardTests(unittest.TestCase):
                                            ".github/workflows/publish-aur.yml"})
         self.assertEqual(self.errors(), [])
 
+    def test_release_permissions_exception_requires_both_reviewed_blobs_and_a_disabled_workflow(self):
+        path = guard.LINUX_RELEASE
+        self.linux_port[path] = guard.UPSTREAM_LINUX_RELEASE
+        self.local[path] = guard.HARDENED_LINUX_RELEASE
+        self.assertEqual(self.errors(), [])
+        self.assertIn("must be disabled manually", self.errors(path, "active")[0])
+        for blob in (guard.UPSTREAM_LINUX_RELEASE, b"100644 blob edited", b"100755 blob edited"):
+            with self.subTest(blob=blob):
+                self.local[path] = blob
+                self.assertIn("with the reviewed token permissions", self.errors()[0])
+        self.local[path] = guard.HARDENED_LINUX_RELEASE
+        self.linux_port[path] = b"100644 blob newer-upstream"
+        self.assertIn("must be byte-identical", self.errors()[0])
+
     def test_rejects_active_and_missing_registry_entries_for_every_path(self):
         for path in guard.INHERITED:
             for state in ("active", "disabled_inactivity", None):

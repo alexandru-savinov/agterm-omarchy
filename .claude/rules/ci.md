@@ -6,8 +6,10 @@ paths:
 ## Omarchy CI and macOS validation
 
 - Fork CI runs in `.github/workflows/omarchy-ci.yml`. Keep the required aggregate job named `CI`.
-- `ci.yml`, `release-linux.yml`, and `publish-aur.yml` are byte-identical copies from the pinned
-  `melonamin/agterm-linux` source. The guard checks their bytes and requires each registered copy to be manually disabled.
+- `ci.yml`, `release-linux.yml`, and `publish-aur.yml` come from the pinned `melonamin/agterm-linux` source.
+  The guard checks their Git blobs and requires each registered copy to be manually disabled.
+  For `release-linux.yml`, the guard accepts the exact reviewed token-permissions change for the matching upstream blob.
+  Recheck that change when the upstream release workflow changes and drop the exception once upstream adopts it.
   An explicit HTTP 404 is accepted only when `workflow_call` is the sole trigger.
 - Advance `UPSTREAM_BASE_TAG` and `UPSTREAM_BASE_COMMIT` in `omarchy-ci.yml`.
   A linux-port sync also advances `LINUX_PORT_BASE_COMMIT` and carries the three upstream workflow files.
