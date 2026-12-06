@@ -23,7 +23,7 @@ home="/home/$user"
 useradd --create-home --user-group --shell /bin/bash "$user"
 install -d -o "$user" -g "$user" "$work/build" "$work/replay"
 cp -a "$home" "$work/home-before"
-cp -- "$recipe/PKGBUILD" "$recipe/agterm-omarchy-bin.install" "$work/build/"
+cp -- "$suite/PKGBUILD" "$recipe/agterm-omarchy-bin.install" "$work/build/"
 cp -- "$archive" "$work/build/agterm-runtime.tar.gz"
 chown -R "$user:$user" "$work/build"
 
