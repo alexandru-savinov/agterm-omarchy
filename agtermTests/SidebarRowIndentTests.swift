@@ -113,6 +113,54 @@ final class SidebarRowIndentTests: XCTestCase {
         }
     }
 
+    func testFoldsAndReloadsLeaveEachExpandableRowOneTriangleAndFreeTheRest() throws {
+        let store = try XCTUnwrap(library.activeStore)
+        let parent = try XCTUnwrap(store.activeSession)
+        _ = try store.addCompanion(to: parent.id).get()
+        try buildSidebar()
+        let workspace = try XCTUnwrap(outline.item(atRow: try workspaceRow()))
+        outline.expandItem(outline.item(atRow: try row(of: parent.id)))
+
+        let seen = NSHashTable<NSView>.weakObjects()
+        for _ in 0 ..< 4 {
+            try autoreleasepool {
+                outline.collapseItem(workspace)
+                outline.layoutSubtreeIfNeeded()
+                outline.expandItem(workspace)
+                try assertOneWorkingTrianglePerExpandableRow(collectingInto: seen)
+                coordinator.rebuildAndReload()
+                try assertOneWorkingTrianglePerExpandableRow(collectingInto: seen)
+                RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+            }
+        }
+        // the outline only copies triangles on macOS 27+, the version AppKit's leak was verified on
+        guard #available(macOS 27.0, *) else { return }
+        XCTAssertLessThanOrEqual(seen.allObjects.count, 2 * outline.numberOfRows,
+                                 "triangles from earlier folds and reloads should be freed, not kept alive")
+    }
+
+    private func assertOneWorkingTrianglePerExpandableRow(collectingInto seen: NSHashTable<NSView>) throws {
+        outline.layoutSubtreeIfNeeded()
+        for row in 0 ..< outline.numberOfRows {
+            let item = outline.item(atRow: row)
+            let rowView = try XCTUnwrap(outline.rowView(atRow: row, makeIfNecessary: false))
+            let triangles = rowView.subviews.compactMap { $0 as? NSButton }
+                .filter { $0.identifier == NSOutlineView.disclosureButtonIdentifier }
+            triangles.forEach(seen.add)
+            guard outline.isExpandable(item), !outline.frameOfOutlineCell(atRow: row).isEmpty else {
+                XCTAssertTrue(triangles.isEmpty, "row \(row) is not expandable")
+                continue
+            }
+            XCTAssertEqual(triangles.count, 1, "row \(row) should keep exactly one triangle")
+            if let triangle = triangles.first {
+                XCTAssertEqual(triangle.state == .on, outline.isItemExpanded(item), "row \(row) triangle state")
+                XCTAssertTrue(triangle.target === outline, "row \(row) triangle must toggle this outline")
+                XCTAssertEqual(rowView.convert(triangle.frame, to: outline).minX, outline.frameOfOutlineCell(atRow: row).minX,
+                               "row \(row) triangle position")
+            }
+        }
+    }
+
     private var trimApplies: Bool {
         if #available(macOS 27.0, *) { return true }
         return false
@@ -198,6 +246,52 @@ final class SidebarRowIndentTests: XCTestCase {
             XCTAssertEqual(triangle.width, nativeWidth, "\(density)")
             XCTAssertGreaterThanOrEqual(triangle.minX, 0, "\(density)")
             XCTAssertEqual(triangle.maxX, outline.frameOfCell(atColumn: 0, row: row).minX, "\(density)")
+        }
+    }
+
+    func testHiddenChevronsKeepARootParentsTriangleWholeAheadOfItsContent() throws {
+        let store = try XCTUnwrap(library.activeStore)
+        let root = try XCTUnwrap(store.rootWorkspace)
+        let parent = try XCTUnwrap(store.addSession(toWorkspace: root.id, cwd: "/tmp", select: false))
+        let companion = try store.addCompanion(to: parent.id).get()
+        try buildSidebar()
+        let nativeWidth = outline.frameOfOutlineCell(atRow: try row(of: parent.id)).width
+        XCTAssertGreaterThan(nativeWidth, 0)
+        GhosttyApp.shared.setHiddenInterfaceElements([.workspaceChevrons])
+
+        for density in [SidebarDensity.standard, .compact] {
+            GhosttyApp.shared.setSidebarDensity(density)
+            postAppearanceChange()
+            let row = try row(of: parent.id)
+            let triangle = outline.frameOfOutlineCell(atRow: row)
+            let content = outline.frameOfCell(atColumn: 0, row: row).minX
+            XCTAssertEqual(triangle.width, nativeWidth, "\(density)")
+            XCTAssertGreaterThanOrEqual(triangle.minX, 0, "\(density)")
+            XCTAssertEqual(triangle.maxX, content, "\(density)")
+            XCTAssertGreaterThan(outline.frameOfCell(atColumn: 0, row: try self.row(of: companion.id)).minX, content, "\(density)")
+        }
+    }
+
+    func testATopLevelParentsPillSpansTheChevronStripSoItsTriangleSitsInside() throws {
+        let store = try XCTUnwrap(library.activeStore)
+        let inWorkspace = try XCTUnwrap(store.activeSession)
+        let root = try XCTUnwrap(store.rootWorkspace)
+        let parent = try XCTUnwrap(store.addSession(toWorkspace: root.id, cwd: "/tmp", select: false))
+        _ = try store.addCompanion(to: parent.id).get()
+        try buildSidebar()
+
+        for density in [SidebarDensity.standard, .compact] {
+            GhosttyApp.shared.setSidebarDensity(density)
+            postAppearanceChange()
+            let rootRow = try row(of: parent.id)
+            let triangle = outline.frameOfOutlineCell(atRow: rootRow)
+            let pill = try pillAndIcon(of: parent.id).pill
+            XCTAssertGreaterThan(triangle.width, 0, "\(density)")
+            XCTAssertEqual(outline.frameOfCell(atColumn: 0, row: rootRow).minX,
+                           outline.frameOfCell(atColumn: 0, row: try workspaceRow()).minX, "\(density)")
+            XCTAssertGreaterThanOrEqual(triangle.minX, pill.minX, "\(density)")
+            XCTAssertLessThanOrEqual(triangle.maxX, pill.maxX, "\(density)")
+            XCTAssertEqual(try pillAndIcon(of: inWorkspace.id).pill.minX, 8, "\(density)")
         }
     }
 

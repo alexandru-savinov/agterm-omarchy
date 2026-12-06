@@ -44,6 +44,8 @@ final class LinuxHtmlOverlayPage {
     private var theme: HtmlOverlayTheme
     private var appliedRevision: Int
     private var loadFailed = false
+    let imageSource = LinuxImagePageSource()
+    var imageLoadError: String?
     private var sourceLoadRevision = 0
     private var pendingExternalURL: URL?
     private var pendingDialog: OpaquePointer?
@@ -55,6 +57,8 @@ final class LinuxHtmlOverlayPage {
     private var focusController: OpaquePointer?
     private let clipboardPaste = LinuxHtmlClipboardPaste()
     private var refusedPrimaryPress = false
+    var escapeHeld = false
+    var escapePressTime: UInt32 = 0
     private var strip: OpaquePointer?
     let bridgeNonce = UUID().uuidString
     var closed = false
@@ -128,6 +132,7 @@ final class LinuxHtmlOverlayPage {
     func close() {
         closed = true
         clipboardPaste.cancel("closed")
+        imageSource.clear()
         textPage?.stop()
         agterm_disconnect_signals(RAW(manager), Unmanaged.passUnretained(self).toOpaque())
         let data = Unmanaged.passUnretained(self).toOpaque()
@@ -165,7 +170,7 @@ final class LinuxHtmlOverlayPage {
         guard newer.reloadRevision != appliedRevision else { return }
         controller?.replicaPages[id]?.channel?.cancelResources()
         appliedRevision = newer.reloadRevision
-        if newer.reloadTarget == .current, !loadFailed, webkit_web_view_get_uri(cast(webView)) != nil {
+        if newer.source.kind != .image, newer.reloadTarget == .current, !loadFailed, webkit_web_view_get_uri(cast(webView)) != nil {
             webkit_web_view_reload(cast(webView))
         } else {
             loadOriginal()
@@ -192,12 +197,12 @@ final class LinuxHtmlOverlayPage {
             webkit_user_content_manager_add_style_sheet(manager, sheet)
             webkit_user_style_sheet_unref(sheet)
         }
-        if themed || overlay.source.imagePath != nil {
+        if themed || overlay.source.kind == .image {
             let rgb = UInt32(newer.background.dropFirst(), radix: 16) ?? 0x282c34
             var color = GdkRGBA(red: Float((rgb >> 16) & 255) / 255, green: Float((rgb >> 8) & 255) / 255,
                                 blue: Float(rgb & 255) / 255, alpha: 1)
             webkit_web_view_set_background_color(cast(webView), &color)
-            if webkit_web_view_get_uri(cast(webView)) != nil {
+            if themed, webkit_web_view_get_uri(cast(webView)) != nil {
                 if let textPage { textPage.load(fresh: false) } else { webkit_web_view_reload(cast(webView)) }
             }
         }
@@ -256,7 +261,8 @@ final class LinuxHtmlOverlayPage {
 
     private func loadOriginal() {
         sourceLoadRevision += 1
-        loadFailed = false
+        imageSource.clear()
+        loadFailed = imageLoadError != nil
         store?.setHtmlLoadState(id, state: .loading, error: nil)
         if let links = overlay.markdownLinks {
             var uri = URLComponents()
@@ -307,8 +313,7 @@ final class LinuxHtmlOverlayPage {
                     guard let self, !self.closed, self.sourceLoadRevision == revision else { return }
                     switch loaded {
                     case .failure(let failure): self.fail(failure.message)
-                    case .success(let html):
-                        html.withCString { webkit_web_view_load_html(cast(self.webView), $0, nil) }
+                    case .success(let content): self.displayGenerated(content)
                     }
                 }
             }
@@ -317,6 +322,7 @@ final class LinuxHtmlOverlayPage {
 
     func fail(_ message: String) {
         loadFailed = true
+        if overlay.source.kind == .image { imageLoadError = message; imageSource.clear() }
         store?.setHtmlLoadState(id, state: .failed, error: message)
         message.withCString { gtk_label_set_text(errorLabel, $0) }
         gtk_widget_set_visible(W(errorLabel), 1)
@@ -392,6 +398,7 @@ final class LinuxHtmlOverlayPage {
         gtk_widget_set_hexpand(W(webView), 1)
         gtk_widget_set_vexpand(W(webView), 1)
         gtk_overlay_set_child(content, W(webView))
+        installUnhandledEscape(on: content)
         gtk_widget_set_halign(W(errorLabel), GTK_ALIGN_CENTER)
         gtk_widget_set_valign(W(errorLabel), GTK_ALIGN_CENTER)
         gtk_label_set_wrap(errorLabel, 1)
@@ -486,6 +493,7 @@ final class LinuxHtmlOverlayPage {
         switch event {
         case 0:
             clipboardPaste.cancel("load-started")
+            if imageLoadError != nil { return }
             loadFailed = false
             gtk_widget_set_visible(W(errorLabel), 0)
             store?.setHtmlLoadState(id, state: .loading, error: nil)
@@ -609,10 +617,12 @@ final class LinuxHtmlOverlayPage {
         }
         if type == GDK_KEY_RELEASE {
             controller?.leaderKeyReleased(gdk_key_event_get_keycode(event))
+            if gdk_key_event_get_keyval(event) == UInt32(GDK_KEY_Escape) { escapeHeld = false }
         }
         if type == GDK_BUTTON_PRESS { clipboardPaste.cancel("button") }
         if type == GDK_BUTTON_PRESS || type == GDK_BUTTON_RELEASE,
            gdk_button_event_get_button(event) == 2, interceptPrimary(type) { return 1 }
+        if type == GDK_KEY_PRESS, dropsEscapeRepeat(event) { return 1 }
         if type == GDK_KEY_PRESS {
             clipboardPaste.keyPressed(isModifier: gdk_key_event_is_modifier(event) != 0)
             if handleNativeKey(event) { return 1 }

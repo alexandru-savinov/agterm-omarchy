@@ -13,13 +13,14 @@ The app is umputun's [agterm](https://github.com/umputun/agterm) (MIT), and the 
 
 **Package**
 
-- Installs the [`omarchy-v0.43.0.13`](https://github.com/alexandru-savinov/agterm-omarchy/releases/tag/omarchy-v0.43.0.13) archives, with the sha256 values from its `SHA256SUMS`, to `/usr/lib/agterm`. It adds `/usr/bin/agterm-linux` and `/usr/bin/agtermctl` symlinks, the desktop entry, the icons and the license.
+- Installs the [`omarchy-v0.45.0.2`](https://github.com/alexandru-savinov/agterm-omarchy/releases/tag/omarchy-v0.45.0.2) archives, with the SHA-256 values from the release's `SHA256SUMS`, to `/usr/lib/agterm`.
+  It adds `/usr/bin/agterm-linux`, `/usr/bin/agtermctl` and `/usr/bin/agterm-agent-status` symlinks, the desktop entry, the icons and the license.
 - Extracts the archive with `bsdtar --no-same-owner`. The Swift runtime, libghostty and a private zmx ship as CI built and tested them (`!strip !debug`), and the bundled terminfo and Ghostty resources stay under `/usr/lib/agterm`.
 - `depends` are the owners of the binaries' `NEEDED` libraries outside the archive's own `lib/`.
 - `provides=(agterm-linux)` and `conflicts=(agterm-linux agterm-linux-bin)`, because `agterm-linux-bin` (melonamin's release package, and the AUR package of the same name) installs the same commands. Neither name is in OPR, so there is no `approved` line.
 - Upstream watch on `omarchy-v` GitHub Releases, with `min_release_age` set to `24h`.
 - The `release/owners.json` line was written by `bin/release-owners agterm-omarchy-bin`.
-- `agterm-omarchy-bin.install` prints how to turn on the Omarchy integration after install, and the absolute CLI path to use if an older `~/.local` agterm shadows it.
+- `agterm-omarchy-bin.install` prints the Omarchy integration instructions after install, the optional Claude Code hook instructions, and the absolute CLI path to use if an older `~/.local` agterm shadows it.
 
 **On Omarchy**
 
@@ -70,6 +71,9 @@ The app is umputun's [agterm](https://github.com/umputun/agterm) (MIT), and the 
 
 **Tested**
 
+See the [PR #468 checks](https://github.com/alexandru-savinov/agterm-omarchy/pull/468/checks) for the 0.45.0.2 recipe.
+The runs and VM observations below are from the 0.43.0.13 cycle.
+
 - This repo's recipe build ran omarchy-pkgs' `bin/build` at `5c7d21d2` on `ubuntu-24.04` and `ubuntu-24.04-arm` ([run](https://github.com/alexandru-savinov/agterm-omarchy/actions/runs/45047570475)):
   - every file is owned by root, and `pacman -U` prints the install note;
   - namcap reports no errors on the package or the PKGBUILD;
@@ -117,10 +121,11 @@ gh repo fork omacom/omarchy-pkgs --clone=false
 git clone https://github.com/alexandru-savinov/omarchy-pkgs.git && cd omarchy-pkgs
 git remote add upstream https://github.com/omacom/omarchy-pkgs.git && git fetch upstream
 git switch -c add-agterm-omarchy-bin upstream/master
-AGTERM=~/src/agterm-omarchy   # any checkout that has fetched claude/omarchy-pkg-465
+AGTERM=~/src/agterm-omarchy   # any checkout that has fetched collaboration/claude/omarchy-pkg-465
+RECIPE_REF=$(git -C "$AGTERM" rev-parse collaboration/claude/omarchy-pkg-465)
 mkdir -p pkgbuilds/agterm-omarchy-bin/.omarchy
 for f in PKGBUILD agterm-omarchy-bin.install .omarchy/package.json; do
-  git -C "$AGTERM" show 07825e4f:packaging/omarchy-pkgs/agterm-omarchy-bin/$f > pkgbuilds/agterm-omarchy-bin/$f
+  git -C "$AGTERM" show "$RECIPE_REF:packaging/omarchy-pkgs/agterm-omarchy-bin/$f" > pkgbuilds/agterm-omarchy-bin/$f
 done
 bin/release-owners agterm-omarchy-bin   # on Arch, non-root
 git diff release/owners.json            # exactly the line in owners.json.line
@@ -132,7 +137,8 @@ gh pr create --draft -R omacom/omarchy-pkgs --base master \
   --head alexandru-savinov:add-agterm-omarchy-bin --title "Add agterm-omarchy-bin" --body-file pr-body.md
 ```
 
-- **Recipe bytes:** `07825e4f` bumps `pkgver` to 0.43.0.13; the commands copy the three recipe files from it. The recipe build ran on #468 at `1f4fed8e`, whose recipe files are identical. The VM run 20261122-200533 built these exact recipe files (159cdd4a).
+- **Recipe bytes** come from the fetched PR #468 head, which pins 0.45.0.2.
+  The historical recipe build at `1f4fed8e` and VM run 20261122-200533 (`159cdd4a`) used the 0.43.0.13 recipe.
 - **PR body:** `pr-body.md` is everything between the two `---` rules above, with every `<!-- -->` comment removed:
 
   ```bash

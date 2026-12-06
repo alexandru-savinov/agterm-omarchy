@@ -6,19 +6,16 @@ import agtermCore
 
 @MainActor
 extension AppController {
-    private func paletteActionList() -> [LinuxPaletteItem] {
-        // The fixed commands, their titles and their rebindable built-ins all come from the shared
-        // PaletteCommand catalog; this file adds ONLY the Linux closure. That switch is EXHAUSTIVE, so
-        // adding a catalog case fails to compile until it's wired here — the compiler is the keep-in-sync
-        // check.
-        // Each fixed command carries its current keybind (kitty syntax) in the row's SHORTCUT field, which
-        // filterPalette renders as a separate right-aligned dim label. Searching still matches the chord
-        // (LinuxPaletteRow.searchKeys keeps a composite key), so you can find by chord.
-        // Omit fixed commands that would be no-ops in the current UI state (shared visibility predicates).
+    /// The UI state the shared catalog's visibility and titles read, for the palette and the terminal menu.
+    func currentPaletteContext() -> (PaletteContext, recent: Bool) {
         let activeSession = store.selectedSessionID.flatMap { store.session(withID: $0) }
         let remoteActions = LinuxRemoteCatalogs.windows[windowID]?.actions
-        let recent = !(remoteActions?.recentItems?.isEmpty ?? true) || !library.recentClosedItems.isEmpty || !library.remoteRecentClosedItems.isEmpty
-        let paletteContext = PaletteContext(canRemoveWorkspace: store.canRemoveWorkspace,
+        let recent = if let remoteActions {
+            !(remoteActions.recentItems?.isEmpty ?? true)
+        } else {
+            !library.recentClosedItems.isEmpty || !library.remoteRecentClosedItems.isEmpty
+        }
+        let context = PaletteContext(canRemoveWorkspace: store.canRemoveWorkspace,
                                             hasFlaggedSessions: !store.flaggedSessions.isEmpty,
                                             sidebarShowsWorkspaceTree: store.sidebarMode == .tree,
                                             sidebarShowsWorkspaceRows: store.rendersWorkspaceRows(flaggedLayout: store.flaggedLayout),
@@ -43,10 +40,30 @@ extension AppController {
                                             dashboardOpen: dashboard.isOpen,
                                             pickerActive: pickController.pending != nil,
                                             activeSessionHasOverlay: !(activeSession?.hideableOverlaySlots(nil).isEmpty ?? true),
-                                            activeSessionIsPage: activeSession?.content == .page)
+                                            activeSessionIsPage: activeSession?.content == .page,
+                                            activeSessionIsCompanion: activeSession?.parentID != nil,
+                                            activeSessionIsRemote: activeSession?.remoteHost != nil,
+                                            remoteWindow: store.isRemoteWindow,
+                                            remoteConnected: remoteActions?.mirror.state == .connected,
+                                            activeWorkspaceIsRoot: store.isCurrentWorkspaceRoot,
+                                            hasRootWorkspace: store.rootWorkspace != nil)
+        return (context, recent)
+    }
+
+    private func paletteActionList() -> [LinuxPaletteItem] {
+        // The fixed commands, their titles and their rebindable built-ins all come from the shared
+        // PaletteCommand catalog; this file adds ONLY the Linux closure. That switch is EXHAUSTIVE, so
+        // adding a catalog case fails to compile until it's wired here — the compiler is the keep-in-sync
+        // check.
+        // Each fixed command carries its current keybind (kitty syntax) in the row's SHORTCUT field, which
+        // filterPalette renders as a separate right-aligned dim label. Searching still matches the chord
+        // (LinuxPaletteRow.searchKeys keeps a composite key), so you can find by chord.
+        // Omit fixed commands that would be no-ops in the current UI state (shared visibility predicates).
+        let (paletteContext, recent) = currentPaletteContext()
+        let activeSession = store.selectedSessionID.flatMap { store.session(withID: $0) }
         var items: [LinuxPaletteItem] = PaletteCommand.allCases.filter { $0.isVisible(in: paletteContext) }.map { cmd in
             let row = LinuxPaletteRow.action(cmd, in: paletteContext, chord: cmd.builtinAction.flatMap(resolvedChord(for:)))
-            return (row: row, run: run(for: cmd))
+            return (row: row, run: paletteRun(for: cmd))
         }
         if recent {
             items.append((row: LinuxPaletteRow(title: "Clear Recent Items"), run: { self.clearRecentHistory() }))
@@ -62,7 +79,7 @@ extension AppController {
         items.append((row: LinuxPaletteRow(title: "About agterm"), run: { self.showAbout() }))
         // Linux has no global macOS-style Edit menu; expose the same terminal actions in the command palette.
         items.append((row: LinuxPaletteRow(title: "Copy Selection"), run: { self.activeSurface()?.performBindingAction("copy_to_clipboard") }))
-        items.append((row: LinuxPaletteRow(title: "Paste"), run: { self.activeSurface()?.performBindingAction("paste_from_clipboard") }))
+        items.append((row: LinuxPaletteRow(title: "Paste"), run: { self.activeSurface()?.userPaste() }))
         items.append((row: LinuxPaletteRow(title: "Select All"), run: { self.activeSurface()?.performBindingAction("select_all") }))
         // Dynamic: explicitly reopen persisted closed windows, matching upstream's "Open Window" palette
         // rows. Other live windows remain available as Linux-only switch targets. Both paths use
@@ -78,9 +95,9 @@ extension AppController {
         }
         // Dynamic: move the active session to any OTHER workspace.
         if let sid = store.selectedSessionID, let current = store.workspace(forSession: sid) {
-            for ws in store.workspaces where ws.id != current.id {
+            for ws in store.displayWorkspaces where ws.id != current.id || activeSession?.parentID != nil {
                 let target = ws.id
-                items.append((row: LinuxPaletteRow(title: "Move Session to \(ws.name)"), run: { self.moveActiveSession(to: target) }))
+                items.append((row: LinuxPaletteRow(title: "Move Session to \(ws.label)"), run: { self.moveActiveSession(to: target) }))
             }
         }
         // Dynamic: custom shell commands from keymap.conf (run via the palette; built-in chord dispatch
@@ -99,7 +116,7 @@ extension AppController {
         if store.soleFocusedWorkspaceID == nil, store.workspaces.count > 1 {
             for ws in store.workspaces {
                 let target = ws.id
-                items.append((row: LinuxPaletteRow(title: "Focus Workspace \(ws.name)"), run: { self.focusWorkspace(target) }))
+                items.append((row: LinuxPaletteRow(title: "Focus \(ws.label)"), run: { self.focusWorkspace(target) }))
             }
         }
         return items
@@ -110,7 +127,7 @@ extension AppController {
     /// with the shared catalog. The command's rebindable built-in (what the shortcut column resolves a
     /// chord from) is deliberately NOT restated here — `PaletteCommand.builtinAction` already owns that
     /// mapping in agtermCore, and a second copy could silently drift from it.
-    private func run(for cmd: PaletteCommand) -> () -> Void {
+    func paletteRun(for cmd: PaletteCommand) -> () -> Void {
         switch cmd {
         case .newCompanion: return { self.newCompanionFromGUI() }
         case .duplicateCompanion: return { self.newCompanionFromGUI(duplicate: true) }
@@ -124,6 +141,7 @@ extension AppController {
         case .editFocusedWorkspaces: return { self.showMembershipEditor(workspaces: true) }
 
         case .newSession: return { self.newSession() }
+        case .newRootSession: return { self.newRootSession() }
         case .previousWindow: return { _ = self.windowGo(direction: .previous) }
         case .nextWindow: return { _ = self.windowGo(direction: .next) }
         case .newWorkspace: return { self.newWorkspace() }
@@ -220,6 +238,7 @@ extension AppController {
         guard let win = op(gtk_window_new()) else { return }
         installPaneLeadReleaseCapture(on: win)
         attachControllerContext(to: win, windowID: windowID)
+        gtk_widget_add_css_class(W(win), "agterm-palette-window")
         paletteWindow = win
         suppressAutoFollow()
         connect(win, "destroy", unsafeBitCast(onPaletteDestroyed, to: GCallback.self),

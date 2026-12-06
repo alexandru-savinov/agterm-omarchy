@@ -40,18 +40,20 @@ public enum AgentHooksInstall {
 
             /// Parses a supported semantic version, optionally prefixed with `opencode ` or `v`.
             public init?(versionOutput: String) {
-                var output = versionOutput.trimmingCharacters(in: .whitespacesAndNewlines)
-                let prefix = "opencode "
-                if output.hasPrefix(prefix) { output.removeFirst(prefix.count) }
-                let pattern = #"^v?[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$"#
-                guard output.range(of: pattern, options: .regularExpression) != nil else { return nil }
-                let version = output.hasPrefix("v") ? String(output.dropFirst()) : output
-                switch version.split(separator: ".").first {
-                case "1": self = .v1
-                case "2": self = .v2
-                default: return nil
-                }
+                guard let major = OpenCode.majorVersion(in: versionOutput) else { return nil }
+                self.init(rawValue: "v" + major)
             }
+        }
+
+        /// Distinguishes an unsupported major from output that contains no detected version.
+        public static func majorVersion(in versionOutput: String) -> String? {
+            var output = versionOutput.trimmingCharacters(in: .whitespacesAndNewlines)
+            let prefix = "opencode "
+            if output.hasPrefix(prefix) { output.removeFirst(prefix.count) }
+            let pattern = #"^v?[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$"#
+            guard output.range(of: pattern, options: .regularExpression) != nil else { return nil }
+            if output.hasPrefix("v") { output.removeFirst() }
+            return output.split(separator: ".").first.map(String.init)
         }
 
         /// Plugin path relative to the bundled agent-status package for the selected version.
@@ -94,6 +96,209 @@ public enum AgentHooksInstall {
         private static func pluginName(for version: Version) -> String {
             version == .v1 ? "agterm-status.js" : "agterm-v2/tui.js"
         }
+    }
+
+    /// Antigravity CLI (`agy`) hooks: one named hook in `~/.gemini/config/hooks.json`, whose events the adapter maps.
+    public enum Agy {
+        /// The adapter every generated command invokes.
+        public static let wrapperName = "agterm-agy-status.sh"
+        /// The named hook this installer owns in `hooks.json`.
+        static let hookName = "agterm-status"
+        /// The cookbook recipe's adapter, whose block under the same name an install replaces in place.
+        static let cookbookAdapterName = "agy-status-hook.sh"
+        /// The actions the adapter, or the cookbook's, takes as its one argument.
+        static let actions: Set<String> = ["invocation", "ask", "tool-done", "stop"]
+
+        /// The outcome of merging the named hook into an existing `hooks.json`.
+        public enum MergeOutcome: Equatable, Sendable {
+            case merged(contents: String)
+            case unchanged
+            /// The named hook differs from both the generated hook and the published recipe.
+            case userOwned
+            case unparseable
+        }
+
+        /// The config directory agy reads, fixed beneath the home.
+        public static func configDirectory(home: String) -> String {
+            home + "/.gemini/config"
+        }
+
+        /// The named hook's value: PreInvocation is the turn's work (and the answer after a question), PreToolUse on
+        /// a prompt tool its prompt, Stop its end.
+        private static func hookBlock(wrapper: String, timeout: Int) -> [String: Any] {
+            return [
+                "PreInvocation": [handler(wrapper, "invocation", timeout: timeout)],
+                "PreToolUse": [["matcher": "ask_question|ask_permission", "hooks": [handler(wrapper, "ask", timeout: timeout)]]],
+                "Stop": [handler(wrapper, "stop", timeout: timeout)],
+            ]
+        }
+
+        private static func handler(_ wrapper: String, _ action: String, timeout: Int) -> [String: Any] {
+            ["type": "command", "command": wrapper + " " + action, "timeout": timeout]
+        }
+
+        /// Merge the named hook while preserving every other named hook. Adapter paths can move,
+        /// but a user change to the generated block or published recipe makes the block user-owned.
+        public static func mergeHooks(existing: String?, scriptDir: String) -> MergeOutcome {
+            guard var root = try? parsedObject(existing) else { return .unparseable }
+            let wrapper = shellQuote(scriptDir + "/" + wrapperName)
+            let block = hookBlock(wrapper: wrapper, timeout: AgentHooksInstall.statusHookTimeout)
+            if let current = root[hookName] {
+                if serialize([hookName: current]) == serialize([hookName: block]) { return .unchanged }
+                guard let existingBlock = current as? [String: Any] else { return .userOwned }
+                let generated = adapterShape(block, key: "command", wrapper: wrapperName, actions: actions)
+                let installed = adapterShape(existingBlock, key: "command", wrapper: wrapperName, actions: actions)
+                guard (installed != nil && installed == generated) || matchesCookbook(existingBlock) else { return .userOwned }
+            }
+            root[hookName] = block
+            return .merged(contents: serialize(root, escapingSlashes: false))
+        }
+
+        private static func matchesCookbook(_ block: [String: Any]) -> Bool {
+            var recipe = hookBlock(wrapper: cookbookAdapterName, timeout: 5)
+            recipe["PostToolUse"] = [["matcher": "", "hooks": [handler(cookbookAdapterName, "tool-done", timeout: 5)]]]
+            return adapterShape(block, key: "command", wrapper: cookbookAdapterName, actions: actions) == serialize(recipe)
+        }
+    }
+
+    /// An adapter invocation is a bare or shell-quoted path followed by exactly one recognized action.
+    private static func adapterCommand(_ command: String, wrapper: String, actions: Set<String>) -> (path: String, action: String)? {
+        guard let space = command.lastIndex(of: " ") else { return nil }
+        let action = String(command[command.index(after: space)...])
+        guard actions.contains(action) else { return nil }
+        let filename = Substring(wrapper)
+        let token = command[..<space]
+        var path = token
+        if path.first == "'", path.last == "'", path.count > 1 {
+            let unquoted = path.dropFirst().dropLast().replacingOccurrences(of: "'\\''", with: "'")
+            guard shellQuote(unquoted) == String(token), unquoted.split(separator: "/").last == filename else { return nil }
+            return (String(token), action)
+        }
+        var rejected = "'\";|&`<>()\n \t"
+        if path.first == "\"", path.last == "\"", path.count > 1 {
+            path = path.dropFirst().dropLast()
+            rejected.removeLast(2)
+        }
+        guard !path.contains(where: { rejected.contains($0) }), path.split(separator: "/").last == filename else { return nil }
+        // Preserve the quoting of shell expressions. For example, only some forms expand $HOME.
+        let usesShellSyntax = path.first == "~" || path.first == "#" || path.contains { "$\\*?[]{}=".contains($0) }
+        return (usesShellSyntax ? String(token) : shellQuote(String(path)), action)
+    }
+
+    /// Ignore the adapter directory only when all recognized invocations point to the same path.
+    private static func adapterShape(_ object: [String: Any], key: String, wrapper: String, actions: Set<String>) -> String? {
+        var paths = Set<Data>()
+        func normalized(_ dictionary: [String: Any]) -> [String: Any] {
+            var result = dictionary
+            for (field, value) in dictionary {
+                if field == key, let command = value as? String,
+                   let adapter = adapterCommand(command, wrapper: wrapper, actions: actions) {
+                    paths.insert(Data(adapter.path.utf8))
+                    result[field] = "\(wrapper) \(adapter.action)"
+                } else if let nested = value as? [String: Any] {
+                    result[field] = normalized(nested)
+                } else if let entries = value as? [[String: Any]] {
+                    result[field] = entries.map(normalized)
+                }
+            }
+            return result
+        }
+        let shape = normalized(object)
+        return paths.count == 1 ? serialize(shape) : nil
+    }
+
+    /// GitHub Copilot CLI hooks: one agterm-owned file among the `*.json` files Copilot loads from its `hooks`
+    /// directory, whose events the adapter maps.
+    public enum Copilot {
+        /// The adapter every generated command invokes.
+        public static let wrapperName = "agterm-copilot-status.sh"
+        /// The hooks file this installer owns.
+        public static let fileName = "agterm-status.json"
+        /// The cookbook recipe's hooks file, removed by an install while it is the recipe exactly as published.
+        public static let cookbookFileName = "copilot-status-hooks.json"
+        /// The actions the adapter takes as its one argument.
+        static let actions: Set<String> = ["work", "ask", "stop", "end"]
+
+        /// The outcome of writing the hooks file over an existing one.
+        public enum MergeOutcome: Equatable, Sendable {
+            case merged(contents: String)
+            case unchanged
+            /// The file differs from the generated hooks.
+            case userOwned
+            case unparseable
+        }
+
+        /// The config directory Copilot reads when `COPILOT_HOME` names none.
+        public static func configDirectory(home: String) -> String {
+            home + "/.copilot"
+        }
+
+        /// home resolves a `COPILOT_HOME` value as `Codex.home` resolves `CODEX_HOME`, nil for the default `~/.copilot`.
+        public static func home(copilotHome: String?, workingDirectory: String) -> String? {
+            Codex.home(codexHome: copilotHome, workingDirectory: workingDirectory)
+        }
+
+        /// The hooks file: a prompt and every finished tool are work, a permission prompt blocked, the main
+        /// agent's stop completed, and the session's end idle unless a `-p` run completed.
+        static func hooksFile(scriptDir: String) -> [String: Any] {
+            let wrapper = shellQuote(scriptDir + "/" + wrapperName)
+            func handler(_ action: String, matcher: String? = nil) -> [[String: Any]] {
+                var entry: [String: Any] = ["type": "command", "bash": wrapper + " " + action, "timeoutSec": AgentHooksInstall.statusHookTimeout]
+                entry["matcher"] = matcher
+                return [entry]
+            }
+            return ["version": 1, "hooks": [
+                "userPromptSubmitted": handler("work"),
+                "postToolUse": handler("work"),
+                "postToolUseFailure": handler("work"),
+                "notification": handler("ask", matcher: "permission_prompt"),
+                "agentStop": handler("stop"),
+                "sessionEnd": handler("end"),
+            ]]
+        }
+
+        /// Rewrite the generated hooks file when the adapter moves. A change to the rest of the file is user-owned.
+        public static func mergeHooks(existing: String?, scriptDir: String) -> MergeOutcome {
+            let generated = hooksFile(scriptDir: scriptDir)
+            let contents = serialize(generated, escapingSlashes: false)
+            guard let existing, !existing.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return .merged(contents: contents)
+            }
+            guard let root = try? parsedObject(existing) else { return .unparseable }
+            if serialize(root, escapingSlashes: false) == contents { return .unchanged }
+            guard let installed = adapterShape(root, key: "bash", wrapper: wrapperName, actions: actions),
+                  installed == adapterShape(generated, key: "bash", wrapper: wrapperName, actions: actions) else { return .userOwned }
+            return .merged(contents: contents)
+        }
+
+        /// isCookbookFile is true when `text` is the cookbook recipe's hooks file as published, events, matcher and timeouts
+        /// included, so a recipe the user adjusted is never moved aside.
+        public static func isCookbookFile(_ text: String) -> Bool {
+            guard let root = try? parsedObject(text) else { return false }
+            return serialize(root) == serialize(cookbookRecipe)
+        }
+
+        /// callsAgtermWrapper is true when `text` runs agterm's generic status wrapper or this adapter anywhere, so a file
+        /// holding it would post statuses beside the installed hooks.
+        public static func callsAgtermWrapper(_ text: String) -> Bool {
+            text.contains(AgentHooksInstall.wrapperName) || text.contains(wrapperName)
+        }
+
+        private static var cookbookRecipe: [String: Any] {
+            func handler(_ arguments: String, matcher: String? = nil) -> [[String: Any]] {
+                var entry: [String: Any] = ["type": "command", "timeoutSec": 5,
+                                            "bash": "$HOME/.config/agterm/agent-status/" + AgentHooksInstall.wrapperName + " " + arguments]
+                entry["matcher"] = matcher
+                return [entry]
+            }
+            return ["version": 1, "hooks": [
+                "userPromptSubmitted": handler("active --blink"),
+                "postToolUse": handler("active --blink"),
+                "agentStop": handler("completed --auto-reset"),
+                "notification": handler("blocked", matcher: "permission_prompt"),
+            ]]
+        }
+
     }
 
     public enum Codex {
@@ -147,6 +352,10 @@ public enum AgentHooksInstall {
         ("Stop", "stop"),
     ]
 
+    /// statusHookTimeout is the seconds an agent gives one generated status hook before cancelling it; the
+    /// agent's action goes ahead either way. Claude Code and Codex otherwise wait 600 s.
+    static let statusHookTimeout = 5
+
     /// The destination directory for Pi's auto-discovered global extensions.
     static func piExtensionDirectory(home: String) -> String {
         home + "/.pi/agent/extensions"
@@ -182,19 +391,29 @@ public enum AgentHooksInstall {
     ///
     /// `existing` is the current contents (nil/empty = start from a fresh object). Returns the new JSON and
     /// whether it differs; idempotent — hooks already present (detected by the adapter command) return the
-    /// input with `changed == false`. Unrelated hooks and keys are preserved; invalid JSON, and a `hooks` or
+    /// input with `changed == false` unless one matching the generated command exactly lacks a `timeout`,
+    /// which then gets one in place. Unrelated hooks and keys are preserved; invalid JSON, and a `hooks` or
     /// written-event value of the wrong shape, throw rather than overwrite what could not be read. Entries a
     /// PRIOR install pointed straight at the generic wrapper are migrated onto the Claude adapter first, so
     /// the ownership guard reaches an existing install rather than only a fresh one.
-    public static func mergeClaudeSettings(existing: String?, scriptDir: String) throws -> (json: String, changed: Bool) {
+    public static func mergeClaudeSettings(
+        existing: String?, scriptDir: String, recognizeGuardedLauncher: Bool = false
+    ) throws -> (json: String, changed: Bool) {
         let command = wrapperCommand(scriptDir: scriptDir)
         var root = try parsedObject(existing)
 
         var hooks = try claudeHooksObject(root)
         var didChange = migrateClaudeEntriesToAdapter(&hooks, scriptDir: scriptDir)
+        if addClaudeHookTimeouts(&hooks, scriptDir: scriptDir) { didChange = true }
         for hook in claudeHooks {
             var entries = hooks[hook.event] as? [[String: Any]] ?? [] // shape already checked above
-            if entries.contains(where: { entryUsesWrapper($0, scriptDir: scriptDir) }) {
+            if entries.contains(where: { entryUsesWrapper($0, scriptDir: scriptDir) }) ||
+                (recognizeGuardedLauncher && entries.contains { entry in
+                    claudeMatcherMatches(entry, hook.matcher) &&
+                        (entry["hooks"] as? [[String: Any]])?.contains {
+                            isGuardedClaudeCommand($0, state: hook.state)
+                        } == true
+                }) {
                 continue
             }
             entries.append(hookEntry(command: command, state: hook.state, matcher: hook.matcher))
@@ -206,6 +425,94 @@ public enum AgentHooksInstall {
         }
         root["hooks"] = hooks
         return (serialize(root), true)
+    }
+
+    /// Configure one profile with an installed, guarded launcher. Match generated commands exactly so a
+    /// third-party hook mentioning the launcher, or an entry the user has customized, keeps its behavior.
+    public static func configureClaudeSettings(
+        existing: String?, scriptDir: String, guardedExecutable: String, install: Bool,
+        originalBackup: String? = nil
+    ) throws -> (json: String, changed: Bool) {
+        var root = try parsedObject(existing)
+        var hooks = try claudeHooksObject(root)
+        let originalHooks = (try? parsedObject(originalBackup))?["hooks"] as? [String: Any]
+        var changed = false
+        for hook in claudeHooks {
+            let command = guardedClaudeCommand(guardedExecutable, state: hook.state)
+            let generic = shellQuote(wrapperPath(scriptDir: scriptDir)) + " "
+            var legacy = [wrapperCommand(scriptDir: scriptDir) + hook.state, generic + hook.state]
+            if hook.event == "UserPromptSubmit" { legacy.append(generic + "active") }
+            let original = hooks[hook.event] as? [[String: Any]] ?? []
+            var keptLauncher = false
+            var entries = original.compactMap { entry -> [String: Any]? in
+                guard claudeMatcherMatches(entry, hook.matcher),
+                      let commands = entry["hooks"] as? [[String: Any]] else { return entry }
+                var addedTimeout = false
+                let kept = commands.compactMap { item -> [String: Any]? in
+                    if legacy.contains(where: { isClaudeCommand(item, $0) }) { return nil }
+                    guard isGuardedClaudeCommand(item, state: hook.state) else { return item }
+                    guard install, !keptLauncher, isClaudeCommand(item, command) else { return nil }
+                    keptLauncher = true
+                    guard item["timeout"] == nil else { return item }
+                    var updated = item
+                    updated["timeout"] = statusHookTimeout
+                    addedTimeout = true
+                    return updated
+                }
+                guard addedTimeout || kept.count != commands.count else { return entry }
+                changed = true
+                if kept.isEmpty, Set(entry.keys).isSubset(of: ["matcher", "hooks"]) { return nil }
+                var updated = entry
+                updated["hooks"] = kept
+                return updated
+            }
+            if install, !keptLauncher {
+                entries.append(hookEntry(command: command, state: "", matcher: hook.matcher))
+                changed = true
+            }
+            if !entries.isEmpty || !original.isEmpty {
+                let wasEmpty = (originalHooks?[hook.event] as? [Any])?.isEmpty == true
+                hooks[hook.event] = entries.isEmpty && !wasEmpty ? nil : entries
+            }
+        }
+        guard changed else { return (existing ?? "", false) }
+        root["hooks"] = hooks.isEmpty && originalHooks?.isEmpty != true ? nil : hooks
+        return (serialize(root), true)
+    }
+
+    private static func guardedClaudeCommand(_ executable: String, state: String) -> String {
+        let quoted = shellQuote(executable)
+        return "[ -x \(quoted) ] || exit 0; exec \(quoted) \(state)"
+    }
+
+    private static func claudeMatcherMatches(_ entry: [String: Any], _ matcher: String?) -> Bool {
+        if let matcher { return entry["matcher"] as? String == matcher }
+        return entry["matcher"] == nil
+    }
+
+    private static func isClaudeCommand(_ item: [String: Any], _ command: String) -> Bool {
+        var fields = item
+        if let timeout = fields.removeValue(forKey: "timeout"), timeout as? Int != statusHookTimeout { return false }
+        return (fields as? [String: String]) == ["type": "command", "command": command]
+    }
+
+    private static func isGuardedClaudeCommand(_ item: [String: Any], state: String) -> Bool {
+        let prefix = "[ -x "
+        let separator = " ] || exit 0; exec "
+        let suffix = " " + state
+        guard let command = item["command"] as? String, isClaudeCommand(item, command),
+              command.hasPrefix(prefix), command.hasSuffix(suffix) else { return false }
+        // The generated command quotes the same path twice. The midpoint identifies the first
+        // occurrence even when a custom prefix contains the shell separator text.
+        let body = command.dropFirst(prefix.count).dropLast(suffix.count)
+        let quotedLength = (body.count - separator.count) / 2
+        guard quotedLength > 2 else { return false }
+        let quoted = body.prefix(quotedLength)
+        guard quoted.first == "'", quoted.last == "'" else { return false }
+        let path = quoted.dropFirst().dropLast().replacingOccurrences(of: "'\\''", with: "'")
+        let system = "/usr/bin/agterm-agent-status"
+        let personal = path.hasPrefix("/") && path.hasSuffix("/lib/agterm/bin/agterm-agent-status")
+        return (path == system || personal) && guardedClaudeCommand(path, state: state) == command
     }
 
     /// append the marker-guarded `source` line for the shell integration to a shell rc file.
@@ -254,45 +561,136 @@ public enum AgentHooksInstall {
     /// `codex-notify.sh`, so a comment merely naming the file, or the user's own notifier, is never touched.
     /// The surgical append/removal preserves the user's comments and layout.
     public static func mergeCodexConfig(existing: String, scriptDir: String) -> CodexMergeOutcome {
-        // marker present → refresh only our managed hook definitions. Codex may append hook trust-state
-        // tables before our end marker; the refresh preserves that suffix byte-for-byte.
-        if existing.contains(rcMarkerBegin) {
-            let refreshed = refreshManagedCodexBlock(in: existing, scriptDir: scriptDir)
-            return refreshed == existing ? .unchanged : .merged(contents: refreshed)
+        let markers = codexMarkers(in: existing)
+        if !markers.begins.isEmpty || !markers.ends.isEmpty {
+            let outcome = configureCodexConfig(existing: existing, scriptDir: scriptDir, install: true)
+            return outcome == .hooksExist ? .unchanged : outcome
         }
-
-        // a genuinely empty/whitespace file has no TOML to parse — start fresh.
-        if existing.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return .merged(contents: appendCodexBlock(to: existing, scriptDir: scriptDir))
-        }
-
-        // parse to make the merge decisions structurally; a parse failure means don't rewrite it.
-        guard let probe = try? TOMLDecoder().decode(CodexConfigProbe.self, from: existing) else {
-            return .unparseable
-        }
-        if probe.hooksPresent {
-            return .hooksExist
-        }
-
-        var text = existing
-        if probe.notify.contains(where: { $0.contains("codex-notify.sh") }) {
-            text = removeLegacyCodexNotify(from: text)
-        }
-        return .merged(contents: appendCodexBlock(to: text, scriptDir: scriptDir))
+        guard let probe = codexConfigProbe(existing) else { return .unparseable }
+        guard !probe.hooksPresent else { return .hooksExist }
+        let base = removingLegacyCodexNotify(from: existing, scriptDir: scriptDir, probe: probe)
+        return .merged(contents: appendCodexBlock(to: base, scriptDir: scriptDir))
     }
 
-    // the two top-level keys the merge cares about (Codable ignores every other). `hooksPresent` is a presence
+    /// Configure the same lifecycle block through the reversible Linux activation command.
+    /// An existing array-of-tables can accept more entries if the combined TOML still parses.
+    /// Keep the original text, including custom notify commands and separate hooks.json files.
+    public static func configureCodexConfig(existing: String, scriptDir: String,
+                                            install: Bool) -> CodexMergeOutcome {
+        let (lines, begins, ends) = codexMarkers(in: existing)
+        if begins.isEmpty, ends.isEmpty {
+            guard install else { return .unchanged }
+            guard let probe = codexConfigProbe(existing) else { return .unparseable }
+            let base = removingLegacyCodexNotify(from: existing, scriptDir: scriptDir, probe: probe)
+            let merged = appendCodexBlock(to: base, scriptDir: scriptDir)
+            return codexConfigProbe(merged) == nil ? .hooksExist : .merged(contents: merged)
+        }
+        guard begins.count == 1, ends.count == 1, let begin = begins.first, let end = ends.first,
+              begin < end else { return .hooksExist }
+        guard codexConfigProbe(existing) != nil else { return .unparseable }
+
+        let body = lines[(begin + 1)..<end]
+        // Codex may write trust tables inside the markers. Leave those tables and everything after
+        // them intact. Fields added to a generated hook group make that block user-edited.
+        let trustStart = body.indices.first {
+            let line = lines[$0].trimmingCharacters(in: .whitespaces)
+            return line == "[hooks.state]" || line.hasPrefix("[hooks.state.")
+        } ?? end
+        let definitions = lines[(begin + 1)..<trustStart].joined(separator: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let current = codexHooksBlock(scriptDir: scriptDir)
+        guard definitions == current || isLegacyCodexBlock(definitions, scriptDir: scriptDir) else {
+            return .hooksExist
+        }
+        let updated: String
+        if install {
+            guard definitions != current else { return .unchanged }
+            let newline = String(existing[lines[begin].endIndex])
+            let replacement = current.replacingOccurrences(of: "\n", with: newline)
+            updated = String(existing[..<lines[begin + 1].startIndex]) + replacement + newline
+                + (trustStart < end ? newline : "") + existing[lines[trustStart].startIndex...]
+        } else {
+            let start = begin > 0 && lines[begin - 1].isEmpty ? begin - 1 : begin
+            let afterEnd = lines[end].endIndex == existing.endIndex
+                ? existing.endIndex : existing.index(after: lines[end].endIndex)
+            updated = String(existing[..<lines[start].startIndex])
+                + existing[lines[trustStart].startIndex..<lines[end].startIndex] + existing[afterEnd...]
+        }
+        return codexConfigProbe(updated) == nil ? .unparseable : .merged(contents: updated)
+    }
+
+    private static func codexMarkers(in contents: String) -> (lines: [Substring], begins: [Int], ends: [Int]) {
+        let lines = codexLines(contents)
+        // A prefix ending inside a multiline TOML value cannot parse as a complete document.
+        let markers = lines.indices.filter { index in
+            let line = lines[index].trimmingCharacters(in: .whitespaces)
+            return (line == rcMarkerBegin || line == rcMarkerEnd)
+                && codexConfigProbe(String(contents[..<lines[index].startIndex])) != nil
+        }
+        let begins = markers.filter { lines[$0].trimmingCharacters(in: .whitespaces) == rcMarkerBegin }
+        return (lines, begins, markers.filter { !begins.contains($0) })
+    }
+
+    private static func codexLines(_ contents: String) -> [Substring] {
+        contents.split(omittingEmptySubsequences: false) { $0 == "\n" || $0 == "\r\n" }
+    }
+
+    public static func codexHooksAreDisabled(in contents: String) -> Bool {
+        codexConfigProbe(contents)?.hooksEnabled == false
+    }
+
+    public static func codexHooksConflict(withJSON data: Data, scriptDir: String) -> Bool {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let hooks = root["hooks"] as? [String: Any] else { return false }
+        let wrapper = shellQuote(codexWrapperPath(scriptDir: scriptDir))
+        return codexHooks.contains { hook in
+            guard let groups = hooks[hook.event] as? [[String: Any]] else { return false }
+            return groups.contains { group in
+                let entries = group["hooks"] as? [[String: Any]] ?? []
+                return entries.contains { $0["command"] as? String == wrapper + " " + hook.action }
+            }
+        }
+    }
+
+    private static func codexConfigProbe(_ contents: String) -> CodexConfigProbe? {
+        let input = contents.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "" : contents
+        return try? TOMLDecoder().decode(CodexConfigProbe.self, from: input)
+    }
+
+    private static func isLegacyCodexBlock(_ definitions: String, scriptDir: String) -> Bool {
+        // These were generated before the dedicated Codex adapter shipped.
+        let actions = ["idle", "active --blink", "active --blink", "active --blink", "blocked", "completed --auto-reset"]
+        let wrapper = shellQuote(wrapperPath(scriptDir: scriptDir))
+        let legacy = Set(zip(codexHooks, actions).map {
+            codexHookDefinition(event: $0.0.event, command: wrapper + " " + $0.1, timeout: nil)
+        })
+        return definitions.components(separatedBy: "\n\n").allSatisfy(legacy.contains)
+    }
+
+    private struct CodexFeatures: Decodable {
+        let hooks: Bool?
+        let codexHooks: Bool?
+
+        private enum CodingKeys: String, CodingKey {
+            case hooks
+            case codexHooks = "codex_hooks"
+        }
+    }
+
+    // The top-level keys the merge cares about (Codable ignores every other). `hooksPresent` is a presence
     // check across any hooks shape; `notify` is the top-level notify program (array-of-argv or a bare string),
     // so the retired codex-notify.sh is recognized by its PARSED value, not a fragile line match.
     private struct CodexConfigProbe: Decodable {
         let hooksPresent: Bool
         let notify: [String]
+        let hooksEnabled: Bool?
 
-        private enum CodingKeys: String, CodingKey { case hooks, notify }
-
+        private enum CodingKeys: String, CodingKey { case hooks, notify, features }
         init(from decoder: Decoder) throws {
             let container = try decoder.container(keyedBy: CodingKeys.self)
             hooksPresent = container.contains(.hooks)
+            let features = try? container.decode(CodexFeatures.self, forKey: .features)
+            hooksEnabled = features?.hooks ?? features?.codexHooks
             if let array = try? container.decodeIfPresent([String].self, forKey: .notify) {
                 notify = array
             } else if let single = try? container.decodeIfPresent(String.self, forKey: .notify) {
@@ -305,59 +703,26 @@ public enum AgentHooksInstall {
 
     // append the marker-guarded Codex hooks block, one blank line after any prior content.
     private static func appendCodexBlock(to text: String, scriptDir: String) -> String {
-        let block = rcMarkerBegin + "\n" + codexHooksBlock(scriptDir: scriptDir) + "\n" + rcMarkerEnd + "\n"
+        let newline = String(text.first { $0 == "\n" || $0 == "\r\n" } ?? "\n")
+        let definitions = codexHooksBlock(scriptDir: scriptDir).replacingOccurrences(of: "\n", with: newline)
+        let block = [rcMarkerBegin, definitions, rcMarkerEnd, ""].joined(separator: newline)
         if text.isEmpty { return block }
         var prefix = text
-        if !prefix.hasSuffix("\n") { prefix += "\n" }
-        return prefix + "\n" + block
+        if prefix.last != "\n", prefix.last != "\r\n" { prefix += newline }
+        return prefix + newline + block
     }
 
-    // replace only the generated definitions inside an existing managed block. Codex writes its
-    // `[hooks.state...]` trust records at the end of config.toml, landing inside our EOF marker, so retain that
-    // suffix. A coincidental marker block without one of our hook scripts is foreign and left untouched.
-    private static func refreshManagedCodexBlock(in text: String, scriptDir: String) -> String {
-        var lines = text.components(separatedBy: "\n")
-        guard let begin = lines.firstIndex(where: { $0.trimmingCharacters(in: .whitespaces) == rcMarkerBegin }),
-              let end = lines.indices.dropFirst(begin + 1).first(where: {
-                  lines[$0].trimmingCharacters(in: .whitespaces) == rcMarkerEnd
-              }) else { return text }
-        let body = lines[(begin + 1)..<end]
-        guard body.contains(where: { $0.contains(wrapperName) || $0.contains(codexWrapperName) }) else {
-            return text
+    // The retired installer wrote one absolute executable with no arguments. Confirm that deleting
+    // the candidate line removes the parsed top-level assignment, even if a string contains a copy.
+    private static func removingLegacyCodexNotify(from text: String, scriptDir: String, probe: CodexConfigProbe) -> String {
+        guard probe.notify == [scriptDir + "/codex-notify.sh"] else { return text }
+        let lines = codexLines(text)
+        for index in lines.indices where codexConfigProbe(String(lines[index]))?.notify == probe.notify {
+            let end = index + 1 < lines.count ? lines[index + 1].startIndex : text.endIndex
+            let updated = String(text[..<lines[index].startIndex]) + text[end...]
+            if codexConfigProbe(updated)?.notify.isEmpty == true { return updated }
         }
-
-        var suffix: [String] = []
-        if var stateStart = body.firstIndex(where: {
-            $0.trimmingCharacters(in: .whitespaces).hasPrefix("[hooks.state")
-        }) {
-            if stateStart > begin + 1, lines[stateStart - 1].trimmingCharacters(in: .whitespaces).isEmpty {
-                stateStart -= 1
-            }
-            suffix = Array(lines[stateStart..<end])
-        }
-
-        var replacement = codexHooksBlock(scriptDir: scriptDir).components(separatedBy: "\n")
-        if !suffix.isEmpty {
-            if suffix.first?.trimmingCharacters(in: .whitespaces).isEmpty == false { replacement.append("") }
-            replacement.append(contentsOf: suffix)
-        }
-        lines.replaceSubrange((begin + 1)..<end, with: replacement)
-        return lines.joined(separator: "\n")
-    }
-
-    // remove the retired single-line `notify = [...codex-notify.sh...]` — only the old installer wrote that
-    // form, and the caller already confirmed the parsed value. Restricted to the TOP-LEVEL region (above the
-    // first table header), so a table-scoped notify is untouched, and to codex-notify.sh in the VALUE, so a
-    // hand-authored multi-line array isn't half-removed.
-    private static func removeLegacyCodexNotify(from text: String) -> String {
-        var lines = text.components(separatedBy: "\n")
-        let limit = lines.firstIndex { $0.trimmingCharacters(in: .whitespaces).hasPrefix("[") } ?? lines.count
-        guard let idx = lines[..<limit].firstIndex(where: { line in
-            guard line.contains("codex-notify.sh"), let eq = line.firstIndex(of: "=") else { return false }
-            return line[..<eq].trimmingCharacters(in: .whitespaces) == "notify"
-        }) else { return text }
-        lines.remove(at: idx)
-        return lines.joined(separator: "\n")
+        return text
     }
 
     /// bake `toolPath` — the bundled `agtermctl` — into an installed wrapper, replacing the block a previous
@@ -427,13 +792,17 @@ public enum AgentHooksInstall {
     static func codexHooksBlock(scriptDir: String) -> String {
         let wrapper = shellQuote(codexWrapperPath(scriptDir: scriptDir))
         return codexHooks.map { hook in
-            """
-            [[hooks.\(hook.event)]]
-            [[hooks.\(hook.event).hooks]]
-            type = "command"
-            command = \(tomlBasicString(wrapper + " " + hook.action))
-            """
+            codexHookDefinition(event: hook.event, command: wrapper + " " + hook.action)
         }.joined(separator: "\n\n")
+    }
+
+    private static func codexHookDefinition(event: String, command: String, timeout: Int? = statusHookTimeout) -> String {
+        """
+        [[hooks.\(event)]]
+        [[hooks.\(event).hooks]]
+        type = "command"
+        command = \(tomlBasicString(command))
+        """ + (timeout.map { "\ntimeout = \($0)" } ?? "")
     }
 
     /// the POSIX permission bits of the file at `path`, or nil when it is absent or unreadable — captured
@@ -501,10 +870,40 @@ public enum AgentHooksInstall {
         return didChange
     }
 
-    // a single Claude hook entry: { (matcher?), hooks: [{ type: command, command }] }.
+    // add `timeout` to every entry this installer generated without one, returning whether anything changed.
+    // claude code otherwise waits up to 600 s on a status write the agent's turn does not need. a command is
+    // ours only when it matches the generated one byte for byte, and a timeout the user set is kept.
+    private static func addClaudeHookTimeouts(_ hooks: inout [String: Any], scriptDir: String) -> Bool {
+        let command = wrapperCommand(scriptDir: scriptDir)
+        var didChange = false
+        for hook in claudeHooks {
+            guard var entries = hooks[hook.event] as? [[String: Any]] else { continue }
+            var eventChanged = false
+            for index in entries.indices {
+                guard var commands = entries[index]["hooks"] as? [[String: Any]] else { continue }
+                var entryChanged = false
+                for slot in commands.indices
+                where commands[slot]["command"] as? String == command + hook.state && commands[slot]["timeout"] == nil {
+                    commands[slot]["timeout"] = statusHookTimeout
+                    entryChanged = true
+                }
+                if entryChanged {
+                    entries[index]["hooks"] = commands
+                    eventChanged = true
+                }
+            }
+            if eventChanged {
+                hooks[hook.event] = entries
+                didChange = true
+            }
+        }
+        return didChange
+    }
+
+    // a single Claude hook entry: { (matcher?), hooks: [{ type: command, command, timeout }] }.
     private static func hookEntry(command: String, state: String, matcher: String?) -> [String: Any] {
         var entry: [String: Any] = [
-            "hooks": [["type": "command", "command": command + state]],
+            "hooks": [["type": "command", "command": command + state, "timeout": statusHookTimeout]],
         ]
         if let matcher {
             entry["matcher"] = matcher
@@ -552,8 +951,9 @@ public enum AgentHooksInstall {
     }
 
     // serialize a dictionary to pretty-printed, sorted JSON text (deterministic for tests + diffs).
-    private static func serialize(_ object: [String: Any]) -> String {
-        let options: JSONSerialization.WritingOptions = [.prettyPrinted, .sortedKeys]
+    private static func serialize(_ object: [String: Any], escapingSlashes: Bool = true) -> String {
+        var options: JSONSerialization.WritingOptions = [.prettyPrinted, .sortedKeys]
+        if !escapingSlashes { options.insert(.withoutEscapingSlashes) }
         guard let data = try? JSONSerialization.data(withJSONObject: object, options: options),
               let text = String(data: data, encoding: .utf8) else {
             return "{}"

@@ -3,7 +3,7 @@
 # port is melonamin's (https://github.com/melonamin/agterm-linux). This
 # repackages the Omarchy fork's CI archives for both architectures.
 pkgname=agterm-omarchy-bin
-pkgver=0.43.0.14
+pkgver=0.45.0.2
 pkgrel=1
 pkgdesc="Native terminal with a workspace and session sidebar, built on libghostty (Omarchy build)"
 arch=(x86_64 aarch64)
@@ -23,22 +23,25 @@ install=$pkgname.install
 source_x86_64=("$url/releases/download/omarchy-v$pkgver/agterm-omarchy-$pkgver-x86_64.tar.gz")
 source_aarch64=("$url/releases/download/omarchy-v$pkgver/agterm-omarchy-$pkgver-aarch64.tar.gz")
 noextract=("agterm-omarchy-$pkgver-$CARCH.tar.gz")
-sha256sums_x86_64=('e486986e031b657c741d2bc5abf4661b3f44374efc5fade68e0648b1850198a0')
-sha256sums_aarch64=('93ab4da677a960f1a74f24d11826d28bf66bfd8b729bdeee38a60af21baad781')
+sha256sums_x86_64=('3db9eac2ad3c6effb7e3bc7cb38c2f3a5a8d93b4cd7e4a04516d975efd9f092b')
+sha256sums_aarch64=('8648391fd99a1dc8a876fc8fe1eebca6807f331df75e512e6d9bee5028872439')
 
 package() {
   local lib="$pkgdir/usr/lib/agterm" share="$pkgdir/usr/lib/agterm/share"
 
   # Root-owned whatever the archive records.
   install -d "$lib"
-  bsdtar --no-same-owner --strip-components=1 -xf "agterm-omarchy-$pkgver-$CARCH.tar.gz" -C "$lib"
+  bsdtar --no-same-owner --strip-components=1 -xf "$srcdir/agterm-omarchy-$pkgver-$CARCH.tar.gz" -C "$lib"
 
   # The launchers resolve their own symlink to find lib/ and share/. zmx,
   # terminfo and the Ghostty resources stay private: ghostty-terminfo ships
   # xterm-ghostty and the AUR zmx ships /usr/bin/zmx.
   install -d "$pkgdir/usr/bin"
-  ln -s /usr/lib/agterm/bin/agterm-linux "$pkgdir/usr/bin/agterm-linux"
-  ln -s /usr/lib/agterm/bin/agtermctl "$pkgdir/usr/bin/agtermctl"
+  local command
+  for command in agterm-linux agtermctl agterm-agent-status; do
+    test -x "$lib/bin/$command"
+    ln -s "/usr/lib/agterm/bin/$command" "$pkgdir/usr/bin/$command"
+  done
 
   install -Dm644 -t "$pkgdir/usr/share/applications" "$share/applications/io.github.melonamin.agterm.desktop"
   install -Dm644 -t "$pkgdir/usr/share/pixmaps" "$share/pixmaps/io.github.melonamin.agterm.png"

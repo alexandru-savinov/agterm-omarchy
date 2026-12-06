@@ -9,5 +9,9 @@ hold the text of the package request issue and the draft PR (#467), and the PR's
 `.github/workflows/omarchy-pkgs-build.yml` builds it with omarchy-pkgs' own `bin/build` on both
 architectures, inspects the package and runs that repository's recipe checks (#466).
 
-The recipe builds the `omarchy-v` release named by `pkgver`; omarchy-pkgs' upstream watch moves it to each new
-release after 24 hours.
+The draft pins [`omarchy-v0.45.0.2`](https://github.com/alexandru-savinov/agterm-omarchy/releases/tag/omarchy-v0.45.0.2)
+for x86_64 and aarch64 using the release's published `SHA256SUMS`.
+omarchy-pkgs' upstream watch considers new releases after 24 hours.
+
+The Claude replay CI job uses its own [staged-archive PKGBUILD](../../.github/omarchy-claude-replay/PKGBUILD)
+to package the archive built from the commit under test.

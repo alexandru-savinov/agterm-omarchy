@@ -138,6 +138,24 @@ class HtmlPageTestCase: XCTestCase {
         _ = try await inRenderer("window.dispatchEvent(new KeyboardEvent('keydown', { key: \(try json(key)) })); true", view)
     }
 
+    func sendEscape(to window: NSWindow, repeating: Bool = false) throws {
+        try sendKey("\u{1b}", keyCode: 53, to: window, repeating: repeating)
+    }
+
+    func sendKey(_ characters: String, keyCode: UInt16, modifiers: NSEvent.ModifierFlags = [], to window: NSWindow,
+                 repeating: Bool = false) throws {
+        for type in [NSEvent.EventType.keyDown, .keyUp] {
+            let event = try XCTUnwrap(NSEvent.keyEvent(
+                with: type, location: .zero, modifierFlags: modifiers, timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters,
+                isARepeat: repeating && type == .keyDown, keyCode: keyCode))
+            // NSApplication offers a ⌘ chord as a key equivalent before the window dispatches it, and on macOS 26
+            // NSWindow.sendEvent turns an unclaimed ⌘. straight into cancelOperation: without a keyDown
+            if type == .keyDown, modifiers.contains(.command), window.performKeyEquivalent(with: event) { continue }
+            window.sendEvent(event)
+        }
+    }
+
     func shown(_ overlay: HtmlOverlay) throws -> (HtmlOverlayPage, NSWindow) {
         let page = registry.page(for: overlay, store: store)
         return (page, try host(page.webView))
@@ -176,5 +194,44 @@ class HtmlPageTestCase: XCTestCase {
         let url = pages.appendingPathComponent(name)
         try XCTUnwrap(rep.representation(using: .png, properties: [:])).write(to: url)
         return url.path
+    }
+}
+
+@MainActor
+final class HeldNavigationDelegate: NSObject, WKNavigationDelegate {
+    private let page: HtmlOverlayPage
+    private(set) var start: WKNavigation?
+    private(set) var finish: WKNavigation?
+
+    init(_ page: HtmlOverlayPage) {
+        self.page = page
+    }
+
+    func webView(_ view: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
+        await page.webView(view, decidePolicyFor: action)
+    }
+
+    func webView(_ view: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        if start == nil { start = navigation } else { page.webView(view, didStartProvisionalNavigation: navigation) }
+    }
+
+    func webView(_ view: WKWebView, didCommit navigation: WKNavigation!) {
+        page.webView(view, didCommit: navigation)
+    }
+
+    func webView(_ view: WKWebView, didFinish navigation: WKNavigation!) {
+        if finish == nil { finish = navigation } else { page.webView(view, didFinish: navigation) }
+    }
+
+    func webView(_ view: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        page.webView(view, didFail: navigation, withError: error)
+    }
+
+    func webView(_ view: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        page.webView(view, didFailProvisionalNavigation: navigation, withError: error)
+    }
+
+    func webViewWebContentProcessDidTerminate(_ view: WKWebView) {
+        page.webViewWebContentProcessDidTerminate(view)
     }
 }

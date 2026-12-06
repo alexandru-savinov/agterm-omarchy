@@ -94,11 +94,17 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual(arches, set(auto.promotion.ARCHITECTURES))
         self.assertLessEqual(set(auto.UNFILTERED_JOBS) | set(auto.BUILD_JOBS), set(auto.CI_JOBS))
 
-    def test_dry_run_routes_a_synthetic_verdict_through_the_shared_retract_job(self):
-        release = read_jobs(WORKFLOWS / "auto-release.yml")
+    def test_watch_rehearsal_inherits_read_only_permissions(self):
+        path = WORKFLOWS / "auto-release.yml"
+        dry_run = read_jobs(path)["watch_dry_run"]
+        self.assertRegex(path.read_text(), r"(?m)^permissions:\n  contents: read\n\n")
+        self.assertNotIn("permissions", dry_run)
+        self.assertNotIn("uses", dry_run)
+        self.assertIn("inputs.force_failure", dry_run["if"])
+        self.assertIn("python3 -I scripts/tests/test_omarchy_auto_release.py --rehearse-retract", dry_run["steps"])
+
+    def test_production_watch_retracts_only_after_evaluation_and_never_on_dispatch(self):
         watch = read_jobs(WORKFLOWS / "auto-release-watch.yml")
-        self.assertEqual(release["watch_dry_run"]["uses"], release["watch_promotion"]["uses"])
-        self.assertIn("dry_run: true", release["watch_dry_run"]["with"])
         self.assertEqual(dependencies(watch["retract"]["needs"]), {"evaluate"})
         self.assertIn("needs.evaluate.outputs.action == 'retract'", watch["retract"]["if"])
         self.assertIn("synthetic_verdict", dependencies(watch["evaluate"]["needs"]))

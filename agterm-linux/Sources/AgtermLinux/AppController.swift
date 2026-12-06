@@ -21,6 +21,7 @@ final class AppController {
     var replicaPages: [UUID: LinuxReplicaPageRecord] = [:]
     var replicaPageFlushCancel: (@MainActor () -> Void)?
     var remoteClients: [UUID: RemotePresentationClient] = [:]
+    let remoteOpeners = LinuxRemoteOpeners()
     var remoteTickCancel: (@MainActor () -> Void)?
     let window: OpaquePointer        // AdwApplicationWindow
     let launcherTitle: String?
@@ -156,7 +157,6 @@ final class AppController {
     var renameEntry: OpaquePointer?  // the live rename GtkEntry (focused after rebuild)
     var sidebarScroller: OpaquePointer?               // the sidebar's GtkScrolledWindow (scroll-to-selected)
     var contextMenuSession: UUID?                     // the session a row context menu targets
-    var contextMoveTargets: [OpaquePointer: UUID] = [:]   // "Move to <ws>" button → target workspace
     var contextMenuWorkspace: UUID?                   // the workspace a header context menu targets
     var pendingDeleteWorkspace: UUID?                 // workspace awaiting the delete-confirm response
     var pendingCloseSession: UUID?                    // session awaiting the close-confirm response
@@ -173,7 +173,7 @@ final class AppController {
     var settingsInterfaceRows: [OpaquePointer: InterfaceElement] = [:]
     var integrationRows: [IntegrationKind: OpaquePointer] = [:]
     var integrationKindButtons: [IntegrationKind: OpaquePointer] = [:]
-    var integrationButtons: [OpaquePointer: IntegrationPlanKind] = [:]
+    var integrationButtons: [OpaquePointer: SettingsIntegrationAction] = [:]
     var integrationRefreshGeneration: UInt64 = 0
     var pendingIntegrationPlan: IntegrationPlan?
     var integrationOperationInFlight = false
@@ -181,11 +181,13 @@ final class AppController {
     var backgroundOpacityPending = false
     var backgroundSettingsSource: guint = 0
     var confirmedClose = false                       // set once the quit-confirm is accepted
+    var quitDontAskCheck: OpaquePointer?             // the open quit-confirm's "Don't ask again" box
     var sessionSwitcher = SessionSwitcherModel()                                  // Ctrl-Tab hold-to-cycle state
     var sessionSwitchReleaseGeneration: UInt64 = 0
     var cancelSessionSwitchReleaseRecheck: (@MainActor () -> Void)?
     var heldControlKeys = HeldControlKeys()                      // which Ctrl keys are down (the commit signal)
     var contextMenuPopover: OpaquePointer?                       // live row context menu
+    var closingContextMenuPopover: OpaquePointer?                // closed by GTK, detach pending (contextMenuDidClose)
     var popoverTookKeyboardFromSearchEntry = false               // set at popup: it took the keyboard from a live search
     var pendingWorkspaceToggle: UUID?
     var cancelPendingWorkspaceToggleTimer: (@MainActor () -> Void)?
@@ -233,6 +235,7 @@ final class AppController {
             gtk_window_set_default_size(WIN(window), 1100, 700)
         }
         deck = makeTerminalDeck()
+        gtk_widget_add_css_class(W(deck), "agterm-deck")
         gtk_widget_set_hexpand(W(deck), 1); gtk_widget_set_vexpand(W(deck), 1)
         sidebarBox = OpaquePointer(gtk_box_new(GTK_ORIENTATION_VERTICAL, 2))
         gtk_widget_set_vexpand(W(sidebarBox), 1); installHudGeometryTracking(); installSidebarDirectoryDropTarget()
@@ -296,9 +299,9 @@ final class AppController {
         splitToggleBtn = linuxHeaderToggle(contentHeader, "agterm-split-symbolic", LinuxChromeTooltip.text("Toggle Split", .toggleSplit), onSplitToggle)
         scratchToggleBtn = linuxHeaderToggle(contentHeader, "agterm-scratch-symbolic", LinuxChromeTooltip.text("Scratch Terminal", .toggleScratch), onScratchToggle)
         titlebarDividerAfterA = linuxHeaderSeparator(contentHeader)
-        attentionButton = linuxHeaderToggle(contentHeader, "emblem-important-symbolic",
+        attentionButton = linuxHeaderToggle(contentHeader, "agterm-attention-symbolic",
                                             LinuxChromeTooltip.text("Show sessions that need attention", .showAttention), onAttentionButton)
-        recentSessionsButton = linuxHeaderToggle(contentHeader, "document-open-recent-symbolic",
+        recentSessionsButton = linuxHeaderToggle(contentHeader, "agterm-recent-symbolic",
                                                  LinuxChromeTooltip.text("Recent Sessions", shortcut: "Ctrl+Tab"), onRecentSessionsButton)
         registerInterfaceWidgets(sidebarToggle: sidebarToggleBtn)
         installOverlayToggle(in: contentHeader)
@@ -532,10 +535,12 @@ final class AppController {
         let survivorWashProvider = rightOverlayWashProviders[id]
         let zoomTarget = suspendTerminalZoomForPrimaryPanePromotion(id)
         let prior = surfaces[id]?.backedByZmx == true ? gZmxForegroundResolver?.freshSnapshot(timeout: 1)?.leaders : nil
-        if store.closePrimaryPane(id, alreadyFinalized: alreadyFinalized) == .respawned {
+        let exit = store.closePrimaryPane(id, alreadyFinalized: alreadyFinalized)
+        if exit == .respawned {
             respawnPrimaryAdapters(id, prior: prior)
             return
         }
+        if exit == .promoted, survivor == nil, store.session(withID: id) != nil { return rebuildPromotedHiddenSplit(id, zoomTarget: zoomTarget) }
         guard store.session(withID: id) != nil, let survivor, let survivorHost,
               let paned = sessionPanes[id] else {
             reconcile()   // no split → the store closed the session; reconcile drops its widgets
@@ -968,17 +973,16 @@ final class AppController {
             }
             return
         }
-        let fg = colors.foreground ?? "inherit"
+        let fg = colors.foreground ?? (LinuxChromePalette.luminance(themeBg) < 0.18 ? "#FFFFFF" : "#000000")
         let fallbackColors = Self.themeColors(for: theme)
-        let preferredSelection = colors.selectionBackground ?? fallbackColors.selectionBackground
-        let sel = ThemeColorResolver.selectionHighlight(background: themeBg, preferred: preferredSelection)
-        let selFg = colors.selectionForeground ?? fallbackColors.selectionForeground ?? fg
-        // Sidebar tint: shift the theme background darker (>5) / lighter (<5) per the Sidebar Tint setting.
-        let shift = linuxSettingsStore().load().sidebarBackgroundShift ?? AppSettings.defaultSidebarBackgroundShift
-        let sidebarBg = ThemeColorResolver.shiftedHex(themeBg, amount: AppSettings.sidebarShiftAmount(strength: shift))
-        let css = ThemeColorResolver.windowThemeCSS(
-            background: themeBg, foreground: fg, selectionBackground: sel,
-            selectionForeground: selFg, sidebarBackground: sidebarBg, splitDivider: colors.splitDivider)
+        let settings = linuxSettingsStore().load()
+        let shift = settings.sidebarBackgroundShift ?? AppSettings.defaultSidebarBackgroundShift
+        let palette = LinuxChromePalette(
+            background: themeBg, foreground: fg, accent: colors.accent ?? fallbackColors.accent,
+            chromeShift: AppSettings.sidebarShiftAmount(strength: shift))
+        let shape = LinuxChromeShape(style: settings.effectiveCornerStyle, hyprlandRounding: { LinuxHyprland.rounding() })
+        let css = ThemeColorResolver.windowThemeCSS(palette, shape: shape, paneEdge: colors.splitDivider,
+                                                   cssVariables: gtk_get_minor_version() >= 16)
         if Self.sidebarThemeProvider == nil {
             let provider = OpaquePointer(gtk_css_provider_new())
             Self.sidebarThemeProvider = provider

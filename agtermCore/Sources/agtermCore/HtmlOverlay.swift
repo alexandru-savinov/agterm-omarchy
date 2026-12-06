@@ -12,8 +12,8 @@ public enum HtmlSource: Equatable, Sendable {
     /// path on that Mac, whose own rules decide what else may be fetched, and `content` what kind of page it is.
     /// It is never a path on this Mac, so nothing reads it from the local disk.
     case replica(path: String, content: ReplicaContent)
-    /// image is a picture shown on a page of its own, embedded in the page's HTML so the page gets no file
-    /// grant, theme or bridge.
+    /// image is a picture shown on a page of its own, its bytes served to that page alone, so the page gets no
+    /// file grant, theme or bridge.
     case image(path: String)
     /// markdown is a markdown file the app renders with its pictures embedded: no file grant or bridge,
     /// but themed.
@@ -97,6 +97,9 @@ public enum ReplicaContent: Equatable, Sendable {
 /// HtmlPageKind is what a page shows, independent of which Mac read its file.
 public enum HtmlPageKind: Equatable, Sendable {
     case file, url, image, markdown, text, document, unreadable
+
+    /// isViewer says whether the page is a file agterm draws itself, the kind Esc closes; a web page owns Esc.
+    public var isViewer: Bool { [.text, .markdown, .image].contains(self) }
 }
 
 /// HtmlOrigin is a web page's origin: lowercase scheme and host plus the effective port, so an omitted

@@ -29,7 +29,7 @@ final class GhosttySurface: PaneRoleMutableSurface {
     private var keyController: OpaquePointer?
     private let inputMethod = LinuxInputMethodClient()
     private var imContext: OpaquePointer? { inputMethod.context }
-    private var creationErrorLabel: OpaquePointer?
+    private var surfaceErrorLabel: OpaquePointer?
     weak var spawnPacer: SpawnPacer?
     var spawnKey: UUID?
     var awaitingSpawnPermit = false
@@ -39,7 +39,10 @@ final class GhosttySurface: PaneRoleMutableSurface {
     /// The owning session's id (so the host can route close/title back to the model).
     let sessionID: UUID
     weak var controller: AppController?
+    var rightPressOpenedMenu = false   // its release belongs to the terminal menu, not the program
     var linkBrowserOverride = false
+    var releasingLinkClick = false
+    var pasteCopying = false
     /// Concrete host role; unlike a split boolean this distinguishes notification and focus behavior
     /// for main, split, overlay, scratch, and quick surfaces.
     private(set) var role: LinuxSurfaceRole
@@ -197,6 +200,9 @@ final class GhosttySurface: PaneRoleMutableSurface {
         let fileDrop = gtk_drop_target_new(gdk_file_list_get_type(), GDK_ACTION_COPY)
         connect(fileDrop, "drop", unsafeBitCast(surfaceDropFiles as @convention(c) (OpaquePointer?, UnsafePointer<GValue>?, Double, Double, gpointer?) -> gboolean, to: GCallback.self), me)
         gtk_widget_add_controller(W(glArea), fileDrop)
+        let imageDrop = gtk_drop_target_new(gdk_texture_get_type(), GDK_ACTION_COPY)
+        connect(imageDrop, "drop", unsafeBitCast(surfaceDropImage, to: GCallback.self), me)
+        gtk_widget_add_controller(W(glArea), imageDrop)
     }
 
     // MARK: - Lifecycle
@@ -212,23 +218,7 @@ final class GhosttySurface: PaneRoleMutableSurface {
             reportGLContextFailure(message: "injected by AGTERM_ATSPI_SURFACE_FAILURE")
             return
         }
-        gtk_gl_area_make_current(GLA(glArea))
-        if let error = gtk_gl_area_get_error(GLA(glArea)) {
-            // The GError belongs to the GLArea (never freed here), and its message is the only place the
-            // real reason is named — the overlay stays generic, so this line is the diagnostic of record.
-            let message = error.pointee.message.map { String(cString: $0) }
-            reportGLContextFailure(message: message)
-            return
-        }
         createSurface()
-    }
-
-    private func reportGLContextFailure(message: String? = nil) {
-        let line = LinuxGdkPolicy.glContextErrorLine(message: message)
-        FileHandle.standardError.write(Data((line + "\n").utf8))
-        // Defer until window construction completes, but retain the surface's owner rather than
-        // whichever window becomes frontmost before the main-loop hop runs.
-        runOnMain { [weak controller] in MainActor.assumeIsolated { controller?.showGLError() } }
     }
 
     func realizeWidgetIfNeeded() {
@@ -239,21 +229,27 @@ final class GhosttySurface: PaneRoleMutableSurface {
         controller?.applySidebarThemeColor()
     }
 
-    func createSurface() {
-        guard surface == nil, let app = GhosttyApp.shared.app else { return }
+    func createSurface(
+        app: ghostty_app_t? = GhosttyApp.shared.app,
+        readGLVersion: (OpaquePointer) -> (Int32, Int32)? = readDesktopGLVersion,
+        construct: (GhosttySurface, ghostty_app_t, inout ghostty_surface_config_s, OpaquePointer) -> ghostty_surface_t? = {
+            $0.newSurfaceRetainingGLContext($1, &$2, owner: $3)
+        }
+    ) {
+        guard surface == nil, let app else { return }
         if let spawnPacer, let spawnKey {
             awaitingSpawnPermit = !spawnPacer.request(spawnKey)
             guard !awaitingSpawnPermit else { return }
         }
+        let appearanceSide = LinuxAppearanceSide(isDark: AppController.systemIsDark)
+        GhosttyApp.shared.applyColorScheme(appearanceSide)
+        // Leave pending restore commands armed until GL passes so exit capture can save them.
+        guard let owner = prepareGLContext(readVersion: readGLVersion) else { return }
         resolveLaunchSeed()
         let scale = gtk_widget_get_scale_factor(W(glArea))
         var cfg = ghostty_surface_config_new()
         cfg.platform_tag = GHOSTTY_PLATFORM_OPENGL
-        cfg.platform.opengl.userdata = Unmanaged.passUnretained(self).toOpaque()
-        cfg.platform.opengl.make_current = { ud in
-            guard let w = GhosttyApp.wrapper(from: ud) else { return }
-            gtk_gl_area_make_current(GLA(w.glArea))
-        }
+        cfg.platform.opengl = ghostty_platform_opengl_s()
         cfg.userdata = Unmanaged.passUnretained(self).toOpaque()
         cfg.scale_factor = Double(scale)
         if let fontSize { cfg.font_size = Float(fontSize) }   // restore a persisted per-session zoom
@@ -262,41 +258,38 @@ final class GhosttySurface: PaneRoleMutableSurface {
             environmentUnsets: environmentUnsets
         ) else {
             FileHandle.standardError.write(Data("agterm: could not allocate libghostty surface configuration\n".utf8))
-            showCreationFailure()
+            showSurfaceFailure(.creation)
             return
         }
-        configurationStorage = storage
         storage.apply(to: &cfg)
         if command != nil {
             cfg.wait_after_command = waitAfterCommand
         }
-        let appearanceSide = LinuxAppearanceSide(isDark: AppController.systemIsDark)
-        GhosttyApp.shared.applyColorScheme(appearanceSide)
+        configurationStorage = storage
         let injected = LinuxSurfaceFailureInjection.failure(for: role) == .creation
-        surface = injected ? nil : newSurfaceRetainingGLContext(app, &cfg)
+        surface = injected ? nil : construct(self, app, &cfg, owner)
         guard let surface else {
             // libghostty exposes no error value here and may reject one surface for fonts, renderer,
             // config, terminal initialization, or allocation. Keep the diagnostic on this exact host;
             // only GtkGLArea's proven context error is display-wide.
             FileHandle.standardError.write(Data("agterm: libghostty rejected the surface\n".utf8))
-            showCreationFailure()
+            showSurfaceFailure(.creation)
             storage.release()
             configurationStorage = nil
             return
         }
-        clearCreationFailure()
+        clearSurfaceFailure()
         syncRendererVisibility()
         ghostty_surface_set_content_scale(surface, Double(scale), Double(scale))
         pushSize()
         ghostty_surface_set_focus(surface, true)
         applyColorScheme(appearanceSide)   // report the system light/dark scheme (OSC color-scheme queries)
-        reapplyWatermarkIfNeeded()
+        if waitAfterCommand { reapplySessionConfigIfNeeded() } else { reapplyWatermarkIfNeeded() }
     }
 
-    private func showCreationFailure() {
-        let presentation = LinuxSurfaceFailurePresentation.resolve(.creation, role: role)
-        guard presentation.scope == .surfaceLocal else { return }
-        if let label = creationErrorLabel {
+    func showSurfaceFailure(_ failure: LinuxSurfaceFailureKind) {
+        let presentation = LinuxSurfaceFailurePresentation.resolve(failure, role: role)
+        if let label = surfaceErrorLabel {
             gtk_label_set_text(label, presentation.message)
             return
         }
@@ -307,14 +300,14 @@ final class GhosttySurface: PaneRoleMutableSurface {
         gtk_widget_set_valign(W(label), GTK_ALIGN_CENTER)
         gtk_widget_set_can_target(W(label), 0)
         gtk_widget_add_css_class(W(label), "agterm-surface-error")
-        creationErrorLabel = label
+        surfaceErrorLabel = label
         gtk_overlay_add_overlay(rootWidget, W(label))
     }
 
-    private func clearCreationFailure() {
-        guard let label = creationErrorLabel else { return }
+    private func clearSurfaceFailure() {
+        guard let label = surfaceErrorLabel else { return }
         gtk_overlay_remove_overlay(rootWidget, W(label))
-        creationErrorLabel = nil
+        surfaceErrorLabel = nil
     }
 
     /// Size the surface at CREATION — the only path that reaches the fallback, since `createSurface()`
@@ -409,7 +402,7 @@ final class GhosttySurface: PaneRoleMutableSurface {
         let watermark = LinuxBackgroundOverlayPolicy.watermark(
             oscLatch: oscBackgroundColorHex, fixedBackground: fixedBackgroundColor,
             sessionBackground: usesSessionWatermark ? pane.flatMap { session?.effectiveBackground(for: $0) } : nil)
-        guard LinuxBackgroundOverlayPolicy.shouldReapply(
+        guard waitAfterCommand || LinuxBackgroundOverlayPolicy.shouldReapply(
             force: force, oscLatch: oscBackgroundColorHex, watermark: watermark,
             hasFontOverride: dashboardFontOverride != nil || session?.fontSize != nil) else { return false }
         let resolvedImagePath = session.flatMap { session in
@@ -420,7 +413,7 @@ final class GhosttySurface: PaneRoleMutableSurface {
         let effectiveFontSize = fontSizeOverride ?? dashboardFontOverride ?? session?.fontSize ?? fontSize
         let overlay = LinuxBackgroundOverlayPolicy.overlayText(
             oscLatch: oscBackgroundColorHex, watermark: watermark, resolvedImagePath: resolvedImagePath,
-            fontSize: effectiveFontSize, windowOpacity: effectiveWindowOpacity)
+            fontSize: effectiveFontSize, windowOpacity: effectiveWindowOpacity) + exitConfig
         guard let config = GhosttyApp.shared.configWithOverlay(overlay, settings: settings) else { return false }
         GhosttyConfigApplyPolicy.withConfigUpdate { ghostty_surface_update_config(surface, config) }
         ownedConfigs.forEach { ghostty_config_free($0) }
@@ -434,7 +427,7 @@ final class GhosttySurface: PaneRoleMutableSurface {
             controller?.store.session(withID: sessionID)?.effectiveBackground(for: pane)
         }
         // Explicit reloads must preserve the dashboard's temporary size even without a watermark.
-        guard dashboardFontOverride != nil || oscBackgroundColorHex != nil
+        guard waitAfterCommand || dashboardFontOverride != nil || oscBackgroundColorHex != nil
                 || fixedBackgroundColor != nil
                 || usesSessionWatermark && inherited != nil else { return }
         reapplyBackgroundOverlay(windowOpacity: windowOpacity, settings: settings)
@@ -573,7 +566,7 @@ final class GhosttySurface: PaneRoleMutableSurface {
     }
 
     func mouseButton(_ gesture: OpaquePointer?, pressed: Bool, x: Double, y: Double) {
-        guard let surface else { return }
+        guard let surface, !terminalMenuTakesButton(gesture, pressed: pressed, x: x, y: y) else { return }
         let point = GhosttySurfaceGeometry.pointerPosition(gtkX: x, gtkY: y)
         let mods = currentMods(gesture)
         if pressed { rememberLinkModifiers(mods) }
@@ -581,6 +574,8 @@ final class GhosttySurface: PaneRoleMutableSurface {
         ghostty_surface_mouse_pos(surface, point.x, point.y, engineMods)
         let btn = gesture.map { gtk_gesture_single_get_current_button($0) } ?? 1
         let gbtn: ghostty_input_mouse_button_e = btn == 2 ? GHOSTTY_MOUSE_MIDDLE : (btn == 3 ? GHOSTTY_MOUSE_RIGHT : GHOSTTY_MOUSE_LEFT)
+        releasingLinkClick = !pressed
+        defer { releasingLinkClick = false }
         _ = ghostty_surface_mouse_button(surface, pressed ? GHOSTTY_MOUSE_PRESS : GHOSTTY_MOUSE_RELEASE, gbtn, engineMods)
     }
 
@@ -665,6 +660,7 @@ final class GhosttySurface: PaneRoleMutableSurface {
                                  context: shortcutKeyContext(event: event, keycode: keycode)) == true {
             return true
         }
+        if handlesPasteKey(keyval: keyval, keycode: keycode, state: state) { userPaste(); return true }
         if state & (ModifierKeyMods.controlBit | ModifierKeyMods.superBit | ModifierKeyMods.altBit) == 0,
            ModifierKeyMods.modifierBit(forKeyval: keyval) == nil,
            controller?.retryRemotePane(self, keycode: keycode) == true { return true }
@@ -957,34 +953,27 @@ private let surfaceScroll: @MainActor @convention(c) (OpaquePointer?, Double, Do
 private let surfaceDropString: @MainActor @convention(c) (OpaquePointer?, UnsafePointer<GValue>?, Double, Double, gpointer?) -> gboolean = { _, value, _, _, data in
     MainActor.assumeIsolated {
         guard let value, let cstr = g_value_get_string(value), let surface = wrap(data) else { return 0 }
-        return LinuxDropPolicy.deliverText(String(cString: cstr), to: surface) ? 1 : 0
+        let payload = String(cString: cstr)
+        // A compositor may offer COPY for in-app sidebar drags.
+        guard LinuxDropPolicy.acceptsText(payload) else { return 0 }
+        surface.grabFocus(supersedingPopoverCapture: true)
+        return surface.pasteOffer(LinuxPasteClipboard.dropOffer(payload)) ? 1 : 0
     }
 }
 private let surfaceDropFiles: @MainActor @convention(c) (OpaquePointer?, UnsafePointer<GValue>?, Double, Double, gpointer?) -> gboolean = { _, value, _, _, data in
     MainActor.assumeIsolated {
-        guard let value, let boxed = g_value_get_boxed(value), let surface = wrap(data) else { return 0 }
-        let fileList = OpaquePointer(boxed)
-        guard let files = gdk_file_list_get_files(fileList) else { return 0 }
-        defer { g_slist_free(files) }
-
-        var parts: [String] = []
-        var node: UnsafeMutablePointer<GSList>? = files
-        while let current = node {
-            if let rawFile = current.pointee.data {
-                let file = OpaquePointer(rawFile)
-                if let cpath = g_file_get_path(file) {
-                    let path = String(cString: cpath)
-                    g_free(cpath)
-                    parts.append(ShellEscape.path(path))
-                } else if let curi = g_file_get_uri(file) {
-                    let uri = String(cString: curi)
-                    g_free(curi)
-                    parts.append(ShellEscape.path(uri))
-                }
-            }
-            node = current.pointee.next
-        }
-
-        return LinuxDropPolicy.deliverFiles(parts, to: surface) ? 1 : 0
+        guard let value, let surface = wrap(data) else { return 0 }
+        let urls = LinuxPasteClipboard.files(value)
+        guard !urls.isEmpty else { return 0 }
+        surface.grabFocus(supersedingPopoverCapture: true)
+        return surface.pasteOffer(PasteOffer(urls: urls)) ? 1 : 0
+    }
+}
+private let surfaceDropImage: @MainActor @convention(c) (OpaquePointer?, UnsafePointer<GValue>?, Double, Double, gpointer?) -> gboolean = { _, value, _, _, data in
+    MainActor.assumeIsolated {
+        guard let value, let object = g_value_get_object(value), let surface = wrap(data),
+              let bytes = LinuxPasteClipboard.png(OpaquePointer(object)) else { return 0 }
+        surface.grabFocus(supersedingPopoverCapture: true)
+        return surface.pasteOffer(PasteOffer(image: bytes)) ? 1 : 0
     }
 }

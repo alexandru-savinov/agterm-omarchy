@@ -135,8 +135,9 @@ Both native gate calls use #481's reusable workflow in required attestation mode
 CI-artifact gating stays closed until #483 supplies verified build attestations for both architectures.
 The post-release watch requires a green attested verdict for the requested release tag.
 Manual dispatch of `auto-release.yml` runs only fixtures, even from main.
-The **force_failure** input feeds a synthetic failed verdict through the same watch and retraction job.
-The retraction code uses stubbed GitHub operations in the rehearsal. To run that part locally:
+The **force_failure** input feeds a synthetic gate failure through the production watch decision and retraction code.
+The rehearsal job uses a read-only token and stubbed GitHub operations.
+Run the rehearsal locally with the following command.
 
 ```bash
 python3 -I scripts/tests/test_omarchy_auto_release.py --rehearse-retract

@@ -32,6 +32,7 @@ from atspi_smoke import (activate, collect, control_json, launch, mouse_click, p
                          type_x11_text, wait_for, window_list, window_tree)
 from atspi_prefs_combo import (close_preferences, label_counts, open_preferences,
                               preferences_row, read_settings)
+from atspi_prefs_theme_cancel import CHROME_COLORS
 from atspi_theme_many_sessions import THEMES
 
 LIGHT, DARK = "Atom One Light", "Dracula"
@@ -184,7 +185,7 @@ def verify_appearance_follow(env):
             return "#" + "".join(f"{value:02x}" for value in color)
 
         def check_chrome(window_id, side):
-            expected = THEMES[THEME_FOR_SIDE[side]][0]
+            expected = CHROME_COLORS[THEME_FOR_SIDE[side]]
             wait_for(lambda: chrome(window_id) == expected,
                      f"window {window_id} chrome did not become {expected} on the {side} desktop")
             print(f"OK: window {window_id} rendered headerbar is {expected} on the {side} desktop")

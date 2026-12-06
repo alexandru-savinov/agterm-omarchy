@@ -1,3 +1,4 @@
+import LinuxIntegrations
 import Foundation
 import Testing
 import agtermCore
@@ -21,6 +22,20 @@ struct PalettePresentationTests {
     func actionWithoutChord() {
         #expect(LinuxPaletteRow.action(.editKeymap, in: PaletteContext(), chord: nil)
             == LinuxPaletteRow(title: "Edit Keymap"))
+    }
+
+    @Test("GTK origin history remains available through the remote-window palette")
+    func originHistoryEnablement() {
+        let connected = PaletteContext(hasRecentClosed: true, remoteWindow: true, remoteConnected: true)
+        #expect(!PaletteCommand.reopenRecent.isEnabled(in: connected))
+        #expect(LinuxPaletteRow.action(.reopenRecent, in: connected, chord: nil).enabled)
+        for context in [
+            PaletteContext(hasRecentClosed: true, remoteWindow: true),
+            PaletteContext(remoteWindow: true, remoteConnected: true),
+            PaletteContext(hasRecentClosed: true, pickerActive: true, remoteWindow: true, remoteConnected: true)
+        ] {
+            #expect(!LinuxPaletteRow.action(.reopenRecent, in: context, chord: nil).enabled)
+        }
     }
 
     /// Two catalog titles flip with UI state, so a row must be built against the LIVE `PaletteContext`.

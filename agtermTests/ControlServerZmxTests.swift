@@ -18,17 +18,16 @@ final class ControlServerZmxTests: XCTestCase {
         session.splitPaneIdentity = UUID()
         session.splitSurface = GhosttySurfaceView(workingDirectory: "/tmp", backedByZmx: true)
         let names = [session.paneIdentity, try XCTUnwrap(session.splitPaneIdentity)].map(ZmxSupport.daemonName)
-        var lists = 0
+        var scans = 0
         var foregroundLists = 0
         var lookups: [Int32: Int] = [:]
         var root: Int32 = 100
-        var failedList = false
-        let client = ZmxClient(executablePath: "/tmp/zmx", socketDirectory: "/tmp/zmx-dir", runner: { _ in
-            lists += 1
-            if failedList { throw ZmxClient.CommandError.timedOut }
-            return names.map { "name=\($0)\tpid=200\tclients=0" }.joined(separator: "\n")
+        var failedScan = false
+        let client = ZmxClient(executablePath: "/tmp/zmx", socketDirectory: "/tmp/zmx-dir", runner: { _ in "" }, leaders: {
+            scans += 1
+            return failedScan ? nil : Dictionary(uniqueKeysWithValues: names.map { ($0, 200) })
         })
-        let resolver = ZmxForegroundResolver(leaderProvider: { _ in foregroundLists += 1; return [:] }, leaderProbe: { .foreground($0) })
+        let resolver = ZmxForegroundResolver(leaderProvider: { foregroundLists += 1; return [:] }, leaderProbe: { .foreground($0) })
         let probe = LiveAttributionProbe(responsible: { pid in
             lookups[pid, default: 0] += 1
             return .live(pid == 100 ? 100 : root)
@@ -40,20 +39,20 @@ final class ControlServerZmxTests: XCTestCase {
         let node = try XCTUnwrap(first.result?.tree?.workspaces.flatMap(\.sessions).first { $0.id == session.id.uuidString })
         XCTAssertEqual(node.liveAttribution, "supervisor")
         XCTAssertEqual(node.splitLiveAttribution, "supervisor")
-        XCTAssertEqual(lists, 1)
+        XCTAssertEqual(scans, 1)
         XCTAssertEqual(foregroundLists, 0)
         XCTAssertEqual(lookups, [100: 1, 200: 1])
         XCTAssertEqual(resolver.foregroundPID(sessionName: names[0]), 200)
         root = 200
         let next = server.controlTree(window: nil)
         XCTAssertEqual(next.result?.tree?.workspaces.flatMap(\.sessions).first { $0.id == session.id.uuidString }?.liveAttribution, "orphaned")
-        XCTAssertEqual(lists, 2)
+        XCTAssertEqual(scans, 2)
         XCTAssertEqual(lookups, [100: 2, 200: 2])
-        failedList = true
+        failedScan = true
         let unknown = server.controlTree(window: nil)
         XCTAssertEqual(unknown.result?.tree?.workspaces.flatMap(\.sessions).first { $0.id == session.id.uuidString }?.liveAttribution, "unknown")
         XCTAssertNil(resolver.foregroundPID(sessionName: names[0]))
-        XCTAssertEqual(lists, 3)
+        XCTAssertEqual(scans, 3)
         XCTAssertEqual(foregroundLists, 0)
         XCTAssertEqual(lookups, [100: 2, 200: 2])
     }
@@ -116,9 +115,9 @@ final class ControlServerZmxTests: XCTestCase {
         let workspace = try XCTUnwrap(store.workspaces.first)
         let session = try XCTUnwrap(store.addSession(toWorkspace: workspace.id, cwd: "/tmp"))
         session.surface = GhosttySurfaceView(workingDirectory: "/tmp", backedByZmx: true)
-        let row = "name=\(ZmxSupport.daemonName(for: session.paneIdentity))\tpid=200\tclients=1"
-        let client = ZmxClient(executablePath: "/tmp/zmx", socketDirectory: "/tmp/zmx-dir", runner: { _ in row })
-        let resolver = ZmxForegroundResolver(leaderProvider: { _ in [:] }, leaderProbe: { .foreground($0) })
+        let leaders = [ZmxSupport.daemonName(for: session.paneIdentity): pid_t(200)]
+        let client = ZmxClient(executablePath: "/tmp/zmx", socketDirectory: "/tmp/zmx-dir", runner: { _ in "" }, leaders: { leaders })
+        let resolver = ZmxForegroundResolver(leaderProvider: { [:] }, leaderProbe: { .foreground($0) })
         func node(current: String?) throws -> ControlSessionNode {
             let probe = LiveAttributionProbe(responsible: { $0 == 200 ? .live(101) : .live($0) },
                                              hosts: { _ in .init(pids: ["current": 100, "earlier": 101], current: current) },
@@ -512,6 +511,80 @@ final class ControlServerZmxTests: XCTestCase {
         let companion = try XCTUnwrap(reply.result?.id.flatMap(UUID.init(uuidString:)))
         XCTAssertEqual(store.session(withID: companion)?.parentID, parent)
         XCTAssertEqual(store.workspace(forSession: companion)?.id, home)
+    }
+
+    func testAttachIntoANamedWorkspaceCreatesItOnlyWhenAsked() async throws {
+        let server = makeServer(list: "", remoteRunner: FakeRemoteRunner(result: Self.groupProjection))
+        let store = try XCTUnwrap(library.activeStore)
+        let current = try XCTUnwrap(store.currentWorkspaceID)
+
+        let missing = await server.attachRemoteSession(host: "buildbox", session: "s1", window: nil,
+                                                       workspace: .name("api", create: false))
+        XCTAssertEqual(missing.error, "no workspace named \"api\" (pass --create-workspace to add it)")
+        XCTAssertNil(store.workspace(named: "api"))
+        XCTAssertNil(store.workspaces.flatMap(\.sessions).first { $0.remoteHost != nil })
+
+        let first = await server.attachRemoteSession(host: "buildbox", session: "s1", window: nil,
+                                                     workspace: .name("api", create: true))
+        let second = await server.attachRemoteSession(host: "buildbox", session: "s1", window: nil,
+                                                      workspace: .name("api", create: true))
+
+        let api = try XCTUnwrap(store.workspace(named: "api"))
+        XCTAssertEqual(store.workspaces.filter { $0.name == "api" }.count, 1)
+        for reply in [first, second] {
+            XCTAssertTrue(reply.ok, reply.error ?? "")
+            let row = try XCTUnwrap(reply.result?.id.flatMap(UUID.init(uuidString:)))
+            XCTAssertEqual(store.workspace(forSession: row)?.id, api.id)
+        }
+        XCTAssertNotEqual(api.id, current)
+    }
+
+    func testAttachIntoAWorkspaceByIdTakesItOverTheCurrentOne() async throws {
+        let server = makeServer(list: "", remoteRunner: FakeRemoteRunner(result: Self.groupProjection))
+        let store = try XCTUnwrap(library.activeStore)
+        let first = try XCTUnwrap(store.currentWorkspaceID)
+        let other = store.addWorkspace(name: "other").id
+        XCTAssertEqual(store.currentWorkspaceID, other)
+
+        let reply = await server.attachRemoteSession(host: "buildbox", session: "s1", window: nil,
+                                                     workspace: .id(String(first.uuidString.prefix(8))))
+        let unknown = await server.attachRemoteSession(host: "buildbox", session: "s1", window: nil, workspace: .id("zzzz"))
+        let blank = await server.attachRemoteSession(host: "buildbox", session: "s1", window: nil, workspace: .id(" "))
+
+        XCTAssertTrue(reply.ok, reply.error ?? "")
+        let row = try XCTUnwrap(reply.result?.id.flatMap(UUID.init(uuidString:)))
+        XCTAssertEqual(store.workspace(forSession: row)?.id, first)
+        XCTAssertEqual(unknown.error, "no such workspace: zzzz")
+        XCTAssertEqual(blank.error, "no such workspace:  ")
+        XCTAssertEqual(store.workspaces.flatMap(\.sessions).filter { $0.remoteHost != nil }.count, 1)
+    }
+
+    func testAttachByTheRootTargetLandsAmongTheTopLevelSessions() async throws {
+        let server = makeServer(list: "", remoteRunner: FakeRemoteRunner(result: Self.groupProjection))
+        let store = try XCTUnwrap(library.activeStore)
+
+        let reply = await server.attachRemoteSession(host: "buildbox", session: "s1", window: nil, workspace: .id("root"))
+
+        XCTAssertTrue(reply.ok, reply.error ?? "")
+        let row = try XCTUnwrap(reply.result?.id.flatMap(UUID.init(uuidString:)))
+        XCTAssertEqual(store.workspace(forSession: row)?.id, store.rootWorkspace?.id)
+    }
+
+    func testACompanionJoiningItsParentStaysInTheParentsWorkspaceWhateverWorkspaceIsNamed() async throws {
+        let server = makeServer(list: "", remoteRunner: FakeRemoteRunner(result: Self.groupProjection))
+        let store = try XCTUnwrap(library.activeStore)
+        let parentReply = await server.attachRemoteSession(host: "buildbox", session: "s1")
+        let parent = try XCTUnwrap(parentReply.result?.id.flatMap(UUID.init(uuidString:)))
+        let home = try XCTUnwrap(store.workspace(forSession: parent)?.id)
+
+        let reply = await server.attachRemoteSession(host: "buildbox", session: "c1", window: nil,
+                                                     workspace: .name("api", create: true))
+
+        XCTAssertTrue(reply.ok, reply.error ?? "")
+        XCTAssertEqual(reply.result?.parent, parent.uuidString)
+        let companion = try XCTUnwrap(reply.result?.id.flatMap(UUID.init(uuidString:)))
+        XCTAssertEqual(store.workspace(forSession: companion)?.id, home)
+        XCTAssertNil(store.workspace(named: "api"), "a companion that joins its parent creates no workspace")
     }
 
     func testEveryAttachedRowReportsItsOriginSessionIdInTheTreeAndItsEdges() async throws {

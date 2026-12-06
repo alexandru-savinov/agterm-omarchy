@@ -29,8 +29,14 @@ final class SidebarOutlineView: NSOutlineView {
     /// listsSessionsFlat is true for the flat and plain flagged lists.
     var listsSessionsFlat = false
 
-    /// selectionMinX is where a row's selection pill starts; a flat list has no strip to leave room for it.
-    var selectionMinX: CGFloat { listsSessionsFlat ? 0 : 8 }
+    /// selectionMinX is where a row's selection pill starts. A flat list has no strip to leave room for, and a
+    /// top-level session's pill spans the strip, where its companions' triangle sits.
+    func selectionMinX(atRow row: Int) -> CGFloat {
+        if listsSessionsFlat { return 0 }
+        guard reservesDisclosureColumn, row >= 0, level(forRow: row) == 0,
+              (item(atRow: row) as? SidebarNode)?.kind == .session else { return 8 }
+        return 0
+    }
 
     // with the cell's 2pt icon inset, puts the icon 8pt inside a pill starting at 0, as in the tree
     private static let flatContentX: CGFloat = 6
@@ -50,12 +56,12 @@ final class SidebarOutlineView: NSOutlineView {
         return frame
     }
 
-    /// frameOfOutlineCell hides level-0 triangles with an empty frame. `shouldShowOutlineCellForItem`
+    /// frameOfOutlineCell hides workspace triangles with an empty frame. `shouldShowOutlineCellForItem`
     /// would hide them too, but AppKit then refuses to collapse the item.
     override func frameOfOutlineCell(atRow row: Int) -> NSRect {
         var frame = super.frameOfOutlineCell(atRow: row)
         guard !reservesDisclosureColumn, !frame.isEmpty, let target = contentMinX(atRow: row) else { return frame }
-        guard level(forRow: row) > 0 else { return .zero }
+        guard level(forRow: row) + rootBlockShift(atRow: row) > 0 else { return .zero }
         frame.origin.x = target - frame.width
         return frame
     }
@@ -67,9 +73,56 @@ final class SidebarOutlineView: NSOutlineView {
         guard level >= 0 else { return nil }
         let indent = CGFloat(level) * indentationPerLevel
         if listsSessionsFlat { return Self.flatContentX + indent }
-        guard reservesDisclosureColumn else { return max(0, Self.contentX - indentationPerLevel) + indent }
+        guard reservesDisclosureColumn else {
+            return max(0, Self.contentX - indentationPerLevel) + indent + CGFloat(rootBlockShift(atRow: row)) * indentationPerLevel
+        }
         guard #available(macOS 27.0, *) else { return nil }
         return Self.contentX + indent
+    }
+
+    /// rootBlockShift is 1 for a row of the root block: without the strip a level-0 session parent has no room
+    /// for its triangle, so the block starts one step in, where a workspace's own sessions start.
+    private func rootBlockShift(atRow row: Int) -> Int {
+        var top = item(atRow: row)
+        while let up = parent(forItem: top) { top = up }
+        return (top as? SidebarNode)?.kind == .session ? 1 : 0
+    }
+
+    /// One detached template, so AppKit's per-button observer leak (seen on macOS 27.0.1 and 27.2) hits it alone.
+    private static var disclosureTemplate: NSButton?
+
+    override func makeView(withIdentifier identifier: NSUserInterfaceItemIdentifier, owner: Any?) -> NSView? {
+        guard #available(macOS 27.0, *), identifier == NSOutlineView.disclosureButtonIdentifier else {
+            return super.makeView(withIdentifier: identifier, owner: owner)
+        }
+        // NSTableView's lookup only dequeues a button AppKit set aside; NSOutlineView's makes a new one when none is
+        if let queued = dequeueFromTableView(identifier, owner: owner) { return queued }
+        if Self.disclosureTemplate == nil {
+            Self.disclosureTemplate = super.makeView(withIdentifier: identifier, owner: owner) as? NSButton
+        }
+        guard let template = Self.disclosureTemplate, let copy = Self.copy(of: template) else {
+            return super.makeView(withIdentifier: identifier, owner: owner)
+        }
+        copy.target = self
+        return copy
+    }
+
+    private func dequeueFromTableView(_ identifier: NSUserInterfaceItemIdentifier, owner: Any?) -> NSView? {
+        typealias Make = @convention(c) (AnyObject, Selector, NSUserInterfaceItemIdentifier, Any?) -> NSView?
+        let selector = #selector(NSTableView.makeView(withIdentifier:owner:))
+        guard let imp = class_getMethodImplementation(NSTableView.self, selector) else { return nil }
+        return unsafeBitCast(imp, to: Make.self)(self, selector, identifier, owner)
+    }
+
+    private static func copy(of button: NSButton) -> NSButton? {
+        guard let data = try? NSKeyedArchiver.archivedData(withRootObject: button, requiringSecureCoding: false),
+              let unarchiver = try? NSKeyedUnarchiver(forReadingFrom: data) else { return nil }
+        unarchiver.requiresSecureCoding = false
+        let copy = unarchiver.decodeObject(forKey: NSKeyedArchiveRootObjectKey) as? NSButton
+        copy?.imagePosition = button.imagePosition
+        // the template's tint is whatever the last key change left; nothing would ever update a copy's
+        copy?.contentTintColor = nil
+        return copy
     }
 
     override func draggingExited(_ sender: NSDraggingInfo?) {

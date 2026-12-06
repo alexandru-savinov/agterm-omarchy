@@ -31,6 +31,21 @@ final class SettingsModelTests: XCTestCase {
         try await super.tearDown()
     }
 
+    func testKeymapReloadExposesOpenRules() throws {
+        let configDir = stateDir.appendingPathComponent("config", isDirectory: true)
+        try FileManager.default.createDirectory(at: configDir, withIntermediateDirectories: true)
+        try SettingsStore(directory: stateDir).save(AppSettings(configDirectory: configDir.path))
+        let configured = SettingsModel(library: library, settingsStore: SettingsStore(directory: stateDir))
+        XCTAssertTrue(configured.keymap.openers.isEmpty)
+
+        try #"open *.md mdview "$AGT_PATH""#.write(to: ConfigPaths.keymapPath(configDirectory: configDir),
+                                                   atomically: true, encoding: .utf8)
+        configured.reloadKeymap()
+
+        XCTAssertEqual(configured.keymap.opener(forFile: "notes.md")?.command.command, #"mdview "$AGT_PATH""#)
+        XCTAssertTrue(configured.keymapDiagnostics.isEmpty)
+    }
+
     func testStepHtmlOverlayZoomPersistsAndMirrors() {
         model.stepHtmlOverlayZoom("increase_font_size:1")
         model.stepHtmlOverlayZoom("increase_font_size:1")
@@ -129,6 +144,55 @@ final class SettingsModelTests: XCTestCase {
 
         XCTAssertEqual(GhosttyApp.shared.sidebarDensity, .standard)
         XCTAssertNil(SettingsStore(directory: stateDir).load().sidebarDensity)
+    }
+
+    func testDirectSaveDuringThemePreviewKeepsTheCommittedTheme() {
+        let committed = model.settings.theme
+
+        model.previewTheme("Dracula")
+        model.setConfirmCloseSession(true)
+        let saved = SettingsStore(directory: stateDir).load()
+        model.revertThemePreview(theme: committed, darkTheme: nil)
+
+        XCTAssertEqual(saved.theme, committed)
+        XCTAssertEqual(saved.confirmCloseSession, true)
+    }
+
+    func testConfirmQuitOffDuringThemePreviewKeepsTheCommittedTheme() {
+        let committed = model.settings.theme
+
+        model.previewTheme("Dracula")
+        model.setConfirmQuit(false)
+        let saved = SettingsStore(directory: stateDir).load()
+        model.revertThemePreview(theme: committed, darkTheme: nil)
+
+        XCTAssertEqual(saved.theme, committed)
+        XCTAssertEqual(saved.confirmQuit, false)
+    }
+
+    func testPersistAndApplyDuringThemePreviewKeepsTheCommittedTheme() {
+        let committed = model.settings.theme
+
+        model.previewTheme("Dracula")
+        model.setSidebarDensity(.compact)
+        let saved = SettingsStore(directory: stateDir).load()
+        model.revertThemePreview(theme: committed, darkTheme: nil)
+        model.setConfirmCloseSession(true)
+
+        XCTAssertEqual(saved.theme, committed)
+        XCTAssertEqual(saved.sidebarDensity, "compact")
+        XCTAssertEqual(SettingsStore(directory: stateDir).load().theme, committed)
+    }
+
+    func testThemeSetterPersistsTheNewTheme() {
+        let original = model.settings.theme
+
+        model.setThemeForCurrentAppearance("Dracula")
+        let saved = SettingsStore(directory: stateDir).load()
+        model.setThemeForCurrentAppearance(original)
+
+        XCTAssertEqual(saved.theme, "Dracula")
+        XCTAssertEqual(SettingsStore(directory: stateDir).load().theme, original)
     }
 
     func testSetSidebarDensitySkipsAnUnchangedValue() {

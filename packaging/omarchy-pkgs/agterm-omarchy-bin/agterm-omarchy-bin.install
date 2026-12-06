@@ -8,11 +8,22 @@ agterm is installed. To make it Omarchy's default terminal and give it Super+C/V
 Undo with `agtermctl integration omarchy disable`.
 Follow Omarchy is on by default: agterm follows Omarchy's theme, fonts and keys.
 TEXT
+  claude_hooks_note
   path_note
 }
 
 post_upgrade() {
+  claude_hooks_note
   path_note
+}
+
+pre_remove() {
+  echo 'To clean up configured Claude Code status hooks, reinstall agterm or delete the entries by hand.'
+  echo 'After reinstalling, run as your desktop user: /usr/bin/agtermctl integration uninstall hooks --only claude'
+}
+
+claude_hooks_note() {
+  echo 'To enable Claude Code status hooks, run as your desktop user: /usr/bin/agtermctl integration install hooks --only claude'
 }
 
 path_note() {

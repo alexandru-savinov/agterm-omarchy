@@ -30,7 +30,7 @@ log stream --predicate 'subsystem == "com.umputun.agterm"' --info
 log show --predicate 'subsystem == "com.umputun.agterm" && category == "CustomCommandRunner"' --info --last 30m
 ```
 
-The categories are `GhosttyApp`, `GhosttySurfaceView`, `WatermarkRenderer`, `NotificationManager`, `SettingsView`, `SettingsModel`, `CustomCommandRunner`, and `ControlServer`.
+The categories are `GhosttyApp`, `GhosttySurfaceView`, `WatermarkRenderer`, `NotificationManager`, `SettingsView`, `SettingsModel`, `CustomCommandRunner`, `ControlServer`, and `launch` (startup milestones, once per process).
 In Console.app, filter on the same subsystem.
 
 On Linux, ControlServer diagnostics use GLib structured logging.
@@ -265,7 +265,7 @@ Reload with **File ▸ Reload Config** or `agtermctl config reload`. The keybind
 - **Agent-status glyph does not update.** Install the hooks from Help ▸ Install Agent Status Hooks…. For shell-integrated agents, start a fresh shell so the `source` line added to your shell rc takes effect. For Pi, restart it or run `/reload` so it loads `~/.pi/agent/extensions/agterm-status.ts`; Pi status is only installed when `~/.pi/agent` already exists. For OpenCode, re-run the installer after switching majors, then restart OpenCode. V1 uses `~/.config/opencode`; v2 respects the login shell's `OPENCODE_CONFIG_DIR` and `XDG_CONFIG_HOME`. See the [OpenCode installation guide](https://agterm.com/docs#status) for paths, version selection, and v1 cleanup. The v2 plugin reports the CLI's selected session and its descendants, not background tabs or headless runs. The hooks call `agtermctl session status`, so `agtermctl` must resolve first (see above).
 - **Agent-status glyph updates the wrong session.** One session's glyph blinks while the work happens in another — typically when agents run inside tmux (or a tmux-backed session manager such as agent-deck). The working process inherited another session's `AGTERM_SESSION_ID`: the status hooks target whatever id is in their environment, and a long-lived daemon started from inside an agterm session (a tmux server is the usual carrier) captures that session's `AGTERM_*` variables into its global environment and passes them to every child it ever creates. Check `tmux show-environment -g | grep AGTERM` — if present, clear them with `tmux set-environment -g -r AGTERM_SESSION_ID` (and the other `AGTERM_*` names), then restart the affected panes. To avoid it, start such daemons with the variables scrubbed (`env -u AGTERM_SESSION_ID … <command>`) or from a terminal outside agterm.
 - **Codex status lands on another session, or on none.** By default, Codex 0.160.1 CLI sessions share a background app-server daemon, started by the first `codex` that needs it. The server launches hooks using its inherited environment, so every daemon-backed session reports to the session that started the server, or to none when the server was started outside agterm or that session has since closed. Scrubbing the variables prevents wrong-session updates but does not restore status reporting. Run `codex --no-daemon` to keep the session and its hooks in its own process; that running session is unavailable for control through the shared server from the Codex desktop or mobile app. To make that the default for plain `codex`, run `codex features disable daemon_auto_start` once, then `codex app-server daemon stop`; later plain launches start no shared daemon and report to their own session. Disabling auto-start alone still joins a daemon that is already running, and stopping it disconnects the CLI sessions attached to it. A daemon-backed conversation can stay locked after its TUI exits: if `codex --no-daemon resume <id>` shows "This conversation is open in another app", stop the shared daemon and press R to retry. agterm has no automatic mapping from the hook payload's Codex session id to the pane displaying it.
-- **Claude Code background sessions have no status.** A session started with `claude --bg` runs under Claude Code's supervisor, which does not pass the launching pane's `AGTERM_*` variables, so its status hooks find no session and exit quietly. `--settings` carries over into a background session and its hooks inherit the `env` block, so pass the variables there. With the hooks installed, launch from the pane that should show the status:
+- **Claude Code background session status lands on another session, or on none.** A session started with `claude --bg` or from `claude agents` runs under Claude Code's supervisor, which starts on demand from the first shell that needs it. By default the session can inherit `AGTERM_*` from that supervisor rather than the pane that launched or shows it, so its status hooks can report to the session that started the supervisor, or exit quietly if the supervisor has no session id. `--settings` carries over into a background session, and its `env` block reaches both the session and its hooks, so `cbg` explicitly passes the launch session, socket and pane. With the hooks installed, launch from the pane that should show the status:
 
   ```bash
   cbg() {
@@ -277,7 +277,7 @@ Reload with **File ▸ Reload Config** or `agtermctl config reload`. The keybind
   cbg "your prompt"
   ```
 
-  The status stays with the launching pane; `claude attach` from another pane does not move it. Verified hook routing with Claude Code 2.1.311.
+  The status stays with the launching pane; `claude attach` from another pane does not move it. `cbg` does not set `AGTERM_WINDOW_ID` or `AGTERM_WORKSPACE_ID`. On Claude Code 2.1.327, the four `cbg` values reached the Bash tool and a Stop hook.
 
 ## Every session restores to the directory it was created in
 
@@ -363,7 +363,7 @@ Inside agterm, Claude Code prints a link as `label (https://…)` rather than as
 
 agterm identifies itself to spawned shells as `TERM_PROGRAM=agterm`, with `TERM_PROGRAM_VERSION` carrying agterm's version, in place of the `ghostty` pair embedded libghostty would set ([#201](https://github.com/umputun/agterm/issues/201), [#203](https://github.com/umputun/agterm/pull/203)). Claude Code decides hyperlink support from a list of terminal names that does not include `agterm`, so it prints the URL. agterm renders OSC 8 links and ⌘-click opens them; only the detection is off.
 
-Workaround: set `FORCE_HYPERLINK=1` for the tool. Claude Code reads it before any terminal check. Per command, `FORCE_HYPERLINK=1 claude` or an alias. For every new shell, add `env = FORCE_HYPERLINK=1` to `~/.config/agterm/ghostty.conf`, reload the config (File ▸ Reload Config) and open a new session; that form also forces links into redirected output, because the variable skips the tty check as well.
+Workaround: set `FORCE_HYPERLINK=1` for the tool. Claude Code reads it before any terminal check. Per command, `FORCE_HYPERLINK=1 claude` or an alias. For every new shell, add `env = FORCE_HYPERLINK=1` to `~/.config/agterm/ghostty.conf`, reload the config (File ▸ Reload Config) and open a new session; that form also forces links into redirected output, because the variable skips the tty check as well. Start Claude Code with `FORCE_HYPERLINK=0` when you want [open rules](https://agterm.com/docs#keymap-open) to act on printed paths, since the rules skip OSC 8 file links.
 
 `env = TERM_PROGRAM=ghostty` in that file does nothing: agterm applies its identity after the config file. The durable fix is upstream, Claude Code recognizing `agterm` or `TERM=xterm-ghostty`. Reported in [discussion #583](https://github.com/umputun/agterm/discussions/583).
 
@@ -463,8 +463,9 @@ repeat the consent request.
 
 Read `liveAttribution` and `splitLiveAttribution` in `agtermctl tree --json`;
 the [tree reference](https://agterm.com/commands#tree) defines the values.
-A pane marked `supervisor` keeps microphone requests attributed to agterm after you quit and relaunch
-agterm. App Data is expected to behave the same, but has not been checked.
+A pane marked `supervisor` under the current session host keeps microphone requests attributed to agterm
+after you quit and relaunch agterm. App Data is expected to behave the same, but has not been checked.
+A pane under an earlier host can lose the microphone after an update; see the next section.
 
 A pane reads `app` when its daemon was created without the session host, either by an older agterm or
 because the host could not start; it remains attributed to the running agterm. When that agterm quits,
@@ -488,21 +489,38 @@ System Settings ▸ Privacy & Security ▸ Full Disk Access; the
 Full Disk Access does not grant the microphone. Its permission is controlled separately under
 System Settings ▸ Privacy & Security ▸ Microphone.
 
-## A live session started before an update or a logout cannot reach the local network
+## A live session started before an update or a logout cannot use the microphone or the local network
 
-A command in a live session fails to reach a host on your network (`No route to host`, `EHOSTUNREACH`)
-while the same command works in a new session, or, after macOS forced a logout, a command in an older
-session reports `No user exists for uid 501`.
+After an update, a command in a live session cannot record from the microphone (Claude Code voice mode
+reports `No audio detected from microphone`, `ffmpeg` reports `Cannot use MacBook Pro Microphone`) or
+fails to reach a host on your network (`No route to host`, `EHOSTUNREACH`), while the same command works
+in a new session. After a logout and login, a command in a session started before the logout can fail to
+reach services of the ended login. Reported examples: `No user exists for uid 501`;
+`security list-keychains` reports `One or more parameters passed to a function were not valid`;
+`security find-identity -v -p codesigning` finds `0 valid identities`, so `codesign` reports
+`no identity found`; `gh` cannot read its token from the keychain; `pgrep` reports
+`sysmond service not found`; `launchctl managername` prints `Could not get manager name` instead of `Aqua`.
 
 A live session whose pane reads `supervisor` was started through a small helper process, the session
 host, and stays tied to the host that started it. Since [#971](https://github.com/umputun/agterm/issues/971)
-a changed helper build or a new login gets its own host, so new sessions always start under the current
-one; a session that was already running keeps its earlier host, because macOS cannot move a running
-process to another.
+a changed helper build or a new login gets its own host, so new sessions start under the current one; a session that was already running keeps its earlier host, because macOS cannot move a running
+process to another. An update deletes the earlier host's program file, and macOS can then refuse that
+session's microphone requests. On macOS 27 and later the host can run as a job inside the login session,
+so after a logout it can end with it: a session that survived then reads `orphaned` instead, as described in
+the previous section, and the reset and the one-pane restart below move it the same way.
 
-`agtermctl tree --json` marks such a pane with `liveHostStale` (or `splitLiveHostStale`). Agterm ▸ Reset
-Live Sessions… moves those sessions to the current host, as described in the previous section. At every
-launch agterm asks each earlier host to stop, and one stops once no live session runs under it. The single
+`agtermctl tree --json` marks a pane still supervised by an earlier host with `liveHostStale` (or
+`splitLiveHostStale`). The mark
+means only that the host is older: such a pane may still work, and there is no need to reset after every
+update. When one of these problems shows up, Agterm ▸ Reset Live Sessions… moves those sessions to the
+current host, as described in the previous section: it ends and recreates the panes it selects, which can
+include working panes. To check the microphone before ending running work, try it in a new live session
+first. To move one pane without the reset, run
+`agtermctl session restart --target 'SESSION_ID' --pane left --command 'COMMAND'` from another pane, with the
+session's ID from `agtermctl tree` and the command to start in it (`--pane right` for the split): it ends that pane's shell and running program, then starts the command in a
+new shell. Pass `--command`: without it the restart refuses a pane at a shell prompt.
+After a successful restart, `agtermctl tree` should show the pane as `supervisor` without
+`(earlier helper)`. At every launch agterm asks each earlier host to stop, and one stops once no live session runs under it. The single
 shared host that agterm used before #971 counts as an earlier host.
 
 ## Live sessions close when macOS force-quits a program started in one

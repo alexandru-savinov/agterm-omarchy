@@ -4,7 +4,7 @@ import agtermCore
 /// `session.companion.duplicate` and `session.companion.convert` on agterm-server, the Mac's contracts over the
 /// server's daemons.
 extension ServerActions {
-    /// duplicateAsCompanion plans every pane of the source from one fresh listing before creating anything, then
+    /// duplicateAsCompanion plans every pane of the source from one fresh leader scan before creating anything, then
     /// starts the copy's panes with their rebound creation commands. The copy is never selected.
     public func duplicateAsCompanion(_ target: String?, window: String?, select _: Bool) async -> ControlResponse {
         withSession(target, window: window) { source in
@@ -16,10 +16,9 @@ extension ServerActions {
             guard !source.programOverlayVisible, !holdsRemoteProgram(source, pane: nil) else {
                 return ControlResponse(ok: false, error: "a program overlay covers the session; nothing was created")
             }
-            guard let listed = try? panes.runner.list() else {
-                return ControlResponse(ok: false, error: "could not read the zmx session list")
+            guard let leaders = panes.daemonShells() else {
+                return ControlResponse(ok: false, error: "could not read the daemons' shells")
             }
-            let leaders = Dictionary(listed.compactMap { record in record.leaderPID.map { (record.name, $0) } }) { first, _ in first }
             let left: DuplicateReplay.Plan
             switch duplicatePlan(of: source, pane: .left, leaders: leaders) {
             case .failure(let refusal): return refusal.response
@@ -84,7 +83,7 @@ extension ServerActions {
         return nil
     }
 
-    /// moveCompanion puts the target companion under another top-level session of the catalog, at `index` in its group.
+    /// moveCompanion puts the target session under another top-level session of the catalog, at `index` in its group.
     public func moveCompanion(_ target: String?, parent: String, index: Int?, window: String?) async -> ControlResponse {
         withSession(target, window: window) { session in
             switch resolveSession(parent) {
@@ -96,6 +95,31 @@ extension ServerActions {
                 }
                 return ControlResponse(ok: true, result: ControlResult(id: session.id.uuidString, parent: destination.id.uuidString))
             }
+        }
+    }
+
+    /// promoteCompanion makes the target companion a top-level session of the catalog at `placement`.
+    public func promoteCompanion(_ target: String?, placement: ControlCompanionPromotion, window: String?) async -> ControlResponse {
+        withSession(target, window: window) { session in
+            let promotion: CompanionPromotion
+            switch placement {
+            case .afterOwnGroup:
+                promotion = .afterOwnGroup
+            case .workspace(let workspace):
+                switch resolveWorkspace(workspace) {
+                case .failure(let refusal): return refusal.response
+                case .success(let destination): promotion = .workspace(destination, slot: nil)
+                }
+            case .beside(let anchor, let after):
+                switch resolveSession(anchor) {
+                case .failure(let refusal): return refusal.response
+                case .success(let destination): promotion = .beside(destination.id, after: after)
+                }
+            }
+            if case .failure(let refusal) = store.promoteCompanion(session.id, to: promotion) {
+                return ControlResponse(ok: false, error: refusal.message)
+            }
+            return ControlResponse(ok: true, result: ControlResult(id: session.id.uuidString))
         }
     }
 

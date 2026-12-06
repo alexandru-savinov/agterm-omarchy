@@ -55,22 +55,19 @@ final class PaneObserver {
         let records = panes.endUnownedScratches(records)
         let listed = Dictionary(records.map { ($0.name, $0) }) { first, _ in first }
         var missing: [(session: Session, identities: [UUID])] = []
-        var leaders: [UUID: Int32] = [:]
         // a page row has no daemon, so its absence from a listing never ends it
         for session in store.workspaces.flatMap(\.sessions) where !session.ended && session.content == .terminal {
             var gone: [UUID] = []
             for (identity, role) in panesOf(session) {
                 if let record = listed[ZmxSupport.daemonName(for: identity)] {
                     session.daemonBackedPanes.insert(identity)
-                    leaders[identity] = record.leaderPID
                     updateCwd(of: session, role: role, leader: record.leaderPID)
-                } else if !panes.started(identity, since: listedAt), !panes.restarting.contains(identity) {
+                } else if !panes.started(identity, since: listedAt), !panes.isRestarting(identity) {
                     gone.append(identity)
                 }
             }
             if !gone.isEmpty { missing.append((session, gone)) }
         }
-        panes.leaders = leaders
         for (session, gone) in missing { gone.forEach { session.daemonBackedPanes.remove($0) } }
         for (session, gone) in missing { settle(session, gone: gone) }
         settleScratches(listed, listedAt: listedAt)
@@ -131,7 +128,7 @@ final class PaneObserver {
     /// settleExited runs the exit transition of a pane whose daemon a confirmed kill ended. zmx writes no exit record
     /// for a killed daemon, so one is written here and the pane settles as if its shell had exited.
     func settleExited(_ session: Session, identity: UUID) {
-        FileManager.default.createFile(atPath: panes.exitRecord(identity), contents: nil)
+        _ = FileManager.default.createFile(atPath: panes.exitRecord(identity), contents: nil)
         session.daemonBackedPanes.remove(identity)
         settle(session, gone: [identity])
         onApplied?()
@@ -170,7 +167,7 @@ enum ProcCwd {
     /// foregroundGroup is field 8 of `/proc/<pid>/stat`, the terminal's foreground process group; the fields are
     /// counted after the command name's closing parenthesis, since the name itself may hold spaces.
     static func foregroundGroup(of pid: Int32) -> Int32? {
-        guard let stat = try? String(contentsOfFile: "/proc/\(pid)/stat", encoding: .utf8) else { return nil }
+        guard let stat = ProcFile.text(atPath: "/proc/\(pid)/stat") else { return nil }
         return parseForegroundGroup(stat)
     }
 
