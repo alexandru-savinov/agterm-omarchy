@@ -112,15 +112,14 @@ extension IntegrationService {
     }
 
     func piHooksStatus() -> IntegrationItemStatus {
-        let home = environment.homeDirectory.path
-        let base = environment.homeDirectory.appendingPathComponent(".pi/agent", isDirectory: true)
-        let path = URL(fileURLWithPath: AgentHooksInstall.piExtensionPath(home: home))
+        let base = environment.piAgentDirectory
+        let path = environment.piExtensionFile
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: base.path, isDirectory: &isDirectory),
               isDirectory.boolValue else {
             return IntegrationItemStatus(
                 kind: .piHooks, state: .unavailable, path: path.path,
-                detail: "No ~/.pi/agent directory was detected."
+                detail: "No Pi agent directory was detected at \(base.path)."
             )
         }
         guard let package = environment.resource(named: "agent-status") else {
@@ -145,13 +144,11 @@ extension IntegrationService {
             return IntegrationItemStatus(kind: .piHooks, state: .conflict, path: path.path,
                                          detail: "The Pi extension could not be read.")
         }
-        guard AgentHooksInstall.mayOverwritePiExtension(
-            fileExists: true, existingContents: existing
-        ) else {
+        guard LifecyclePlugin.isOwned(existing, bundled: bundled) else {
             return IntegrationItemStatus(kind: .piHooks, state: .conflict, path: path.path,
                                          detail: "A user-owned Pi extension already uses this path.")
         }
-        let state: IntegrationState = bundled == existing ? .installed : .updateAvailable
+        let state: IntegrationState = LifecyclePlugin.isCurrent(existing, bundled: bundled) ? .installed : .updateAvailable
         return IntegrationItemStatus(
             kind: .piHooks, state: state, path: path.path,
             detail: state == .installed
@@ -161,6 +158,15 @@ extension IntegrationService {
     }
 
     func opencodePluginStatus() -> IntegrationItemStatus {
+        if openCodeOptedOut {
+            let discovered = discoverOpenCodeSettingsProfile(probeVersion: false)
+            let candidates = AgentHooksInstall.OpenCode.Version.allCases.compactMap { version -> (URL, AgentHooksInstall.OpenCode.Version)? in
+                guard let base = version == .v1 ? legacyOpenCodeDirectory : discovered.configurationDirectory else { return nil }
+                let path = AgentHooksInstall.OpenCode.pluginPath(configurationDirectory: base.path, version: version)
+                return (URL(fileURLWithPath: path), version)
+            }
+            return checkedOpenCodePluginStatus(candidates: candidates, agentActivation: false)
+        }
         let detection = resolveOpenCode()
         guard let base = detection.configurationDirectory else {
             return IntegrationItemStatus(kind: .opencodePlugin, state: .unavailable, path: nil,
@@ -176,15 +182,123 @@ extension IntegrationService {
                 detail: "No OpenCode configuration directory was detected at \(base.path)."
             )
         }
+        guard let version else {
+            return IntegrationItemStatus(kind: .opencodePlugin, state: .notInstalled, path: base.path,
+                                         detail: "Choose OpenCode v1 or v2 when installing hooks, or skip its plugin.")
+        }
+        return checkedOpenCodePluginStatus(candidates: [(path: path, version: version)], agentActivation: false)
+    }
+
+    func activationOpenCodePluginStatus() -> IntegrationItemStatus {
+        let executable = openCodeActivationExecutable()
+        let plugin = activationOpenCodePluginState(executable: executable)
+        return IntegrationItemStatus(kind: plugin.kind, state: plugin.state, path: plugin.path, version: plugin.version,
+                                     detail: plugin.detail, agentInstalled: executable.binary != nil)
+    }
+
+    private func activationOpenCodePluginState(executable: OpenCodeExecutable) -> IntegrationItemStatus {
+        let candidates = openCodeActivationPluginPaths()
+        guard !openCodeOptedOut, candidates.contains(where: { IntegrationFilesystem.itemType($0.path) != nil }) else {
+            return checkedOpenCodePluginStatus(candidates: candidates, agentActivation: true)
+        }
+        // Use the same probe and profile selection as hook activation. Other majors' entrypoints can remain on disk.
+        let detection = resolveOpenCodeActivation(executable: executable)
+        if let conflict = detection.activationConflict {
+            return IntegrationItemStatus(kind: .opencodePlugin, state: .conflict,
+                                         path: detection.configurationDirectory?.path, detail: conflict)
+        }
+        if let unsupported = detection.unsupportedMajor {
+            return IntegrationItemStatus(kind: .opencodePlugin, state: .notInstalled,
+                                         detail: "OpenCode major version \(unsupported) is unsupported.")
+        }
+        guard let version = detection.version, let base = detection.configurationDirectory else {
+            return checkedOpenCodePluginStatus(candidates: candidates, agentActivation: true)
+        }
+        let path = AgentHooksInstall.OpenCode.pluginPath(configurationDirectory: base.path, version: version)
+        return checkedOpenCodePluginStatus(candidates: [(path: URL(fileURLWithPath: path), version: version)], agentActivation: true)
+    }
+
+    private func checkedOpenCodePluginStatus(
+        candidates: [(path: URL, version: AgentHooksInstall.OpenCode.Version)], agentActivation: Bool
+    ) -> IntegrationItemStatus {
+        var seen: Set<URL> = []
+        var owned: [IntegrationItemStatus] = []
+        var versions: [AgentHooksInstall.OpenCode.Version] = []
+        var issue: IntegrationItemStatus?
+        for (path, version) in candidates where IntegrationFilesystem.itemType(path) != nil {
+            // Profiles that alias the same directory share a copy.
+            let parent = IntegrationFilesystem.resolvedDirectoryTarget(path.deletingLastPathComponent())
+            let entry = parent.appendingPathComponent(path.lastPathComponent)
+            guard seen.insert(entry).inserted else { continue }
+            let status = openCodePluginFileStatus(at: path, version: version, activationEntry: agentActivation ? entry : nil)
+            if status.state == .installed || status.state == .updateAvailable {
+                owned.append(status)
+                versions.append(version)
+            } else if issue == nil, status.state != .notInstalled {
+                issue = status
+            }
+        }
+        if openCodeOptedOut {
+            if let issue {
+                return IntegrationItemStatus(kind: .opencodePlugin, state: issue.state, path: issue.path,
+                                             detail: "\(issue.detail) \(Self.openCodeOptOutDetail)")
+            }
+            guard !owned.isEmpty else {
+                return IntegrationItemStatus(kind: .opencodePlugin, state: .notInstalled, detail: Self.openCodeOptOutDetail)
+            }
+            let detail = "Managed OpenCode plugin files are present. Their compatibility with the current OpenCode major "
+                + "has not been verified. \(Self.openCodeOptOutDetail)"
+            return IntegrationItemStatus(kind: .opencodePlugin, state: .partial,
+                                         path: owned.compactMap(\.path).joined(separator: ", "), detail: detail)
+        }
+        if owned.count > 1 {
+            let detail = versions.allSatisfy { $0 == .v1 } ? Self.duplicateOpenCodeV1Detail
+                : "Multiple managed OpenCode plugin entrypoints were found. "
+                    + "Run agtermctl integration uninstall hooks --only opencode, then install again."
+            return IntegrationItemStatus(kind: .opencodePlugin, state: .conflict,
+                                         path: owned.compactMap(\.path).joined(separator: ", "), detail: detail)
+        }
+        if let issue { return issue }
+        guard let plugin = owned.first else {
+            return IntegrationItemStatus(kind: .opencodePlugin, state: .notInstalled,
+                                         detail: "OpenCode's agterm lifecycle plugin is not installed.")
+        }
+        let wrapper = openCodeWrapperStatus()
+        let state = wrapper.state == .installed ? plugin.state : wrapper.state
+        let detail = wrapper.state == .installed ? plugin.detail : wrapper.detail
+        return IntegrationItemStatus(kind: .opencodePlugin, state: state, path: plugin.path, detail: detail)
+    }
+
+    private func openCodeWrapperStatus() -> HookComponentStatus {
+        let name = AgentHooksInstall.wrapperName
+        let wrapper = environment.hooksDirectory.appendingPathComponent(name)
+        guard IntegrationFilesystem.itemType(wrapper) != nil else {
+            return HookComponentStatus(state: .partial, detail: "The required \(name) wrapper is missing at \(wrapper.path).")
+        }
+        guard let bundled = environment.resource(named: "agent-status")?.appendingPathComponent(name),
+              IntegrationFilesystem.isOwnedHookWrapper(wrapper, bundled: bundled) else {
+            return HookComponentStatus(state: .conflict, detail: "\(wrapper.path) does not match a shipped agterm wrapper.")
+        }
+        guard FileManager.default.isExecutableFile(atPath: wrapper.path) else {
+            return HookComponentStatus(state: .partial, detail: "The required wrapper at \(wrapper.path) needs executable permissions.")
+        }
+        guard let cli = hooksCommandLineTool() else {
+            return HookComponentStatus(state: .partial, detail: "A persistent agtermctl installation is required to repair \(wrapper.path).")
+        }
+        guard IntegrationFilesystem.hookWrapperMatches(wrapper, bundled: bundled, bakedCLI: cli.path) else {
+            return HookComponentStatus(state: .updateAvailable, detail: "The wrapper at \(wrapper.path) needs to be refreshed for \(cli.path).")
+        }
+        return HookComponentStatus(state: .installed, detail: "")
+    }
+
+    private func openCodePluginFileStatus(
+        at path: URL, version: AgentHooksInstall.OpenCode.Version, activationEntry: URL?
+    ) -> IntegrationItemStatus {
         guard let package = environment.resource(named: "agent-status") else {
             return IntegrationItemStatus(
                 kind: .opencodePlugin, state: .unavailable, path: path.path,
                 detail: "The bundled OpenCode plugin is unavailable."
             )
-        }
-        guard let version else {
-            return IntegrationItemStatus(kind: .opencodePlugin, state: .notInstalled, path: base.path,
-                                         detail: "Choose OpenCode v1 or v2 when installing hooks, or skip its plugin.")
         }
         let source = package.appendingPathComponent(AgentHooksInstall.OpenCode.relativePath(version: version))
         guard let bundled = try? String(contentsOf: source, encoding: .utf8),
@@ -194,31 +308,32 @@ extension IntegrationService {
                 detail: "The bundled OpenCode plugin is invalid."
             )
         }
-        let exists = IntegrationFilesystem.fingerprint(path).value != "missing"
-        guard exists else {
-            return IntegrationItemStatus(
-                kind: .opencodePlugin, state: .notInstalled, path: path.path,
-                detail: "OpenCode's agterm lifecycle plugin is not installed."
-            )
-        }
         let existing: String
         do {
-            existing = try IntegrationFilesystem.read(path) ?? ""
+            // CLI status opens the entry itself with O_NOFOLLOW. Settings reads the same target its installer updates.
+            let target = try activationEntry ?? hookPluginTarget(at: path)
+            let directory = try ProtectedIntegrationDirectory(target.deletingLastPathComponent())
+            guard let plugin = try directory.read(target.lastPathComponent) else {
+                return IntegrationItemStatus(kind: .opencodePlugin, state: .notInstalled, path: path.path,
+                                             detail: "OpenCode's agterm lifecycle plugin is not installed.")
+            }
+            guard let contents = String(data: plugin.data, encoding: .utf8) else {
+                throw CocoaError(.fileReadInapplicableStringEncoding)
+            }
+            existing = contents
         } catch {
             return IntegrationItemStatus(
                 kind: .opencodePlugin, state: .conflict, path: path.path,
                 detail: "The OpenCode plugin could not be read."
             )
         }
-        guard AgentHooksInstall.mayOverwriteOpenCodePlugin(
-            fileExists: true, existingContents: existing, version: version
-        ) else {
+        guard LifecyclePlugin.isOwned(existing, bundled: bundled) else {
             return IntegrationItemStatus(
                 kind: .opencodePlugin, state: .conflict, path: path.path,
                 detail: "A user-owned OpenCode plugin already uses this path."
             )
         }
-        let state: IntegrationState = bundled == existing ? .installed : .updateAvailable
+        let state: IntegrationState = LifecyclePlugin.isCurrent(existing, bundled: bundled) ? .installed : .updateAvailable
         return IntegrationItemStatus(
             kind: .opencodePlugin, state: state, path: path.path,
             detail: state == .installed
@@ -375,11 +490,11 @@ private extension IntegrationService {
             return HookComponentStatus(state: .notInstalled,
                                        detail: "Hook scripts are not installed at \(displayDestination.path).")
         }
-        guard IntegrationFilesystem.hookDirectoryIsManaged(source: source, destination: destination) else {
-            return HookComponentStatus(state: .conflict,
-                                       detail: "\(displayDestination.path) is not an agterm-managed directory.")
-        }
         let bakedCLI = hooksCLI.path
+        if let conflict = IntegrationFilesystem.hookAssetAliasConflict(destination: destination.path, paths: hookAssetPaths(hooksCLI: hooksCLI))
+            ?? IntegrationFilesystem.hookAssetContentConflict(source: source, destination: destination) {
+            return HookComponentStatus(state: .conflict, detail: conflict)
+        }
         if IntegrationFilesystem.directoryMatches(source: source, destination: destination,
                                                   bakedCLI: bakedCLI) {
             return HookComponentStatus(state: .installed,
@@ -465,11 +580,13 @@ private extension IntegrationService {
     }
 
     func claudeConfigurationStatus() -> IntegrationItemStatus {
-        let path = environment.homeDirectory.appendingPathComponent(".claude/settings.json")
+        let path = environment.claudeSettingsFile
         do {
             let existing = try IntegrationFilesystem.read(path)
-            let merge = try AgentHooksInstall.mergeClaudeSettings(existing: existing,
-                                                                   scriptDir: environment.hooksDirectory.path)
+            let merge = try AgentHooksInstall.mergeClaudeSettings(
+                existing: existing, scriptDir: environment.hooksDirectory.path,
+                recognizeGuardedLauncher: true
+            )
             if !merge.changed {
                 return IntegrationItemStatus(kind: .claudeHooks, state: .installed,
                                              path: path.path, detail: "Claude Code hooks are configured.")
@@ -490,9 +607,8 @@ private extension IntegrationService {
     }
 
     func codexConfigurationStatus() -> IntegrationItemStatus {
-        let base = environment.homeDirectory.appendingPathComponent(".codex", isDirectory: true)
-        let path = base.appendingPathComponent("config.toml")
-        guard FileManager.default.fileExists(atPath: base.path) else {
+        let path = environment.codexSettingsFile
+        guard FileManager.default.fileExists(atPath: path.deletingLastPathComponent().path) else {
             return IntegrationItemStatus(kind: .codexHooks, state: .unavailable, path: path.path,
                                          detail: "No ~/.codex directory was detected.")
         }
@@ -529,5 +645,96 @@ private extension IntegrationService {
             return IntegrationItemStatus(kind: .codexHooks, state: .conflict, path: path.path,
                                          detail: "config.toml could not be read.")
         }
+    }
+}
+
+extension IntegrationService {
+    /// Copilot CLI hooks: agterm's own file in the Copilot root's `hooks` directory, beside the shared scripts.
+    func copilotHooksStatus() -> IntegrationItemStatus {
+        let base = environment.copilotDirectory
+        let path = base.appendingPathComponent("hooks").appendingPathComponent(AgentHooksInstall.Copilot.fileName)
+        guard FileManager.default.fileExists(atPath: base.path) else {
+            return IntegrationItemStatus(kind: .copilotHooks, state: .unavailable, path: path.path,
+                                         detail: "No \(base.path) directory was detected.")
+        }
+        let configuration: IntegrationItemStatus
+        do {
+            let existing = try IntegrationFilesystem.read(path)
+            switch AgentHooksInstall.Copilot.mergeHooks(existing: existing, scriptDir: environment.hooksDirectory.path) {
+            case .unchanged:
+                configuration = IntegrationItemStatus(kind: .copilotHooks, state: .installed, path: path.path,
+                                                      detail: "Copilot CLI hooks are configured.")
+            case .merged:
+                configuration = IntegrationItemStatus(kind: .copilotHooks, state: existing == nil ? .notInstalled : .updateAvailable,
+                                                      path: path.path, detail: existing == nil
+                                                          ? "Copilot CLI hooks are not installed." : "Copilot CLI hooks can be updated.")
+            case .userOwned:
+                configuration = IntegrationItemStatus(kind: .copilotHooks, state: .conflict, path: path.path,
+                                                      detail: "The hooks file contains custom or edited hooks.")
+            case .unparseable:
+                configuration = IntegrationItemStatus(kind: .copilotHooks, state: .conflict, path: path.path,
+                                                      detail: "The hooks file is invalid JSON.")
+            }
+        } catch {
+            return IntegrationItemStatus(kind: .copilotHooks, state: .conflict, path: path.path,
+                                         detail: "The hooks file could not be read.")
+        }
+        return agentHookStatus(configuration: configuration)
+    }
+
+    /// Antigravity CLI hooks: the `agterm-status` named hook in `~/.gemini/config/hooks.json`.
+    func agyHooksStatus() -> IntegrationItemStatus {
+        let base = URL(fileURLWithPath: AgentHooksInstall.Agy.configDirectory(home: environment.homeDirectory.path), isDirectory: true)
+        let path = base.appendingPathComponent("hooks.json")
+        guard FileManager.default.fileExists(atPath: base.path) else {
+            return IntegrationItemStatus(kind: .agyHooks, state: .unavailable, path: path.path,
+                                         detail: "No ~/.gemini/config directory was detected.")
+        }
+        let configuration: IntegrationItemStatus
+        do {
+            let existing = try IntegrationFilesystem.read(path)
+            switch AgentHooksInstall.Agy.mergeHooks(existing: existing, scriptDir: environment.hooksDirectory.path) {
+            case .unchanged:
+                configuration = IntegrationItemStatus(kind: .agyHooks, state: .installed, path: path.path,
+                                                      detail: "Antigravity CLI hooks are configured.")
+            case .merged:
+                let ours = existing?.contains(AgentHooksInstall.Agy.wrapperName) == true
+                configuration = IntegrationItemStatus(kind: .agyHooks, state: ours ? .updateAvailable : .notInstalled,
+                                                      path: path.path, detail: ours
+                                                          ? "Antigravity CLI hooks can be updated." : "Antigravity CLI hooks are not installed.")
+            case .userOwned:
+                configuration = IntegrationItemStatus(kind: .agyHooks, state: .conflict, path: path.path,
+                                                      detail: "hooks.json has a custom \"agterm-status\" hook.")
+            case .unparseable:
+                configuration = IntegrationItemStatus(kind: .agyHooks, state: .conflict, path: path.path,
+                                                      detail: "hooks.json is invalid JSON.")
+            }
+        } catch {
+            return IntegrationItemStatus(kind: .agyHooks, state: .conflict, path: path.path,
+                                         detail: "hooks.json could not be read.")
+        }
+        return agentHookStatus(configuration: configuration)
+    }
+
+    /// An agent's configuration together with the shared scripts it runs.
+    private func agentHookStatus(configuration: IntegrationItemStatus) -> IntegrationItemStatus {
+        let assets = hookAssetsStatus()
+        let states = [configuration.state, assets.state]
+        let state: IntegrationState
+        if states.contains(.conflict) {
+            state = .conflict
+        } else if assets.state == .unavailable {
+            state = .unavailable
+        } else if states.allSatisfy({ $0 == .installed }) {
+            state = .installed
+        } else if states.allSatisfy({ $0 == .notInstalled }) {
+            state = .notInstalled
+        } else if states.allSatisfy({ [.installed, .updateAvailable].contains($0) }) {
+            state = .updateAvailable
+        } else {
+            state = .partial
+        }
+        return IntegrationItemStatus(kind: configuration.kind, state: state, path: configuration.path,
+                                     detail: "\(configuration.detail) \(assets.detail)")
     }
 }

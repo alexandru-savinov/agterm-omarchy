@@ -45,6 +45,8 @@ C-boundary concurrency before changing the bridge.
 - A decline of a feature request that a custom command covers explains the extension model with the request
   as the worked example: README's "bind X yourself", `site/docs.html#extend`, the agent skill, the cookbook.
   It also points "can you add X" requests to Discussions ▸ Ideas instead of issues.
+- Text a user reads (replies, docs, UI strings) names a sidebar entry a session or a companion;
+  `row` is the rules files' internal shorthand and never appears there.
 - Custom forks are not supported. An answer, recipe or decision is made for agterm itself and is never limited or
   adjusted for what a reporter's fork has or lacks. agterm-linux stays in view only as `agtermCore`'s downstream
   consumer (module boundaries below).
@@ -73,16 +75,19 @@ C-boundary concurrency before changing the bridge.
   `mkdir -p "$AGTERM_STATE_DIR/windows"` before launching to skip it: `FirstRunWelcome.hasPriorState`
   looks for `settings.json`, `workspaces.json`, or `windows` before the app writes anything.
   Leave the marker out only when the welcome itself is under test.
-- The control socket binds from the window scene's task, so a backgrounded `open -n -g` can leave the app
-  running with no socket until a window renders.
-  If the socket is still absent 10 s after launch, activate the instance; never leave a socket wait unbounded.
-  An activation by pid once left it unbound for 15 s more (2026-11-07); stopping it and relaunching without `-g`
-  bound the socket at once.
+- The control socket starts in the launch window's scene task; never leave a socket wait unbounded.
+  If the isolated socket still does not answer 10 s after launch, check whether a window rendered and the
+  socket path is right; comparing with a foreground launch tells a background-only failure apart.
+  `agtermApp.init` registers `ApplePersistenceIgnoreState` because AppKit saved state left by an unclean exit
+  otherwise suppresses that window, and with it the socket.
 - `agtermctl` never reads `AGTERM_SOCKET`; it resolves `--socket`, then `AGTERM_STATE_DIR`, then
   `~/Library/Application Support/agterm`. A shell inside the live terminal therefore defaults onto the
   live socket, and exporting a short `AGTERM_STATE_DIR` is what keeps inherited commands off it.
 - After launching an instance for manual testing, do not touch it. For an assisted experiment, announce
   every action. Ask before acting when unclear.
+- A check that needs another app in front when an open event reaches a Debug instance (a URL or a Finder
+  open) runs from a companion of this session in the live agterm, typed with `session type` and read with
+  `session text`, never handed to Eugene.
 - Put nontrivial work in an isolated worktree and remove it after merge. See the build section for artifact
   links and cleanup.
 - Comments and docs are liabilities kept short. Keep only non-obvious constraints, rejected alternatives,
@@ -102,11 +107,15 @@ C-boundary concurrency before changing the bridge.
 - Upstream macOS uses Xcodegen and Xcode 26. Linux CI and releases use the workflow-pinned Swift and
   SwiftLint versions through `mise`; repository scripts remain the source of truth.
 - Swift 6 `agtermCore` uses complete concurrency checking and has no Xcode/libghostty dependency.
-- `scripts/setup.sh` builds pinned libghostty with Homebrew `zig@0.17`, zmx with `zig@0.16`, and Xcode's
+- `scripts/setup.sh` builds pinned libghostty and zmx with Homebrew `zig@0.17` and uses Xcode's
   Metal Toolchain.
   It is idempotent after artifacts exist. zmx is the plain upstream pin plus `scripts/zmx-patches-macos/`,
   which keeps macOS on zmx v0.8.1 while Linux runs v1 with `scripts/zmx-patches/`; their READMEs say
   what each patch is for and how to regenerate one.
+  In an unpacked zmx tree inside another git checkout, `git apply` treats the tree as a subdirectory of
+  that checkout, so it can skip the entire series and still exit 0:
+  verify or regenerate the series outside the enclosing checkout.
+  `scripts/zmx-patches/check.py <zmx> [previous zmx]` checks Linux zmx protocol and upgrade behavior.
 - Commands:
   - `scripts/run.sh`: setup, generate, Debug build, launch.
   - `scripts/build.sh`: setup, generate, Release build.
@@ -126,6 +135,9 @@ C-boundary concurrency before changing the bridge.
 - The app build's Bundle helper executables phase runs `swift build` on `agtermCore/.build`, so any SwiftPM
   process holding that directory (a hung `swift test` included) stalls `xcodebuild` there with no output;
   check `ps` for one before reading a quiet build as compiling.
+- Every `xcodebuild` hosted run, `make test-app` or `-only-testing`, rewrites `agtermCore/Package.resolved`'s Sparkle
+  pin and hash. Revert it with `git checkout -- agtermCore/Package.resolved` before committing; it is never part of a
+  feature change.
 - An XCUITest or hosted test run that times out at runner init (`Timed out while enabling automation mode`)
   or waits with zero test cases started: see `.claude/rules/ui-tests.md` before retrying or restarting.
 - A TCC-gated tool run from a shell in the live terminal (`screencapture`, XCUITest) can be denied after a
@@ -136,7 +148,8 @@ C-boundary concurrency before changing the bridge.
 - After the helper binary is replaced, nehelper refuses Local Network for about 30 s while it rebuilds its
   UUID cache (`Caching 0 UUID(s)`, then `Caching 1 UUID(s) for com.umputun.agterm`); retry a failed LAN
   probe after that before treating it as a failure.
-- For maintainer work, ask before splitting a touched long file and do not raise limits reflexively.
+- For maintainer work, ask before splitting a touched long file, except in an autopilot run, which splits
+  it as needed and names the split in its report; never raise limits reflexively.
   Contributors need not refactor preexisting length; mention it without blocking or suggesting a limit bump.
 
 ## Worktrees and local builds
@@ -149,7 +162,7 @@ C-boundary concurrency before changing the bridge.
   untracked and disappear with worktree removal.
 - Symlink an artifact set only while the main checkout's matching stamp equals what the worktree's
   `setup.sh` would write for that set: `GHOSTTY_REV` and the digest of
-  `scripts/ghostty-patches/*.patch` for ghostty, and `ZMX_REV`, `ZMX_TARGET` and the
+  `scripts/ghostty-patches/*.patch` for ghostty, and `ZMX_REV`, `ZMX_TARGET` and the Zig line and the
   digest of `scripts/zmx-patches-macos/*.patch` and its `ghostty/*.patch` for zmx, so a target
   or a patch change invalidates a set whose revision still matches. When either differs, remove that
   set's artifact and stamp links before setup runs and let it build locally. `setup.sh` writes stamps
@@ -174,6 +187,9 @@ C-boundary concurrency before changing the bridge.
 - Debug Swift code lives in `agterm.debug.dylib`; inspect it or object files, not the stub executable.
 - For throwaway launch-time probes, append to a temp file. `NSLog` from `open -n` is unreliable; production
   logging uses `os.Logger`.
+- An instance whose control socket is bound never enters App Nap: `ControlServer` holds a
+  `userInitiatedAllowingIdleSystemSleep` activity for exactly that time (`control-api.md`).
+  An instance not serving its socket (refused, or its bind failed) can still nap, about 70 to 95 s after it is hidden.
 - `scripts/run.sh` activates an existing instance instead of loading a rebuild. Use a distinct isolated
   launch for current code.
 - Stop an isolated Live-mode Debug instance and its daemons before rebuilding the same DerivedData.
@@ -253,8 +269,8 @@ C-boundary concurrency before changing the bridge.
   It sat at `4dcb09ada` (2026-04-30) from June while later builds blanked scrollback on a font-size
   increase; upstream fixed that and the case was re-verified by hand before the bump. Re-test the
   font-increase case when moving it, and check `minimum_zig_version` in `build.zig.zon` against
-  `GHOSTTY_ZIG_FORMULA`. zmx has its own `ZMX_ZIG_FORMULA`, so a ghostty compiler jump leaves zmx's
-  stamp and caches valid.
+  `ZIG_FORMULA`, which zmx shares: the compiler is part of zmx's stamp and cache keys, so a jump
+  rebuilds zmx too.
 - `.ghostty-build-stamp` records the revision and patch digest the staged artifacts came from
   and is what decides a rebuild.
   Presence alone would serve an xcframework built from a different rev silently, so a `GHOSTTY_REV`
@@ -305,8 +321,8 @@ C-boundary concurrency before changing the bridge.
   every detached app daemon in the state directory. Semantic deletion kills the named daemon, while app and
   reopenable-window close only end attach clients. Keep reap, semantic kill, and leader refresh synchronous:
   launch ordering, termination finalization, and same-call tree foreground depend on their completion.
-- Live fallback capture and replay are paired across two boundaries. Clean-exit capture reads zmx-backed panes
-  from one fresh resolver snapshot under the exit deadline. A restored factory consumes the pending argv only
+- Live fallback capture and replay are paired across two boundaries. Clean-exit capture reads each zmx-backed
+  pane from the kernel under the exit deadline, never from `zmx list`. A restored factory consumes the pending argv only
   after `.wrapped` is established, then passes it to zmx as a create-only attach payload. A surviving daemon
   ignores it; a missing daemon runs it. Never add an app-side daemon preflight or consume on fallback.
 
@@ -366,9 +382,10 @@ C-boundary concurrency before changing the bridge.
 - Browsers cache `style.css` for 4 hours, so a page change that depends on a `style.css` change bumps the
   `?v=` on its `<link>` in every page, or cached visitors get new HTML with old CSS.
 - Hero images must match the fixed `1187 / 696` ratio, about 1.70:1; capture dense dashboards at that
-  ratio before WebP conversion; existing shots are 2374x1392. Dashboard images may floor near 200k versus
-  85-172k for single-window shots. Crossfade duration is slides times 5 seconds, delays advance by
-  5 seconds, and the opaque keyframe plateau is about `1/slides`.
+  ratio before WebP conversion; existing shots are 2374x1392. Dense shots (dashboard, agent pair) run
+  230-305k at WebP quality 70, single-window shots 90-205k at 82.
+  The index page's `#shots` grid is the one ordered list of full-window shots: its script pages the grid
+  and rotates the hero through the same figures, so a shot is added or reordered there alone.
 - Auto-fit feature grids can strand orphan cards. Use a fixed column count, explicit spans, and narrow
   media fallbacks as in `.surfaces-grid`.
 - Demo and screenshot staging shows two or three agent statuses at most, and never notification badges
@@ -377,6 +394,12 @@ C-boundary concurrency before changing the bridge.
   on agterm itself with nothing private in it. A feature that serves agents is shown with real agents on agterm,
   other sessions with made-up output; never another project's content, private folder or host names.
   Start codex with `--no-daemon`: a bare `codex` runs its hooks in the background service, which reports no status.
+- Site and README shots are staged by `agtermUITests/ScreenshotUITests` and captured with
+  `scripts/screenshots.sh [method...]` into `build/screenshots`; the script sets
+  `TEST_RUNNER_AGTERM_SCREENSHOTS=1`, without which the suite skips, and takes over the screen and
+  keyboard. Retake a shot by rerunning its scene.
+  A WKWebView's AX frame can span the whole document, so a scene positions its target relative to
+  `app.windows.firstMatch.frame`; a scroll loop bounded by the web view's own frame can scroll past it.
 
 ## Path-scoped rules
 

@@ -99,6 +99,7 @@ extension AppController {
         try? linuxSettingsStore().save(settings)
     }
     func setConfirmCloseSession(_ enabled: Bool) { persist(\.confirmCloseSession, enabled ? true : nil) }
+    func setConfirmQuit(_ enabled: Bool) { persist(\.confirmQuit, enabled ? nil : false) }
     func setCloseGraceUndo(_ enabled: Bool) { persist(\.closeGraceUndoEnabled, enabled ? nil : false) }
     func setNotificationsEnabled(_ enabled: Bool) { persist(\.notificationsEnabled, enabled ? nil : false) }
 
@@ -212,7 +213,7 @@ extension AppController {
     }
 
     func setFontSize(_ value: Double) {
-        persist(\.fontSize, value == 13 ? nil : value)
+        persist(\.fontSize, value)
         reloadConfig()
         library.resetSessionFontSizesAllWindows()
     }
@@ -254,7 +255,7 @@ extension AppController {
         }
         saveThemeSettings(settings, explicitAgtermTheme: !automatic)
         applySettings(settings)
-        if automatic && wasFollowingAppearance { rebuildSettings(page: .appearance) }
+        if automatic && wasFollowingAppearance && settingsDialog != nil { rebuildSettings(page: .appearance) }
     }
 
     func setAlternateThemeAtIndex(_ index: Int) {
@@ -332,6 +333,13 @@ extension AppController {
         let strength = Int(value)
         persist(\.sidebarBackgroundShift,
                 strength == AppSettings.defaultSidebarBackgroundShift ? nil : strength)
+        for controller in gWindows.values { controller.applySidebarThemeColor() }
+    }
+
+    func setCornerStyleAtIndex(_ index: Int) {
+        let styles = CornerStyle.allCases
+        guard styles.indices.contains(index) else { return }
+        persist(\.cornerStyle, styles[index] == .rounded ? nil : styles[index].rawValue)
         for controller in gWindows.values { controller.applySidebarThemeColor() }
     }
 
@@ -462,6 +470,7 @@ extension AppController {
         settings.sidebarBackgroundShift = nil
         settings.sidebarFontSize = nil
         settings.sidebarDensity = nil
+        settings.cornerStyle = nil
         settings.interfaceFontSize = nil
         settings.inactivePaneMuteStrength = nil
         settings.quickTerminalSizePercent = nil

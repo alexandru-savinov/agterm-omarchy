@@ -3,8 +3,8 @@ import Darwin
 import Foundation
 import os
 
-/// Maps a wrapped pane's stable zmx name to the daemon-side pty foreground process group. One bounded
-/// `zmx list` refresh populates every pane; per-pane lookups are a cached name lookup plus one sysctl.
+/// Maps a wrapped pane's stable zmx name to the daemon-side pty foreground process group. One leader scan
+/// (`ZmxClient.sessionLeaderPIDs`) populates every pane; per-pane lookups are a cached name lookup plus one sysctl.
 @MainActor
 final class ZmxForegroundResolver {
     enum LeaderProbe: Equatable {
@@ -13,19 +13,8 @@ final class ZmxForegroundResolver {
         case dead
     }
 
-    typealias LeaderProvider = (TimeInterval?) -> [String: pid_t]?
+    typealias LeaderProvider = () -> [String: pid_t]?
     typealias Probe = (pid_t) -> LeaderProbe
-
-    struct Snapshot {
-        let leaders: [String: pid_t]
-        let leaderProbe: Probe
-
-        func foregroundPID(sessionName: String) -> pid_t? {
-            guard let leader = leaders[sessionName] else { return nil }
-            guard case .foreground(let pid) = leaderProbe(leader) else { return nil }
-            return pid
-        }
-    }
 
     private static let logger = Logger(subsystem: "com.umputun.agterm", category: "ZmxForeground")
     private let leaderProvider: LeaderProvider
@@ -43,15 +32,11 @@ final class ZmxForegroundResolver {
     }
 
     func refreshIfNeeded(now: Date = Date()) {
-        guard refreshGate.shouldRefresh(now: now), let refreshed = leaderProvider(nil) else { return }
+        guard refreshGate.shouldRefresh(now: now), let refreshed = leaderProvider() else { return }
         leaders = refreshed
     }
 
-    func freshSnapshot(timeout: TimeInterval) -> Snapshot? {
-        leaderProvider(timeout).map { Snapshot(leaders: $0, leaderProbe: leaderProbe) }
-    }
-
-    /// A nil snapshot means the listing failed, and stale leaders are dropped rather than kept so no pane
+    /// A nil snapshot means the leader scan failed, and stale leaders are dropped rather than kept so no pane
     /// reports a foreground from a daemon that may be gone. Accepting either counts as a refresh.
     func acceptLeaderSnapshot(_ snapshot: [String: pid_t]?) {
         leaders = snapshot ?? [:]
@@ -59,7 +44,7 @@ final class ZmxForegroundResolver {
         _ = refreshGate.shouldRefresh(now: Date())
     }
 
-    /// cachedLeader is the leader pid the last listing reported for `sessionName`, nil when it reported none.
+    /// cachedLeader is the leader pid the last scan found for `sessionName`, nil when it found none.
     func cachedLeader(sessionName: String) -> pid_t? { leaders[sessionName] }
 
     func foregroundPID(sessionName: String) -> pid_t? {

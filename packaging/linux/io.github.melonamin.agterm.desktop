@@ -4,7 +4,8 @@ Version=1.0
 Name=agterm
 GenericName=Terminal
 Comment=Native terminal with a workspace → session sidebar, on libghostty
-Exec=agterm-linux
+Exec=agterm-linux %U
+MimeType=x-scheme-handler/agterm;
 Actions=NewSession;NewWindow;QuickTerminal;Dashboard;RecentSessions;Attention;
 Icon=io.github.melonamin.agterm
 Terminal=false
@@ -12,6 +13,10 @@ Categories=System;TerminalEmulator;
 Keywords=shell;command;ghostty;
 StartupNotify=true
 StartupWMClass=io.github.melonamin.agterm
+X-TerminalArgExec=-e
+X-TerminalArgDir=--working-directory=
+X-TerminalArgTitle=--title=
+X-TerminalArgAppId=--app-id=
 
 [Desktop Action NewSession]
 Name=New Session

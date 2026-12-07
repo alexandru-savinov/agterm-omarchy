@@ -141,6 +141,17 @@ final class CustomCommandRunnerTests: XCTestCase {
         XCTAssertEqual(scratchContext.paneID, scratch.uuidString)
     }
 
+    func testATopLevelSessionNamesNoWorkspaceButKeepsTheRootsID() throws {
+        let fixture = try fixture()
+        let root = try XCTUnwrap(fixture.store.rootWorkspace).id
+        let session = try XCTUnwrap(fixture.store.addSession(toWorkspace: root, cwd: "/tmp"))
+
+        let context = fixture.runner.context(for: session, in: fixture.store, selectionSurface: nil, pane: .left)
+
+        XCTAssertEqual(context.workspaceName, "")
+        XCTAssertEqual(context.workspaceID, root.uuidString)
+    }
+
     func testAScratchCommandOnAnAttachedSessionNamesTheLocalScratchShell() throws {
         let fixture = try fixture()
         let workspace = try XCTUnwrap(fixture.store.workspaces.first?.id)
@@ -323,8 +334,10 @@ final class CustomCommandRunnerTests: XCTestCase {
 
     func testFunctionKeyReleaseSurvivesLeaderTimeout() throws {
         let fix = try fixture(keymap: "map f5>x toggle_sidebar\n")
+        let before = Date()
         XCTAssertTrue(fix.runner.handleKeyEvent(functionKey(), in: window))
-        RunLoop.current.run(until: Date().addingTimeInterval(1.7))
+        try assertLeaderTimer(of: fix.runner, firesAfter: 1.5, scheduledWithin: before...Date())
+        waitForLeaderTimer(of: fix.runner)
         XCTAssertTrue(fix.runner.handleKeyEvent(functionKey(repeating: true), in: window))
         XCTAssertFalse(fix.runner.handleKeyEvent(keyDown("x", keyCode: 7, mods: []), in: window))
         XCTAssertEqual(fix.store.sidebarVisible, fix.sidebarBefore)
@@ -334,6 +347,22 @@ final class CustomCommandRunnerTests: XCTestCase {
     private var leader: NSEvent { keyDown("a", keyCode: 0, mods: [.control]) }
     private var sidebarTail: NSEvent { keyDown("s", keyCode: 1, mods: []) }
     private var tailUp: NSEvent { keyDown("s", keyCode: 1, mods: [], type: .keyUp) }
+
+    private func assertLeaderTimer(of runner: CustomCommandRunner, firesAfter interval: TimeInterval,
+                                   scheduledWithin span: ClosedRange<Date>,
+                                   file: StaticString = #filePath, line: UInt = #line) throws {
+        let fire = try XCTUnwrap(runner.leaderTimer, "no timeout is running", file: file, line: line).fireDate
+        XCTAssertGreaterThanOrEqual(fire.timeIntervalSince(span.lowerBound), interval - 0.01, file: file, line: line)
+        XCTAssertLessThanOrEqual(fire.timeIntervalSince(span.upperBound), interval + 0.01, file: file, line: line)
+    }
+
+    private func waitForLeaderTimer(of runner: CustomCommandRunner, file: StaticString = #filePath, line: UInt = #line) {
+        let deadline = Date().addingTimeInterval(5)
+        while runner.leaderTimer != nil, Date() < deadline {
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+        }
+        XCTAssertNil(runner.leaderTimer, "the timeout never fired", file: file, line: line)
+    }
 
     func testBuiltinSequenceAlternativeRunsTheActionAndIsConsumed() throws {
         let fix = try fixture()
@@ -357,8 +386,10 @@ final class CustomCommandRunnerTests: XCTestCase {
 
         XCTAssertTrue(fix.runner.handleKeyDown(leader, in: window))
         XCTAssertTrue(fix.runner.handleKeyDown(sidebarTail, in: window))
+        let released = Date()
         _ = fix.runner.handleKeyEvent(tailUp, in: window)
-        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.7))
+        try assertLeaderTimer(of: fix.runner, firesAfter: 0.5, scheduledWithin: released...Date())
+        waitForLeaderTimer(of: fix.runner)
         XCTAssertFalse(fix.runner.handleKeyDown(sidebarTail, in: window), "the window times out after release")
         XCTAssertEqual(fix.store.sidebarVisible, !fix.sidebarBefore)
     }
@@ -391,8 +422,10 @@ final class CustomCommandRunnerTests: XCTestCase {
         XCTAssertTrue(fix.runner.handleKeyEvent(heldTail, in: window))
         XCTAssertEqual(fix.store.sidebarVisible, fix.sidebarBefore, "the first autorepeat after the key-repeat delay fires")
 
+        let released = Date()
         XCTAssertTrue(fix.runner.handleKeyEvent(tailUp, in: window))
-        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.7))
+        try assertLeaderTimer(of: fix.runner, firesAfter: 0.5, scheduledWithin: released...Date())
+        waitForLeaderTimer(of: fix.runner)
         XCTAssertFalse(fix.runner.handleKeyEvent(sidebarTail, in: window), "release starts the timeout")
     }
 
@@ -401,10 +434,11 @@ final class CustomCommandRunnerTests: XCTestCase {
 
         XCTAssertTrue(fix.runner.handleKeyEvent(leader, in: window))
         XCTAssertTrue(fix.runner.handleKeyEvent(sidebarTail, in: window))
+        let pressed = Date()
         XCTAssertTrue(fix.runner.handleKeyEvent(leader, in: window))
         XCTAssertTrue(fix.runner.handleKeyEvent(tailUp, in: window))
-        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.7))
-        XCTAssertTrue(fix.runner.handleKeyEvent(sidebarTail, in: window), "the leader is still armed past repeatTimeout")
+        try assertLeaderTimer(of: fix.runner, firesAfter: 1.5, scheduledWithin: pressed...Date())
+        XCTAssertTrue(fix.runner.handleKeyEvent(sidebarTail, in: window), "the leader stays armed on its own timeout")
         XCTAssertEqual(fix.store.sidebarVisible, fix.sidebarBefore)
     }
 
@@ -748,6 +782,114 @@ final class CustomCommandRunnerTests: XCTestCase {
         while Date() < deadline, !body() {
             RunLoop.current.run(until: Date().addingTimeInterval(0.01))
         }
+    }
+
+    private func openerRule(_ shell: String, errorHud: Bool = false) -> FileOpener {
+        FileOpener(selectors: [.extension("md")],
+                   command: CustomCommand(name: "*.md", command: shell, shortcut: "", errorHud: errorHud), line: 1)
+    }
+
+    private func openerEvents() -> [ControlEvent] {
+        guard let run = library.readEvents(ControlEventReadOptions(cursor: nil, kinds: nil, limit: 1)).result?.events?.run else { return [] }
+        let read = ControlEventReadOptions(cursor: ControlEventCursor(run: run, after: 0), kinds: [.openerRun], limit: 1000)
+        return library.readEvents(read).result?.events?.items ?? []
+    }
+
+    func testAnOpenRuleRunsItsTextVerbatimFromHomeWithTheClickedPaneInItsEnvironment() throws {
+        let fix = try failureFixture(HudRecorder())
+        let primary = GhosttySurfaceView(workingDirectory: NSTemporaryDirectory(), command: "/bin/cat")
+        let split = GhosttySurfaceView(workingDirectory: NSTemporaryDirectory(), command: "/bin/cat")
+        primary.session = fix.session
+        split.session = fix.session
+        fix.session.surface = primary
+        fix.session.splitSurface = split
+        let out = stateDir.appendingPathComponent("opener-\(UUID().uuidString).txt")
+        let rule = openerRule(#"printf '%s|%s|%s|%s|{AGT_SESSION_NAME}' "$AGT_PATH" "$AGT_PANE" "$AGT_SESSION_ID" "$PWD" > "# + out.path)
+
+        XCTAssertNil(fix.runner.runOpener(rule, path: "/tmp/a b.md", surface: split))
+        wait { FileManager.default.fileExists(atPath: out.path) && ((try? String(contentsOf: out, encoding: .utf8)) ?? "").hasSuffix("}") }
+
+        let written = try String(contentsOf: out, encoding: .utf8)
+        XCTAssertEqual(written, "/tmp/a b.md|right|\(fix.session.id.uuidString)|\(NSHomeDirectory())|{AGT_SESSION_NAME}")
+        let event = try XCTUnwrap(openerEvents().last)
+        XCTAssertEqual(event.session, fix.session.id.uuidString)
+        XCTAssertEqual(event.payload.path, "/tmp/a b.md")
+        XCTAssertEqual(event.payload.selector, "*.md")
+        XCTAssertEqual(event.payload.pane, "right")
+        XCTAssertNil(event.payload.host)
+    }
+
+    func testAnOpenRuleOnACopyFromAnotherHostNamesThatHostOnItsEvent() throws {
+        let fix = try failureFixture(HudRecorder())
+        let pane = GhosttySurfaceView(workingDirectory: NSTemporaryDirectory(), command: "/bin/cat")
+        pane.session = fix.session
+        fix.session.surface = pane
+
+        XCTAssertNil(fix.runner.runOpener(openerRule(":"), path: "/tmp/copy/notes.md", surface: pane, host: "buildbox"))
+
+        let event = try XCTUnwrap(openerEvents().last)
+        XCTAssertEqual(event.payload.path, "/tmp/copy/notes.md")
+        XCTAssertEqual(event.payload.host, "buildbox")
+    }
+
+    func testAScratchClickRunsWithTheScratchContext() throws {
+        let fix = try failureFixture(HudRecorder())
+        let scratch = GhosttySurfaceView(workingDirectory: NSTemporaryDirectory(), command: "/bin/cat")
+        scratch.focusSession = fix.session
+        fix.session.scratchSurface = scratch
+        let out = stateDir.appendingPathComponent("opener-scratch-\(UUID().uuidString).txt")
+
+        XCTAssertNil(fix.runner.runOpener(openerRule(#"printf '%s' "$AGT_PANE" > "# + out.path), path: "/tmp/a.md",
+                                          surface: scratch))
+        wait { ((try? String(contentsOf: out, encoding: .utf8)) ?? "") == "scratch" }
+
+        XCTAssertEqual(try String(contentsOf: out, encoding: .utf8), "scratch")
+    }
+
+    func testAMissingRendererReportsThroughTheCommandFailurePath() throws {
+        let recorder = HudRecorder()
+        let fix = try failureFixture(recorder)
+        let pane = GhosttySurfaceView(workingDirectory: NSTemporaryDirectory(), command: "/bin/cat")
+        pane.session = fix.session
+        fix.session.surface = pane
+
+        XCTAssertNil(fix.runner.runOpener(openerRule("/nonexistent/agterm-renderer \"$AGT_PATH\"", errorHud: true),
+                                          path: "/tmp/a.md", surface: pane))
+        wait { !recorder.posts.isEmpty }
+
+        XCTAssertEqual(recorder.posts.map(\.message), ["*.md: exit 127"])
+        XCTAssertEqual(recorder.posts.first?.session, fix.session.id.uuidString)
+    }
+
+    func testARuleForAClickedPaneNoSessionHoldsRunsNothing() throws {
+        let fix = try failureFixture(HudRecorder())
+        let quick = GhosttySurfaceView(workingDirectory: NSTemporaryDirectory(), command: "/bin/cat")
+        let out = stateDir.appendingPathComponent("opener-none-\(UUID().uuidString).txt")
+
+        XCTAssertEqual(fix.runner.runOpener(openerRule(": > " + out.path), path: "/tmp/a.md", surface: quick),
+                       "the clicked pane is gone")
+        RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: out.path))
+        XCTAssertTrue(openerEvents().isEmpty)
+    }
+
+    // a closed split's view keeps its weak session pointer, which once launched it with the primary's context
+    func testAClickFromAClosedSplitStillRetainedRunsNothing() throws {
+        let fix = try failureFixture(HudRecorder())
+        let primary = GhosttySurfaceView(workingDirectory: NSTemporaryDirectory(), command: "/bin/cat")
+        let closed = GhosttySurfaceView(workingDirectory: NSTemporaryDirectory(), command: "/bin/cat")
+        primary.session = fix.session
+        closed.session = fix.session
+        fix.session.surface = primary
+        let out = stateDir.appendingPathComponent("opener-closed-\(UUID().uuidString).txt")
+
+        XCTAssertEqual(fix.runner.runOpener(openerRule(": > " + out.path), path: "/tmp/a.md", surface: closed),
+                       "the clicked pane is gone")
+        RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: out.path))
+        XCTAssertTrue(openerEvents().isEmpty)
     }
 
     func testAFailedCommandPostsThePanelWithItsLastStderrLine() throws {

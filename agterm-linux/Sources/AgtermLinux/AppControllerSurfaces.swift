@@ -84,8 +84,9 @@ extension AppController {
         if let title = GhosttyApp.shared.staticTitle { surf.applyTitle(title) }
         surfaces[s.id] = surf
         installPaneExitHandler(surf, sessionID: s.id)
-        let paneHost = OpaquePointer(gtk_overlay_new())
+        let paneHost = OpaquePointer(gtk_overlay_new())!
         gtk_overlay_set_child(paneHost, W(surf.rootWidget))
+        LinuxPaneCard.install(on: paneHost)
         primaryPaneHosts[s.id] = paneHost
         gtk_paned_set_start_child(paned, W(paneHost))
         "main".withCString { _ = gtk_stack_add_named(stack, W(paned), $0) }
@@ -110,6 +111,7 @@ extension AppController {
         if s.scratchActive {
             if scratchSurfaces[s.id] == nil {
                 let sc = makeScratchSurface(s)
+                LinuxPaneCard.install(on: sc.rootWidget)
                 s.scratchSurface = sc
                 scratchSurfaces[s.id] = sc
                 "scratch".withCString { _ = gtk_stack_add_named(stack, W(sc.rootWidget), $0) }
@@ -296,7 +298,7 @@ extension AppController {
         return LinuxForegroundCapture.capture(
             sessions: owned.map(\.session), preserveUnconsumedPending: preserveUnconsumedPending,
             panes: { (owners[$0.id]?.surfaces[$0.id], owners[$0.id]?.splitSurfaces[$0.id]) },
-            snapshot: { gZmxForegroundResolver?.freshSnapshot(timeout: LinuxZmxClient.captureInvocationTimeout) },
+            snapshot: { gZmxForegroundResolver?.captureSnapshot() },
             read: { surface, snapshot in surface.foregroundCommand(zmxSnapshot: snapshot) })
     }
 
@@ -369,6 +371,7 @@ extension AppController {
         guard let id = store.selectedSessionID else { return }
         let path = ConfigPaths.keymapPath(configDirectory: configDirectory()).path
         store.openOverlay(id, command: ConfigPaths.editorCommand(forPath: path), sizePercent: 95)
+        store.revealSessionOverlay(id)
         reconcile()
     }
 
@@ -376,6 +379,7 @@ extension AppController {
         guard let id = store.selectedSessionID else { return }
         let path = ConfigPaths.hooksPath(configDirectory: configDirectory()).path
         store.openOverlay(id, command: ConfigPaths.editorCommand(forPath: path), sizePercent: 95)
+        store.revealSessionOverlay(id)
         reconcile()
     }
 
@@ -383,6 +387,7 @@ extension AppController {
         guard let id = store.selectedSessionID else { return }
         let path = ConfigPaths.ghosttyConfigPath(configDirectory: configDirectory()).path
         store.openOverlay(id, command: ConfigPaths.editorCommand(forPath: path), sizePercent: 95)
+        store.revealSessionOverlay(id)
         reconcile()
     }
 
@@ -409,8 +414,9 @@ extension AppController {
             if let title = GhosttyApp.shared.staticTitle { split.applyTitle(title) }
             splitSurfaces[s.id] = split
             installPaneExitHandler(split, sessionID: s.id)
-            let paneHost = OpaquePointer(gtk_overlay_new())
+            let paneHost = OpaquePointer(gtk_overlay_new())!
             gtk_overlay_set_child(paneHost, W(split.rootWidget))
+            LinuxPaneCard.install(on: paneHost)
             splitPaneHosts[s.id] = paneHost
         }
         if let split = splitSurfaces[s.id] {
@@ -861,7 +867,7 @@ extension AppController {
         if let id = store.selectedSessionID, let p = sessionProgress[id] {
             title = (p < 0 ? "⋯ " : "\(p)% ") + title
         }
-        title.withCString { gtk_window_set_title(WIN(window), $0) }
+        (launcherTitle ?? title).withCString { gtk_window_set_title(WIN(window), $0) }
         if let titleWidget {
             let hidden = settings.resolvedHiddenInterfaceElements
             let active = store.activeSession

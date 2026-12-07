@@ -20,7 +20,7 @@ let gdkEnvironment = LinuxGdkPolicy.PreLaunchEnvironment(
 
 @main
 struct AgtermApp {
-    static func main() {
+    @MainActor static func main() {
         // GDK parses these once, while GTK initializes, and ignores them afterwards — so this block stays
         // the FIRST thing `main()` does, and any future GTK-init call (an `adw_init()`, say) goes BELOW
         // it. Anything that opens a display above here turns the assignment into a silent no-op. The two
@@ -32,15 +32,21 @@ struct AgtermApp {
             FileHandle.standardError.write(Data((line + "\n").utf8))
         }
         LauncherChildEnvironment.sanitizeCurrentProcess()
+        g_set_application_name("agterm")
         #if DEBUG
         if let state = DebugStateDirectory.adopted(environment: ProcessInfo.processInfo.environment,
                                                     liveDirectory: PersistenceStore.defaultDirectory) {
             setenv(DebugStateDirectory.environmentKey, state, 1)
         }
         #endif
+        if case .terminal(let launch) = LinuxApplicationInvocation.parse(arguments: Array(CommandLine.arguments.dropFirst())),
+           launch.isEphemeral {
+            exit(runEphemeralTerminal(launch))
+        }
         // Both resource environment writes and libghostty's locale setup must finish before GTK
         // starts worker threads that read the process environment.
         GhosttyApp.shared.initializeRuntime()
+        LinuxLaunchTrace.mark("runtime ready")
         // AGTERM_APP_ID overrides the GApplication id so a dev/test instance registers separately on
         // the session bus and runs ALONGSIDE a deployed one (the Linux analogue of the macOS .debug
         // bundle id) instead of forwarding its launch to the running instance.
@@ -54,6 +60,7 @@ struct AgtermApp {
         connect(app, "open", unsafeBitCast(onOpen, to: GCallback.self), nil)
         connect(app, "command-line", unsafeBitCast(onCommandLine, to: GCallback.self), nil)
         connect(app, "shutdown", unsafeBitCast(onShutdown, to: GCallback.self), nil)
+        LinuxLaunchTrace.mark("entering application main loop")
         let status = g_application_run(GAPP(app), CommandLine.argc, CommandLine.unsafeArgv)
         exit(status)
     }
@@ -98,6 +105,18 @@ private let onCommandLine: @MainActor @convention(c) (OpaquePointer?, OpaquePoin
         }
     case .desktopAction(let action):
         dispatchDesktopAction(action, app: app)
+    case .terminal(let launch):
+        // Command and custom-ID launches are intercepted locally before GApplication registration.
+        guard !launch.isEphemeral else { return 2 }
+        let callerCwd = g_application_command_line_get_cwd(cmd).map { String(cString: $0) }
+        let directory = launch.workingDirectory(callerCwd: callerCwd, fallback: ConfigPaths.defaultNewSessionCwd())
+        if gLibrary == nil {
+            activateApplication(app, terminal: (directory, launch.title))
+        } else {
+            let id = gLibrary.newWindow().id
+            prepareLauncherSession(in: id, directory: directory)
+            openWindow(id, launcherTitle: launch.title)
+        }
     case .invalid(let message):
         (message + "\n").withCString { g_application_command_line_printerr_literal(cmd, $0) }
         return 2
@@ -155,7 +174,16 @@ private let onOpen: @MainActor @convention(c) (OpaquePointer?, UnsafeMutablePoin
         guard let files, nFiles > 0,
               let id = gLibrary.frontmostWindowID ?? gLibrary.windows.first?.id,
               let ctl = gWindows[id] else { return }
+        var linkedSession: UUID?
         for i in 0..<Int(nFiles) {
+            if let file = files[i], let raw = g_file_get_uri(file) {
+                let uri = String(cString: raw)
+                g_free(raw)
+                if uri.lowercased().hasPrefix("agterm:") {
+                    if let session = LinkPolicy.sessionLink(uri) { linkedSession = session }
+                    continue
+                }
+            }
             guard let f = files[i], let cpath = g_file_get_path(f) else { continue }
             let path = String(cString: cpath); g_free(cpath)
             var isDir: ObjCBool = false
@@ -164,6 +192,7 @@ private let onOpen: @MainActor @convention(c) (OpaquePointer?, UnsafeMutablePoin
             ctl.createSessionInDirectory(cwd)
         }
         gtk_window_present(WIN(ctl.windowPointer))
+        if let linkedSession { LinuxSessionLinkHandoff.queue(linkedSession) }
     }
 }
 
@@ -173,7 +202,7 @@ private let onOpen: @MainActor @convention(c) (OpaquePointer?, UnsafeMutablePoin
 /// Shared by `activate`+`open`.
 @MainActor var gStateDirectoryLock: StateDirectoryLock?
 
-@MainActor func activateApplication(_ app: OpaquePointer?) {
+@MainActor func activateApplication(_ app: OpaquePointer?, terminal: (directory: String, title: String?)? = nil) {
     // A second launch (or any re-activate) of the single-instance GApplication fires activate again:
     // raise the frontmost window instead of no-op'ing, so launching agterm while it runs focuses it.
     if gLibrary != nil {
@@ -182,6 +211,7 @@ private let onOpen: @MainActor @convention(c) (OpaquePointer?, UnsafeMutablePoin
         return
     }
     gApp = app
+    LinuxLaunchTrace.mark("activation begin")
     // Route every deferred main-actor job (MainTimer) through g_timeout_add BEFORE any store or
     // controller exists — see `agterm-linux/docs/main-loop.md`.
     installGLibMainTimer()
@@ -198,9 +228,10 @@ private let onOpen: @MainActor @convention(c) (OpaquePointer?, UnsafeMutablePoin
     }
     let settingsStore = linuxSettingsStore()
     let currentSettings = settingsStore.load()
+    let hasPriorState = FirstRunWelcome.hasPriorState(in: stateDirectory)
     let welcomeDue = FirstRunWelcome.isDue(
         welcomeShown: currentSettings.welcomeShown,
-        hasPriorState: FirstRunWelcome.hasPriorState(in: stateDirectory))
+        hasPriorState: hasPriorState)
     let appearanceSide = LinuxAppearanceSide(isDark: AppController.systemIsDark)
     if OmarchyThemePreference(stateDirectory: stateDirectory).load() != false {
         OmarchyThemeObserver.shared.start()
@@ -237,6 +268,9 @@ private let onOpen: @MainActor @convention(c) (OpaquePointer?, UnsafeMutablePoin
             ).runningNames
         },
         launchPaneDrop: { identities in identities.forEach(gSpawnRegistry.pacer.discard) },
+        daemonProbe: restoreDecision.active == .live ? zmxClient.map { client in
+            { LinuxZmxDaemonForeground.probe(directory: client.socketDirectory, pane: $0) }
+        } : nil,
         defaultSessionCwd: ConfigPaths.defaultNewSessionCwd(),
         flaggedLayout: currentSettings.effectiveFlaggedViewLayout
     )
@@ -250,7 +284,14 @@ private let onOpen: @MainActor @convention(c) (OpaquePointer?, UnsafeMutablePoin
     if restoreDecision.requested == .live, let zmxClient {
         gLaunchLiveReset = LinuxIncompatibleDaemons.reset(client: zmxClient, library: gLibrary)
     }
+    let launcherWindowID: UUID? = terminal.map { request in
+        let seededWindow = hasPriorState ? nil : gLibrary.activeWindowID
+        let id = seededWindow ?? gLibrary.newWindow().id
+        prepareLauncherSession(in: id, directory: request.directory)
+        return id
+    }
     let spawnPlan = gLibrary.launchSpawnPlan()
+    LinuxLaunchTrace.mark("window library loaded")
     gSpawnRegistry.pacer.arm(order: spawnPlan.order, burst: spawnPlan.burst)
     ensureStarterFiles()
     installAppCSS()
@@ -291,11 +332,12 @@ private let onOpen: @MainActor @convention(c) (OpaquePointer?, UnsafeMutablePoin
     }
     let ids = gLibrary.openIDs()
     let toOpen = ids.isEmpty ? [gLibrary.windows.first?.id].compactMap { $0 } : ids
-    for id in toOpen { openWindow(id) }
+    for id in toOpen { openWindow(id, launcherTitle: id == launcherWindowID ? terminal?.title : nil) }
     if let notice = gLaunchLiveReset.flatMap(ZmxIncompatibleReset.notice(outcome:)),
        let controller = toOpen.first.flatMap({ gWindows[$0] }) {
         controller.showToast(notice)
     }
+    LinuxLaunchTrace.mark("restored windows presented")
     if let controller = gWindows.values.first {
         _ = controller.reloadConfigForAppearanceChange(appearanceSide)
     }
@@ -388,11 +430,12 @@ let appCSS = """
     .agterm-session-row-content { padding-right: 6px; }
     .agterm-companion-disclosure { min-width: 0; min-height: 0; padding: 0; }
     \(LinuxSidebarPolicy.sidebarRenameCSS)
+    \(LinuxPaneCard.css)
     """
 
 /// Install the app-wide CSS once, at the application priority so it layers over the theme without
 /// overriding user CSS.
-@MainActor private func installAppCSS() {
+@MainActor func installAppCSS() {
     guard let display = gdk_display_get_default() else { return }
     let provider = OpaquePointer(gtk_css_provider_new())
     appCSS.withCString { gtk_css_provider_load_from_string(cast(provider), $0) }
@@ -401,9 +444,7 @@ let appCSS = """
     gtk_style_context_add_provider_for_display(display, provider, 600)
 }
 
-/// Custom symbolic icon search paths, highest priority first. The dist tarball ships them under
-/// `<bundle>/share/icons`; dev runs can point `AGTERM_ICON_RESOURCES` at `agterm-linux/Resources/icons`,
-/// or fall back to the common repo-root / package-root working directories.
+/// App icon search paths for the installed payload and source builds.
 nonisolated private func iconResourceCandidates() -> [String] {
     let env = ProcessInfo.processInfo.environment
     var candidates: [String] = []
@@ -414,19 +455,22 @@ nonisolated private func iconResourceCandidates() -> [String] {
         let executable = raw.path.hasPrefix("/") ? raw : cwd.appendingPathComponent(arg0)
         let bundleRoot = executable.resolvingSymlinksInPath().deletingLastPathComponent().deletingLastPathComponent()
         candidates.append(bundleRoot.appendingPathComponent("share/icons", isDirectory: true).path)
+        // Staging always puts the About dialog's application icon here, even without ImageMagick.
+        candidates.append(bundleRoot.appendingPathComponent("share/pixmaps", isDirectory: true).path)
+        candidates.append(bundleRoot.appendingPathComponent("share/agterm/icon-fallbacks", isDirectory: true).path)
     }
     let cwd = FileManager.default.currentDirectoryPath
-    candidates.append((cwd as NSString).appendingPathComponent("Resources/icons"))
-    candidates.append((cwd as NSString).appendingPathComponent("agterm-linux/Resources/icons"))
+    for package in [cwd, (cwd as NSString).appendingPathComponent("agterm-linux")] {
+        candidates.append((package as NSString).appendingPathComponent("Resources/icons"))
+        candidates.append((package as NSString).appendingPathComponent("Resources/icon-fallbacks"))
+    }
     return candidates
 }
 
-/// Register the custom symbolic icons (the macOS-matching toolbar glyphs: split / scratch / quick /
-/// new-workspace / new-session / flag) by adding their directory to the icon theme. Installed builds
-/// can also resolve them from the user's hicolor theme (see scripts/install-linux.sh).
-@MainActor private func installAppIcons() {
-    guard let display = gdk_display_get_default() else { return }
-    let theme = gtk_icon_theme_get_for_display(display)
+/// GTK checks the configured theme before hicolor. Private hicolor icons cover names that can
+/// be missing from GTK's built-in resources, including when the configured theme is absent.
+@MainActor func installAppIcons(in iconTheme: OpaquePointer? = nil) {
+    guard let theme = iconTheme ?? gdk_display_get_default().flatMap({ gtk_icon_theme_get_for_display($0) }) else { return }
     for iconsDir in iconResourceCandidates() where FileManager.default.fileExists(atPath: iconsDir) {
         iconsDir.withCString { gtk_icon_theme_add_search_path(theme, $0) }
     }

@@ -6,6 +6,8 @@ public enum IntegrationKind: String, Codable, CaseIterable, Sendable {
     case codexHooks = "codex-hooks"
     case piHooks = "pi-hooks"
     case opencodePlugin = "opencode-plugin"
+    case copilotHooks = "copilot-hooks"
+    case agyHooks = "agy-hooks"
     case agentSkill = "agent-skill"
 
     public var title: String {
@@ -15,7 +17,22 @@ public enum IntegrationKind: String, Codable, CaseIterable, Sendable {
         case .codexHooks: return "Codex Hooks"
         case .piHooks: return "Pi Extension"
         case .opencodePlugin: return "OpenCode Plugin"
+        case .copilotHooks: return "GitHub Copilot CLI Hooks"
+        case .agyHooks: return "Antigravity CLI Hooks"
         case .agentSkill: return "Agent Skill"
+        }
+    }
+}
+
+public enum IntegrationHookAgent: String, CaseIterable, Sendable {
+    case claude, codex, pi, opencode
+
+    var kind: IntegrationKind {
+        switch self {
+        case .claude: return .claudeHooks
+        case .codex: return .codexHooks
+        case .pi: return .piHooks
+        case .opencode: return .opencodePlugin
         }
     }
 }
@@ -46,14 +63,16 @@ public struct IntegrationItemStatus: Codable, Equatable, Sendable {
     public let path: String?
     public let version: String?
     public let detail: String
+    public let agentInstalled: Bool?
 
     public init(kind: IntegrationKind, state: IntegrationState, path: String? = nil,
-                version: String? = nil, detail: String) {
+                version: String? = nil, detail: String, agentInstalled: Bool? = nil) {
         self.kind = kind
         self.state = state
         self.path = path
         self.version = version
         self.detail = detail
+        self.agentInstalled = agentInstalled
     }
 }
 
@@ -73,9 +92,10 @@ public enum IntegrationPlanKind: String, Codable, Sendable {
     case commandLineTool = "cli"
     case hooks
     case skill
+    case keymap
 }
 
-public struct IntegrationPlanStep: Codable, Equatable, Sendable {
+public struct IntegrationPlanStep: Codable, Hashable, Sendable {
     public let action: String
     public let path: String
     public let detail: String
@@ -133,11 +153,14 @@ public struct IntegrationApplyResult: Codable, Equatable, Sendable {
     public let kind: IntegrationPlanKind
     public let results: [IntegrationOperationResult]
     public let conflicts: [String]
+    public let warnings: [String]
 
-    public init(kind: IntegrationPlanKind, results: [IntegrationOperationResult], conflicts: [String] = []) {
+    public init(kind: IntegrationPlanKind, results: [IntegrationOperationResult], conflicts: [String] = [],
+                warnings: [String] = []) {
         self.kind = kind
         self.results = results
         self.conflicts = conflicts
+        self.warnings = warnings
     }
 
     public var succeeded: Bool {
@@ -170,10 +193,13 @@ enum IntegrationOperation: Sendable {
     case validate(path: String, expected: FileFingerprint)
     case replaceDirectory(source: String, destination: String, displayPath: String,
                           expectedSource: FileFingerprint, expectedDestination: FileFingerprint,
-                          expectedDisplayPath: FileFingerprint, bakedCLI: String?)
+                          expectedDisplayPath: FileFingerprint, bakedCLI: String?, hookPaths: [HookAssetPath] = [])
     case writeText(path: String, target: String, contents: String, backup: Bool,
                    expectedPath: FileFingerprint, expectedTarget: FileFingerprint,
-                   expectedBackup: FileFingerprint?)
+                   expectedBackup: FileFingerprint?, protectedWrite: Bool = false)
+    case removeFile(path: String, target: String, expected: FileFingerprint,
+                    expectedBackup: FileFingerprint?, freshBackupName: String? = nil)
+    case editKeymap(KeymapFileEdit)
     case copyFile(source: String, path: String, target: String,
                   expectedSource: FileFingerprint, expectedPath: FileFingerprint,
                   expectedTarget: FileFingerprint)
@@ -181,6 +207,22 @@ enum IntegrationOperation: Sendable {
                  expectedTarget: FileFingerprint)
 }
 
+struct HookAssetPath: Sendable {
+    let url: URL
+    var pluginRelativePath: String?
+}
+
+struct KeymapFileEdit: Sendable {
+    let path: URL
+    let target: URL
+    let directoryTarget: URL
+    let expectedPath: FileFingerprint
+    let expectedTarget: FileFingerprint
+    let backup: URL
+    let contents: String?
+}
+
 struct FileFingerprint: Equatable, Sendable {
+    static let missing = Self(value: "missing")
     let value: String
 }

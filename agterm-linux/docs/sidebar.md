@@ -21,8 +21,13 @@ Every workspace context menu retains Collapse Workspace or Expand Workspace, eve
 Tints include teal, pink, brown, indigo, mint, and custom hex values.
 Tint menus remember the last Show On placement for newly colored rows.
 Status shapes include triangle-down, play, seal, bolt, and bell.
-The bell uses GTK's symbolic notification icon to avoid depending on an emoji font.
+The bell uses a symbolic notification icon to avoid depending on an emoji font.
 The status container owns the label and symbolic image throughout row reuse, including blinking and idle clearing.
+
+The desktop icon theme can supply the local session's terminal icon, the flag star, and the notification bell.
+If those names are unavailable, GTK can find their symbolic SVGs in agterm's private hicolor search path.
+The same directory covers named icons used by other Linux views that are missing from some GTK versions.
+Find the source icons in `agterm-linux/Resources/icon-fallbacks` and the staged copies in `share/agterm/icon-fallbacks`.
 
 ## Incremental reconcile
 
@@ -293,20 +298,14 @@ An empty flagged membership button ellipsizes its label instead of widening the 
   owns BOTH selection surfaces.
   Paint: `syncSidebarSelection` mirrors the model into the `agterm-selected` CSS class, the ONLY
   selection visual (libadwaita suppresses `:selected` under `navigation-sidebar` anyway).
-  The tint rule follows the exact row-content path from
-  `.agterm-sidebar row.agterm-selected` to its direct `label`, `image` and `entry` children
-  (`ThemeColorResolver.windowThemeCSS`, whose CSS comment owns why; string-pinned in
-  `GhosttyConfigThemeTests`). Only the row carries the class and paints the rounded background;
-  tagging the content box too would cover that radius with a square fill. `makeRow` must keep every
-  row label and symbolic icon a DIRECT child of the content box — a wrapper drops the tint silently.
-  The `image` half is what keeps the leading
-  terminal icon and the flagged star visible when a theme's selection background equals its
-  foreground (Kanagawa Dragon), and the `entry` half does the same for the inline-rename editor, which
-  paints no fill of its own and so sits directly on that tint; the status glyph and badge keep their
-  pango markup colors.
-  The sibling rules stay descendant matches and keep cascading into row popovers —
-  `.agterm-sidebar label`/`button` deliberately, since `popover_fg_color` is the same value, and
-  `LinuxSidebarPolicy.sidebarCSS`'s font size incidentally.
+  The fill is the chrome palette's neutral `selected` with a one-pixel rim
+  (`LinuxChromePalette`, `ThemeColorResolver.windowThemeCSS`); row text keeps the ordinary foreground, so
+  no theme's selection colors can hide a label, icon or rename editor. The accent is reserved for focus
+  and attention. Only the row carries the class and paints the rounded background; tagging the content
+  box too would cover that radius with a square fill.
+  Row context menus are parented to their row, so the descendant `.agterm-sidebar label` color and
+  `LinuxSidebarPolicy.sidebarCSS` font size reach their labels; the `popover.menu modelbutton` rules and
+  the interface font CSS outrank both.
   Accessibility: the same call publishes `GTK_ACCESSIBLE_STATE_SELECTED` on the ROW accessible
   (`publishRowAccessibleSelected`) — with native selection off, GTK publishes no selection state of
   its own, so screen readers only see what is set here.

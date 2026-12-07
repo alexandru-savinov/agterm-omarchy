@@ -97,6 +97,22 @@ final class PaneLeadTests: XCTestCase {
         XCTAssertFalse(PaneLead.consumes(try key(.keyUp, code: 0), in: fresh))
     }
 
+    func testAKeyOnAReconnectThatClaimsNothingTakesTheLeadOnItsFirstReport() throws {
+        let identity = UUID()
+        panes.append(identity)
+        let view = GhosttySurfaceView(workingDirectory: NSTemporaryDirectory(),
+                                      env: ["AGTERM_PANE_ID": identity.uuidString], backedByZmx: true)
+        ZmxLeadBook.shared.begin(ZmxLeadAttachment(nonce: "n", claim: false), pane: identity, reattaching: true)
+
+        XCTAssertTrue(PaneLead.consumes(try key(.keyDown, code: 0), in: view))
+        XCTAssertTrue(PaneLead.consumes(try key(.keyDown, code: 0, repeating: true), in: view))
+        XCTAssertTrue(reattached.isEmpty, "the reattach on its way is not replaced")
+
+        PaneLead.report(try notice("n:follower:1"), from: view)
+        XCTAssertEqual(reattached.map(\.claim), [true])
+        XCTAssertTrue(PaneLead.consumes(try key(.keyUp, code: 0), in: view), "the press stays swallowed until released")
+    }
+
     // the release can land on the destroyed old view and never reach `consumes`.
     func testATakeoverKeyWhoseReleaseWasNeverSeenDoesNotSwallowItsNextPress() throws {
         let (view, identity) = pane()
@@ -121,6 +137,117 @@ final class PaneLeadTests: XCTestCase {
         XCTAssertTrue(reattached.isEmpty)
     }
 
+    func testAClickOnAnUnfocusedCoveredPaneFocusesItBeforeTheTakeover() throws {
+        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 600, height: 300), styleMask: [.titled],
+                              backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.orderOut(nil) }
+        let identity = UUID()
+        panes.append(identity)
+        let focused = GhosttySurfaceView(workingDirectory: NSTemporaryDirectory(), command: "/bin/cat")
+        let covered = GhosttySurfaceView(workingDirectory: NSTemporaryDirectory(), command: "/bin/cat",
+                                         env: ["AGTERM_PANE_ID": identity.uuidString])
+        defer {
+            focused.teardown()
+            covered.teardown()
+        }
+        focused.frame = CGRect(x: 0, y: 0, width: 300, height: 300)
+        covered.frame = CGRect(x: 300, y: 0, width: 300, height: 300)
+        window.contentView?.addSubview(focused)
+        window.contentView?.addSubview(covered)
+        focused.createSurface()
+        covered.createSurface()
+        XCTAssertNotNil(covered.surface)
+        window.makeFirstResponder(focused)
+        ZmxLeadBook.shared.begin(ZmxLeadAttachment(nonce: "n", claim: true), pane: identity)
+        PaneLead.report(try notice("n:follower:1"), from: covered)
+        var heldFocus: [Bool] = []
+        PaneLead.reattach = { view, _ in heldFocus.append(view.window?.firstResponder === view) }
+
+        PaneLead.coverClicked(covered)
+
+        XCTAssertEqual(heldFocus, [true], "the replacement takes focus only from a surface that holds it")
+    }
+
+    func testAClickOnACoveredPaneTakesTheLeadOnceWhileTheTakeoverIsOnItsWay() throws {
+        let (view, identity) = pane()
+        PaneLead.report(try notice("n:follower:1"), from: view)
+
+        PaneLead.coverClicked(view)
+        XCTAssertEqual(reattached.map(\.claim), [true])
+
+        let fresh = GhosttySurfaceView(workingDirectory: NSTemporaryDirectory(),
+                                       env: ["AGTERM_PANE_ID": identity.uuidString], backedByZmx: true)
+        ZmxLeadBook.shared.begin(ZmxLeadAttachment(nonce: "fresh", claim: true), pane: identity, reattaching: true)
+        PaneLead.coverClicked(fresh)
+        XCTAssertEqual(reattached.count, 1)
+        XCTAssertTrue(PaneLead.consumes(try key(.keyDown, code: 1), in: fresh))
+        XCTAssertEqual(reattached.count, 1)
+
+        PaneLead.report(try notice("fresh:leader:2"), from: fresh)
+        XCTAssertFalse(PaneLead.consumes(try key(.keyDown, code: 1), in: fresh), "the next press is the program's")
+    }
+
+    func testAClickOnALeadingPaneTakesNothing() throws {
+        let (view, _) = pane()
+        PaneLead.report(try notice("n:leader:1"), from: view)
+
+        PaneLead.coverClicked(view)
+
+        XCTAssertTrue(reattached.isEmpty)
+    }
+
+    func testAClickOnAReconnectThatClaimsNothingTakesTheLeadOnItsFirstReport() throws {
+        let identity = UUID()
+        panes.append(identity)
+        let view = GhosttySurfaceView(workingDirectory: NSTemporaryDirectory(),
+                                      env: ["AGTERM_PANE_ID": identity.uuidString], backedByZmx: true)
+        ZmxLeadBook.shared.begin(ZmxLeadAttachment(nonce: "n", claim: false), pane: identity, reattaching: true)
+
+        PaneLead.coverClicked(view)
+        XCTAssertTrue(reattached.isEmpty)
+
+        PaneLead.report(try notice("n:follower:1"), from: view)
+        XCTAssertEqual(reattached.map(\.claim), [true])
+    }
+
+    func testAClickOnACoveredPaneWaitingToReconnectRetriesNowWithoutTakingTheLead() throws {
+        let (view, identity) = pane()
+        PaneLead.report(try notice("n:follower:1"), from: view)
+        let book = RemoteReconnectBook.shared
+        book.wait(pane: identity, session: UUID(), host: "mini", cover: true, now: Date())
+        _ = book.due(now: Date())
+        _ = book.finished(pane: identity, ok: false, now: Date().addingTimeInterval(3600))
+        XCTAssertTrue(view.leadCovered)
+
+        PaneLead.coverClicked(view)
+
+        XCTAssertEqual(book.due(now: Date()), [identity])
+        XCTAssertTrue(reattached.isEmpty, "a retry is a probe, never a claim")
+    }
+
+    func testAClickOnTheReconnectNoticeRetriesNow() {
+        let (view, identity) = pane()
+        let book = RemoteReconnectBook.shared
+        book.wait(pane: identity, session: UUID(), host: "mini", cover: false, now: Date())
+        _ = book.due(now: Date())
+        _ = book.finished(pane: identity, ok: false, now: Date().addingTimeInterval(3600))
+
+        PaneLead.noticeClicked(view)
+
+        XCTAssertEqual(book.due(now: Date()), [identity])
+        XCTAssertTrue(reattached.isEmpty)
+    }
+
+    func testAClickOnTheReconnectNoticeOfAPaneNoLongerWaitingTakesNothing() throws {
+        let (view, _) = pane()
+        PaneLead.report(try notice("n:follower:1"), from: view)
+
+        PaneLead.noticeClicked(view)
+
+        XCTAssertTrue(reattached.isEmpty)
+    }
+
     func testAnUncoveredPanesKeysAreItsOwn() throws {
         let (view, _) = pane()
         PaneLead.report(try notice("n:leader:1"), from: view)
@@ -131,7 +258,7 @@ final class PaneLeadTests: XCTestCase {
 
     func testALostLinkFromTheCurrentAttachmentParksThePaneCoveredWhenItHadReportedARole() throws {
         var parked: [(GhosttySurfaceView, Bool)] = []
-        PaneLead.waitToReconnect = { parked.append(($0, $1)) }
+        PaneLead.waitToReconnect = { view, cover, _ in parked.append((view, cover)) }
         let (reporting, _) = pane(nonce: "a")
         PaneLead.report(try notice("a:leader:1"), from: reporting)
         let (silent, _) = pane(nonce: "b")
@@ -145,7 +272,7 @@ final class PaneLeadTests: XCTestCase {
 
     func testAReconnectThatLostTheLinkBeforeItsFirstReportStillParksCovered() throws {
         var parked: [Bool] = []
-        PaneLead.waitToReconnect = { parked.append($1) }
+        PaneLead.waitToReconnect = { _, cover, _ in parked.append(cover) }
         let (view, identity) = pane(nonce: "old")
         ZmxLeadBook.shared.begin(ZmxLeadAttachment(nonce: "fresh", claim: false), pane: identity, reattaching: true)
 
@@ -154,9 +281,23 @@ final class PaneLeadTests: XCTestCase {
         XCTAssertEqual(parked, [true])
     }
 
+    func testALostLinkParksWithTheNonceOfTheAttachThatLed() throws {
+        var reclaims: [String?] = []
+        PaneLead.waitToReconnect = { _, _, reclaim in reclaims.append(reclaim) }
+        let (leading, _) = pane(nonce: "a")
+        PaneLead.report(try notice("a:leader:1"), from: leading)
+        let (following, _) = pane(nonce: "b")
+        PaneLead.report(try notice("b:follower:1"), from: following)
+
+        PaneLead.linkLost(try XCTUnwrap(RemoteLinkNotice(title: "agterm-remote;a:lost")), from: leading)
+        PaneLead.linkLost(try XCTUnwrap(RemoteLinkNotice(title: "agterm-remote;b:lost")), from: following)
+
+        XCTAssertEqual(reclaims, ["a", nil])
+    }
+
     func testALostLinkWithAnotherAttachmentsNonceIsDropped() throws {
         var parked = 0
-        PaneLead.waitToReconnect = { _, _ in parked += 1 }
+        PaneLead.waitToReconnect = { _, _, _ in parked += 1 }
         let (view, _) = pane(nonce: "current")
 
         PaneLead.linkLost(try XCTUnwrap(RemoteLinkNotice(title: "agterm-remote;forged:lost")), from: view)

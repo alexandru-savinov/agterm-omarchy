@@ -34,9 +34,9 @@ public struct WindowInfo: Codable, Sendable, Identifiable, Equatable {
 /// Recovery contract (never throws, mirrors `PersistenceStore.load()`): a corrupt or version-mismatched
 /// `windows.json` counts as absent → recover orphaned `windows/<id>.json` files, else migrate legacy
 /// `workspaces.json`, else seed one window; a missing/corrupt per-window file opens as an empty tree, so the
-/// window set is always valid and non-empty. An existing file that fails to load is first preserved aside
-/// as `<name>.unreadable-<stamp>` (`StateFileQuarantine`), and while any window file is preserved the pane
-/// inventory counts as incomplete, so no zmx daemon its lost tree claimed is reaped.
+/// window set is always valid and non-empty. Before a save replaces an unreadable window file, it moves
+/// the original to `<name>.unreadable-<stamp>` (`StateFileQuarantine`). The pane inventory stays incomplete
+/// while unreadable state remains, including preserved copies, so zmx daemons claimed there survive.
 @Observable
 @MainActor
 public final class WindowLibrary {
@@ -91,6 +91,8 @@ public final class WindowLibrary {
     /// presentationHub is the hub every open store publishes to, here so a deleted closed window's viewers are ended.
     @ObservationIgnored public var presentationHub: PresentationHub?
     @ObservationIgnored private let launchPaneDrop: (([UUID]) -> Void)?
+    /// daemonProbe is every store's `AppStore.daemonProbe`.
+    @ObservationIgnored private let daemonProbe: ((UUID) -> DaemonProbe)?
     @ObservationIgnored private let launchInventorySink: ((Set<UUID>?) -> Void)?
     @ObservationIgnored private let defaultSessionCwd: String
     @ObservationIgnored private var launchInventoryComplete = true
@@ -137,6 +139,7 @@ public final class WindowLibrary {
                 paneFinalizer: (([UUID]) -> Void)?,
                 launchInventorySink: ((Set<UUID>?) -> Void)? = nil,
                 launchPaneDrop: (([UUID]) -> Void)? = nil,
+                daemonProbe: ((UUID) -> DaemonProbe)? = nil,
                 controlEventRing: ControlEventRing? = nil,
                 defaultSessionCwd: String = FileManager.default.homeDirectoryForCurrentUser.path,
                 flaggedLayout: FlaggedViewLayout = .flat) {
@@ -148,6 +151,7 @@ public final class WindowLibrary {
         self.launchInventorySink = launchInventorySink
         self.launchPaneDrop = launchPaneDrop
         self.defaultSessionCwd = defaultSessionCwd
+        self.daemonProbe = daemonProbe
         self.treeEventDebouncers = [:]
         self.stores = [:]
         self.windows = []
@@ -383,15 +387,18 @@ public final class WindowLibrary {
 
     // MARK: - Mutation
 
-    /// Creates a window seeded with "workspace 1" and one session at the host-provided default cwd,
-    /// opens it, and persists the index. Defaults the name to "window N".
+    /// Creates a window named "window N" unless named, seeded with one $HOME session, opens it, and persists the
+    /// index. The session is a top-level one when `source` is a window of this Mac whose active session is, else it
+    /// opens in "workspace 1".
     @discardableResult
-    public func newWindow(name: String? = nil) -> WindowInfo {
+    public func newWindow(name: String? = nil, source: AppStore? = nil) -> WindowInfo {
         // the name feeds {AGT_WINDOW_NAME}; see TerminalText.
         let info = WindowInfo(name: name.map(TerminalText.sanitized)?.trimmedOrNil ?? defaultWindowName)
         let store = makeStore(for: info.id, persistence: persistenceStore(for: info.id))
-        let workspace = store.addWorkspace(name: "workspace 1")
-        store.addSession(toWorkspace: workspace.id, cwd: defaultSessionCwd)
+        store.ensureRoot()
+        let atRoot = source.map { !$0.isRemoteWindow && $0.selectedSessionID.flatMap($0.workspace(forSession:))?.isRoot == true } ?? false
+        let destination = (atRoot ? store.rootWorkspace : nil) ?? store.addWorkspace(name: "workspace 1")
+        store.addSession(toWorkspace: destination.id, cwd: defaultSessionCwd)
         windows.append(info)
         stores[info.id] = store
         openSetVersion += 1
@@ -414,14 +421,16 @@ public final class WindowLibrary {
         guard windows.contains(where: { $0.id == id }) else { return nil }
         if let existing = stores[id] { return existing }
         if windows.first(where: { $0.id == id })?.isRemote == true {
-            // a window the user opens takes the lead of its rows; one the launch restores leaves it where it is
+            // a window the user opens takes the lead of its rows; one the launch restores takes back only the leads it saved
             if !launchRestore { remoteOpenClaims.insert(id) }
             return loadRemoteStore(for: id)
         }
         let persistence = persistenceStore(for: id)
+        let (snapshot, recovering) = loadSnapshotForStore(persistence)
         let store = makeStore(for: id, persistence: persistence)
-        let snapshot = loadSnapshotForStore(persistence)
         store.restore(from: snapshot, launchRestore: launchRestore)
+        if recovering { store.prepareSnapshotRecovery() }
+        let minted = !recovering && store.ensureRoot()
         stores[id] = store
         openSetVersion += 1
         let carriedCaptures = snapshot.workspaces.contains { workspace in
@@ -450,6 +459,7 @@ public final class WindowLibrary {
             }
             store.scheduleTreeChanged()
         }
+        if minted { store.save() }
         saveIndex()
         return store
     }
@@ -701,6 +711,7 @@ public final class WindowLibrary {
         let info = WindowInfo(name: defaultWindowName)
         let store = makeStore(for: info.id, persistence: persistenceStore(for: info.id))
         store.restore(from: snapshot, launchRestore: true)
+        store.ensureRoot()
         store.save()
         windows = [info]
         stores[info.id] = store
@@ -744,23 +755,29 @@ public final class WindowLibrary {
                 self.onControlEvent?(event)
             },
             paneFinalizer: paneFinalizer,
-            launchPaneDrop: launchPaneDrop
+            launchPaneDrop: launchPaneDrop,
+            daemonProbe: daemonProbe
         )
         store.flaggedLayout = flaggedLayout
         store.recentClosedWindow = windowID
+        // a remote window's panes are daemons on its server, never killed here
+        if !remote { store.heldElsewhere = { [weak self] in self?.held(outside: windowID) ?? AppStore.HeldElsewhere() } }
         return store
     }
 
-    private func loadSnapshotForStore(_ persistence: PersistenceStore) -> Snapshot {
-        guard launchInventorySink != nil else { return persistence.load() }
+    /// An unreadable window stays on disk until the first save, which must preserve its bytes before writing.
+    private func loadSnapshotForStore(_ persistence: PersistenceStore) -> (snapshot: Snapshot, recovering: Bool) {
         var snapshot: Snapshot
         do {
             snapshot = try persistence.loadChecked()
         } catch {
-            launchInventoryComplete = false
-            log("pane inventory could not read an open window snapshot: \(error)")
-            return persistence.load()
+            if launchInventorySink != nil {
+                launchInventoryComplete = false
+                log("pane inventory could not read an open window snapshot: \(error)")
+            }
+            return (Snapshot(), persistence.fileExists)
         }
+        guard launchInventorySink != nil else { return (snapshot, false) }
         let upgrade = PaneIdentityInventory.upgrade(&snapshot)
         if upgrade.changed {
             do {
@@ -770,7 +787,7 @@ public final class WindowLibrary {
                 log("pane inventory could not persist an open window upgrade: \(error)")
             }
         }
-        return snapshot
+        return (snapshot, false)
     }
 
     private func prepareLaunchPaneInventory() -> Set<UUID>? {
@@ -828,23 +845,34 @@ public final class WindowLibrary {
 
     private func finalizeWindowPanes(_ id: UUID) {
         guard windows.first(where: { $0.id == id })?.isRemote != true else { return }
+        let held = held(outside: id)
         // each window's sessions are ended before the kill, as `finalizePaneIdentities` does
         if let store = stores[id] {
             let sessions = store.workspaces.flatMap(\.sessions)
-            endPresentations(of: sessions.map(\.id))
-            let identities = PaneIdentityInventory.identities(in: sessions)
+            endPresentations(of: sessions.map(\.id).filter { !held.sessions.contains($0) })
+            let identities = PaneIdentityInventory.identities(in: sessions).filter { !held.panes.contains($0) }
             if let paneFinalizer, !identities.isEmpty { paneFinalizer(identities) }
             return
         }
         do {
             var snapshot = try persistenceStore(for: id).loadChecked()
             // a closed window's session can still have subscribed viewers
-            endPresentations(of: snapshot.workspaces.flatMap(\.sessions).map(\.id))
-            let identities = PaneIdentityInventory.upgrade(&snapshot).identities
+            endPresentations(of: snapshot.workspaces.flatMap(\.sessions).map(\.id).filter { !held.sessions.contains($0) })
+            let identities = PaneIdentityInventory.upgrade(&snapshot).identities.filter { !held.panes.contains($0) }
             if let paneFinalizer, !identities.isEmpty { paneFinalizer(Array(identities)) }
         } catch {
             log("window delete could not inventory panes for \(id): \(error)")
         }
+    }
+
+    /// held gathers what every window but `windowID` claims, through the walk `paneClaims` reports.
+    private func held(outside windowID: UUID) -> AppStore.HeldElsewhere {
+        var held = AppStore.HeldElsewhere()
+        for claim in paneClaims().claims where claim.windowID != windowID {
+            held.panes.insert(claim.paneIdentity)
+            held.sessions.insert(claim.sessionID)
+        }
+        return held
     }
 
     private func scheduleTreeChanged(for windowID: UUID) {

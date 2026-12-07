@@ -43,6 +43,35 @@ public struct AgentHooksFiles {
         }
     }
 
+    /// AgyResult is the outcome of the agy `hooks.json` merge.
+    public enum AgyResult: Equatable, Sendable {
+        case merged, alreadyConfigured, userOwned, unparseable, unreadable, writeFailed, noAgy
+
+        public var isWarning: Bool {
+            switch self {
+            case .userOwned, .unparseable, .unreadable, .writeFailed: true
+            case .merged, .alreadyConfigured, .noAgy: false
+            }
+        }
+    }
+
+    /// CopilotResult is the outcome of writing `~/.copilot/hooks/agterm-status.json`.
+    public enum CopilotResult: Equatable, Sendable {
+        case installed, alreadyConfigured, userOwned, unparseable, unreadable, writeFailed, noCopilot
+        /// replacedCookbook is a set-up hooks file with the cookbook recipe's moved to `.bak`.
+        case replacedCookbook
+        /// cookbookKept is a set-up hooks file beside a `copilot-status-hooks.json` left in place: it runs agterm's scripts
+        /// but differs from the published recipe, or it could not be read, backed up or removed.
+        case cookbookKept
+
+        public var isWarning: Bool {
+            switch self {
+            case .userOwned, .unparseable, .unreadable, .writeFailed, .cookbookKept: true
+            case .installed, .alreadyConfigured, .noCopilot, .replacedCookbook: false
+            }
+        }
+    }
+
     /// OpenCodeResult is the OpenCode plugin's outcome; only version-specific results carry a version.
     public enum OpenCodeResult: Equatable, Sendable {
         case installed(AgentHooksInstall.OpenCode.Version, path: String)
@@ -68,8 +97,10 @@ public struct AgentHooksFiles {
         public let settingsSkipped: Bool
         public let codex: CodexResult
         public let pi: PiResult
+        public let agy: AgyResult
+        public let copilot: CopilotResult
 
-        public var isWarning: Bool { settingsSkipped || codex.isWarning || pi.isWarning }
+        public var isWarning: Bool { settingsSkipped || codex.isWarning || pi.isWarning || agy.isWarning || copilot.isWarning }
     }
 
     public let source: URL
@@ -80,11 +111,15 @@ public struct AgentHooksFiles {
     /// codexHome overrides the default `home/.codex`; a missing override is skipped without fallback.
     public let codexHome: URL?
 
-    public init(source: URL, home: URL, toolPath: String?, codexHome: URL? = nil) {
+    /// copilotHome overrides the default `home/.copilot` the same way.
+    public let copilotHome: URL?
+
+    public init(source: URL, home: URL, toolPath: String?, codexHome: URL? = nil, copilotHome: URL? = nil) {
         self.source = source
         self.home = home
         self.toolPath = toolPath
         self.codexHome = codexHome
+        self.copilotHome = copilotHome
     }
 
     /// destination is where the scripts are installed and every config points.
@@ -102,7 +137,9 @@ public struct AgentHooksFiles {
         try appendShellRC()
         let codex = try mergeCodexConfig(jqAvailable: jqAvailable)
         let pi = try installPiExtension()
-        return Outcome(settingsSkipped: settingsSkipped, codex: codex, pi: pi)
+        let agy = mergeAgyHooks()
+        let copilot = installCopilotHooks()
+        return Outcome(settingsSkipped: settingsSkipped, codex: codex, pi: pi, agy: agy, copilot: copilot)
     }
 
     private func copyScripts() throws {
@@ -147,6 +184,22 @@ public struct AgentHooksFiles {
         } catch {
             throw UnreadableExisting()
         }
+    }
+
+    /// Publish an independent backup of the original bytes without replacing an existing backup.
+    private func saveFirstHookBackup(at path: URL, target: URL) throws {
+        let fm = FileManager.default
+        let backup = URL(fileURLWithPath: AgentHooksInstall.backupPath(for: path.path))
+        if let attributes = try? fm.attributesOfItem(atPath: backup.path) {
+            guard attributes[.type] as? FileAttributeType == .typeRegular, fm.isReadableFile(atPath: backup.path) else {
+                throw Failure(message: "The existing hook backup cannot be used.")
+            }
+            return
+        }
+        let staged = backup.deletingLastPathComponent().appendingPathComponent(".agterm-hooks-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: staged) }
+        try fm.copyItem(at: target, to: staged)
+        try fm.linkItem(at: staged, to: backup)
     }
 
     /// mergeClaudeSettings returns true when the merge was skipped (unreadable or invalid JSON) and the file left alone.
@@ -207,6 +260,83 @@ public struct AgentHooksFiles {
             return .writeFailed
         }
         return .installed
+    }
+
+    // only an existing agy config directory is touched, so a home without agy gets no ~/.gemini tree; a failed write is
+    // reported like Pi's, so the installer's later steps still run
+    private func mergeAgyHooks() -> AgyResult {
+        let configDir = URL(fileURLWithPath: AgentHooksInstall.Agy.configDirectory(home: home.path))
+        guard FileManager.default.fileExists(atPath: configDir.path) else { return .noAgy }
+        let hooks = configDir.appendingPathComponent("hooks.json")
+        let existing: String?
+        do { existing = try Self.readExisting(at: hooks) } catch { return .unreadable }
+        switch AgentHooksInstall.Agy.mergeHooks(existing: existing, scriptDir: destination.path) {
+        case .unchanged: return .alreadyConfigured
+        case .userOwned: return .userOwned
+        case .unparseable: return .unparseable
+        case .merged(let contents):
+            let target = Self.symlinkTarget(of: hooks) ?? hooks
+            let mode = AgentHooksInstall.posixMode(ofFile: target.path)
+            do {
+                if existing != nil { try saveFirstHookBackup(at: hooks, target: target) }
+                try writePreservingSymlink(contents, to: hooks, posixMode: mode)
+            } catch {
+                return .writeFailed
+            }
+            return .merged
+        }
+    }
+
+    // Only an existing Copilot root is touched. Report a failed write like agy's so the later steps still run.
+    private func installCopilotHooks() -> CopilotResult {
+        let configDir = copilotHome ?? URL(fileURLWithPath: AgentHooksInstall.Copilot.configDirectory(home: home.path))
+        guard FileManager.default.fileExists(atPath: configDir.path) else { return .noCopilot }
+        let hooksDir = configDir.appendingPathComponent("hooks")
+        let target = hooksDir.appendingPathComponent(AgentHooksInstall.Copilot.fileName)
+        let existing: String?
+        do { existing = try Self.readExisting(at: target) } catch { return .unreadable }
+        let result: CopilotResult
+        switch AgentHooksInstall.Copilot.mergeHooks(existing: existing, scriptDir: destination.path) {
+        case .unchanged: result = .alreadyConfigured
+        case .userOwned: return .userOwned
+        case .unparseable: return .unparseable
+        case .merged(let contents):
+            do {
+                try FileManager.default.createDirectory(at: hooksDir, withIntermediateDirectories: true)
+                let resolved = Self.symlinkTarget(of: target) ?? target
+                let mode = AgentHooksInstall.posixMode(ofFile: resolved.path)
+                if existing != nil { try saveFirstHookBackup(at: target, target: resolved) }
+                try writePreservingSymlink(contents, to: target, posixMode: mode)
+            } catch {
+                return .writeFailed
+            }
+            result = .installed
+        }
+        return removeCopilotCookbookFile(in: hooksDir) ?? result
+    }
+
+    // Move the published recipe aside to avoid duplicate statuses. Copilot does not load .bak files.
+    // An occupied backup leaves the recipe where it is. Return nil when the file does not run agterm hooks.
+    private func removeCopilotCookbookFile(in hooksDir: URL) -> CopilotResult? {
+        let cookbook = hooksDir.appendingPathComponent(AgentHooksInstall.Copilot.cookbookFileName)
+        let text: String?
+        do { text = try Self.readExisting(at: cookbook) } catch { return .cookbookKept }
+        guard let text, AgentHooksInstall.Copilot.callsAgtermWrapper(text) else { return nil }
+        guard AgentHooksInstall.Copilot.isCookbookFile(text) else { return .cookbookKept }
+        let backup = AgentHooksInstall.backupPath(for: cookbook.path)
+        // Use an exclusive rename so another installer cannot create a backup between a check and the move.
+        #if os(Linux)
+        // Swift's Glibc module does not expose renameat2.
+        typealias RenameAt2 = @convention(c) (Int32, UnsafePointer<CChar>, Int32, UnsafePointer<CChar>, UInt32) -> Int32
+        guard let symbol = dlsym(nil, "renameat2") else { return .cookbookKept }
+        let renameAt2 = unsafeBitCast(symbol, to: RenameAt2.self)
+        let result = cookbook.path.withCString { from in
+            backup.withCString { to in renameAt2(AT_FDCWD, from, AT_FDCWD, to, 1) } // RENAME_NOREPLACE
+        }
+        #else
+        let result = renameatx_np(AT_FDCWD, cookbook.path, AT_FDCWD, backup, UInt32(RENAME_EXCL))
+        #endif
+        return result == 0 ? .replacedCookbook : .cookbookKept
     }
 
     /// installOpenCodePlugin writes the `version` plugin into `configurationDirectory` from `scriptDirectory`, the
@@ -339,6 +469,64 @@ extension AgentHooksFiles.PiResult {
             return "Pi's lifecycle extension couldn't be written to ~/.pi/agent/extensions/ (check that directory's permissions), so it was skipped."
         case .noPi:
             return "No ~/.pi/agent found, so Pi's lifecycle extension was skipped. Start Pi once, then run this again."
+        }
+    }
+}
+
+extension AgentHooksFiles.AgyResult {
+    /// text is the one-line report of this outcome; agy reads hooks.json when it starts.
+    public var text: String {
+        switch self {
+        case .merged:
+            return "agy hooks merged into ~/.gemini/config/hooks.json. Restart agy to load them."
+        case .alreadyConfigured:
+            return "agy hooks are already present in ~/.gemini/config/hooks.json."
+        case .userOwned:
+            return "~/.gemini/config/hooks.json has a custom \"agterm-status\" hook, so agterm left it untouched."
+        case .unparseable:
+            return "Your ~/.gemini/config/hooks.json isn't valid JSON, so agterm left it untouched. Fix it and run this again."
+        case .unreadable:
+            return "Your ~/.gemini/config/hooks.json exists but couldn't be read, so agterm left it untouched."
+        case .writeFailed:
+            return "agy hooks couldn't be written to ~/.gemini/config/hooks.json (check its permissions, or its link's target), so they were skipped."
+        case .noAgy:
+            return "No ~/.gemini/config found, so agy hooks were skipped. Start agy once, then run this again."
+        }
+    }
+}
+
+extension AgentHooksFiles.CopilotResult {
+    /// text reports this outcome in one line for the selected root, `COPILOT_HOME`'s when the caller resolved one.
+    /// Copilot reads its hooks when it starts.
+    public func text(copilotHome: String?) -> String {
+        let directory = copilotHome ?? "~/.copilot"
+        let file = directory + "/hooks/" + AgentHooksInstall.Copilot.fileName
+        let cookbook = directory + "/hooks/" + AgentHooksInstall.Copilot.cookbookFileName
+        switch self {
+        case .installed:
+            return "Copilot CLI hooks installed to \(file). Restart Copilot to load them."
+        case .alreadyConfigured:
+            return "Copilot CLI hooks are already present in \(file)."
+        case .replacedCookbook:
+            return "Copilot CLI hooks are set up in \(file), and the cookbook recipe's \(cookbook) was moved to .bak. "
+                + "Restart Copilot to load them."
+        case .cookbookKept:
+            return "Copilot CLI hooks are set up in \(file), but \(cookbook) was left in place because it differs from the "
+                + "published recipe, its .bak already exists, or it could not be read or moved. Remove agterm's hooks from it, then restart Copilot."
+        case .userOwned:
+            return "\(file) holds custom or edited hooks, so agterm left it untouched."
+        case .unparseable:
+            return "Your \(file) isn't valid JSON, so agterm left it untouched. Fix or remove it and run this again."
+        case .unreadable:
+            return "Your \(file) exists but couldn't be read, so agterm left it untouched."
+        case .writeFailed:
+            return "Copilot CLI hooks couldn't be written to \(directory)/hooks/ (check its permissions, or its link's target), so they were skipped."
+        case .noCopilot:
+            if copilotHome != nil {
+                return "No \(directory) found (your COPILOT_HOME), so Copilot CLI hooks were skipped. "
+                    + "Create it or fix COPILOT_HOME, then run this again."
+            }
+            return "No \(directory) found, so Copilot CLI hooks were skipped. Start Copilot once, then run this again."
         }
     }
 }

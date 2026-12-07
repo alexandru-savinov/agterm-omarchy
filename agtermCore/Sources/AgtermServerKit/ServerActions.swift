@@ -26,8 +26,15 @@ public final class ServerActions: ControlActions {
     }
     /// paneExited runs the exit transition of a pane whose daemon a confirmed kill ended.
     var paneExited: ((Session, UUID) -> Void)?
-    /// restartWaits bounds a restart's waits for the old program to end and the new shell to appear.
-    var restartWaits = (program: Duration.seconds(1), shell: Duration.seconds(10), poll: Duration.milliseconds(100))
+    /// restartWaits bounds a restart's waits: the old program's end, the new shell before the reply, and the new shell
+    /// before its viewers are told, counted from the launch.
+    var restartWaits = (program: Duration.seconds(1), shell: Duration.seconds(10), follow: Duration.seconds(60),
+                        poll: Duration.milliseconds(100))
+    /// daemonLeader reads a launch's daemon shell pid from the kernel, nil while none runs.
+    var daemonLeader: @Sendable (ProcDaemon.Target) -> Int32? = ProcDaemon.leader
+    /// restartFollows is each pane's restart still waiting for its new shell; a later restart's confirmed kill
+    /// replaces it.
+    var restartFollows: [UUID: RestartFollow] = [:]
     /// operationBook runs each operation id at most once against the server's catalog.
     let operationBook = CatalogOperationBook()
     /// recentClosed is the history the store writes its closes into; nil serves no `recent.*`.
@@ -65,8 +72,7 @@ public final class ServerActions: ControlActions {
         }
         if let opID = request.args?.opID { return await operationBook.serve(request, opID: opID, host: self) }
         if let refusal = pageRowRefusal(request) { return refusal }
-        let response = await ControlDispatcher(actions: self).dispatch(request)
-            ?? ControlResponse(ok: false, error: "\(request.cmd.rawValue) is not available on agterm-server")
+        let response = await runOperation(request)
         streams.catalogHub.refresh()
         return response
     }
@@ -98,14 +104,17 @@ public final class ServerActions: ControlActions {
         return ControlResponse(ok: true, result: ControlResult(tree: tree()))
     }
 
-    /// tree is the catalog's tree with each pane's foreground program read through its shell's pid.
+    /// tree is the catalog's tree with each pane's foreground program read through its shell's pid, from one scan.
     func tree() -> ControlTree {
-        store.controlTree(paneForeground: { self.foreground(of: $0.paneIdentity) },
-                          splitPaneForeground: { $0.hasSplit ? $0.splitPaneIdentity.flatMap(self.foreground) : nil }, app: identity)
+        let shells = panes.daemonShells() ?? [:]
+        return store.controlTree(paneForeground: { self.foreground(of: $0.paneIdentity, shells: shells) },
+                                 splitPaneForeground: { session in
+                                     session.hasSplit ? session.splitPaneIdentity.flatMap { self.foreground(of: $0, shells: shells) } : nil
+                                 }, app: identity)
     }
 
-    private func foreground(of identity: UUID) -> CommandRestore.PaneForeground? {
-        guard let leader = panes.leaders[identity], let argv = foregroundArgv(leader) else { return nil }
+    private func foreground(of identity: UUID, shells: [String: Int32]) -> CommandRestore.PaneForeground? {
+        guard let leader = shells[ZmxSupport.daemonName(for: identity)], let argv = foregroundArgv(leader) else { return nil }
         return CommandRestore.paneForeground(argv: argv, extra: (panes.shellPath as NSString).lastPathComponent)
     }
 

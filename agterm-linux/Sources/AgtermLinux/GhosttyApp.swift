@@ -54,7 +54,7 @@ final class GhosttyApp: @unchecked Sendable {
         guard !isShutDown else { return }
         // Persisted settings (font/size/theme/scroll) are layered on at launch so they survive
         // relaunch. Translucency is omitted: Linux has no window-level compositing yet.
-        let saved = linuxSettingsStore().load()
+        let saved = loadLinuxTerminalSettings()
         guard let cfg = buildConfig(settings: saved, isDark: appearanceSide.isDark) else { return }
         currentThemeBackgroundHex = GhosttyConfigTheme.colors(from: cfg).background
         currentBaseFontSize = GhosttyConfigTheme.fontSize(from: cfg)
@@ -92,14 +92,15 @@ final class GhosttyApp: @unchecked Sendable {
         ghostty_config_free(cfg)
     }
 
-    /// The caller must tear down all window surfaces first. Retained config paths stay valid through
-    /// ghostty_app_free, including any final conditional reload; queued ticks then see a nil app.
+    /// The caller tears down all window surfaces first. Wait for surfaces retired by either app host,
+    /// with config paths still valid through ghostty_app_free. Queued ticks then see a nil app.
     /// A quarantined surface was never freed and is still registered with the app, and App.zig `deinit` frees every
     /// registered surface, so freeing the app would free the one engine the quarantine exists to keep alive. The app
     /// and its config paths are then left to process exit, like the quarantined engine itself.
     @MainActor func shutdown() {
         guard !isShutDown else { return }
         isShutDown = true
+        LinuxSurfaceRetirement.shared.drainForQuit()
         guard gSurfaceQuarantine.count == 0 else {
             FileHandle.standardError.write(Data("agterm: libghostty app left to process exit: a surface is quarantined\n".utf8))
             return
@@ -115,15 +116,17 @@ final class GhosttyApp: @unchecked Sendable {
 
     func tick() { if let a = app { ghostty_app_tick(a) } }
 
-    func updateConfig(_ config: ghostty_config_t) {
+    @MainActor func updateConfig(_ config: ghostty_config_t) {
         guard let app else { return }
-        ghostty_app_update_config(app, config)
+        GhosttyConfigApplyPolicy.withConfigUpdate { ghostty_app_update_config(app, config) }
     }
 
     @MainActor func applyColorScheme(_ side: LinuxAppearanceSide) {
         guard let app else { return }
-        ghostty_app_set_color_scheme(
-            app, side.isDark ? GHOSTTY_COLOR_SCHEME_DARK : GHOSTTY_COLOR_SCHEME_LIGHT)
+        GhosttyConfigApplyPolicy.withConfigUpdate {
+            ghostty_app_set_color_scheme(
+                app, side.isDark ? GHOSTTY_COLOR_SCHEME_DARK : GHOSTTY_COLOR_SCHEME_LIGHT)
+        }
         appliedAppearanceSide = side
     }
 
@@ -138,20 +141,34 @@ final class GhosttyApp: @unchecked Sendable {
         do {
             let storage = try generatedFiles.get()
             let term = GhosttyResourceResolver.terminalName(resolvedResources: resolvedResources)
-            try storage.withConfigFile("term = \(term)\n" + GhosttyDefaults.baseConfLines, as: .defaults) {
+            let preference = OmarchyThemePreference()
+            let follow = preference.load()
+            let theme = OmarchyTheme()
+            let colors = omarchyColorLayer(theme: theme, enabled: follow != false)
+            var defaults = "term = \(term)\n" + GhosttyDefaults.baseConfLines
+            // Keep the bindings during the same theme-directory replacement that retains the last palette.
+            if follow ?? (!colors.isEmpty || theme.isInstalled) {
+                defaults += "\n" + Self.omarchyKeyBindings
+            }
+            try storage.withConfigFile(defaults, as: .defaults) {
                 $0.withCString { ghostty_config_load_file(cfg, $0) }
             }
-            let preference = OmarchyThemePreference()
+            let runtime = AppController.ghosttyLines(for: settings, isDark: isDark)
+            let scopedPath = Self.scopedGhosttyConfigPath(settings: settings)
+            let loadsGlobal = settings.inheritGlobalGhosttyConfig == true
+            let appearance = loadsGlobal ? [] : OmarchyThemeObserver.shared.appearance.fallbackLines(
+                overriddenBy: runtime + overlay, scopedPath: scopedPath, home: theme.home.path)
             let layers = LinuxGhosttyConfigLayers(
-                settings: AppController.ghosttyLines(for: settings, isDark: isDark),
-                omarchy: omarchyColorLayer(enabled: preference.load() != false),
+                settings: runtime,
+                omarchy: colors,
+                omarchyAppearance: appearance,
                 prefersAgtermTheme: preference.usesAgtermTheme(settings, previewing: AppController.themePreviewSettings != nil),
                 overlay: overlay)
             try layers.load(
                 into: cfg,
                 storage: storage,
-                scopedPath: Self.scopedGhosttyConfigPath(settings: settings),
-                loadGlobal: settings.inheritGlobalGhosttyConfig == true ? { ghostty_config_load_default_files(cfg) } : nil)
+                scopedPath: scopedPath,
+                loadGlobal: loadsGlobal ? { ghostty_config_load_default_files(cfg) } : nil)
             let title = try clearStaticTitle(cfg, storage: storage)
             ghostty_config_finalize(cfg)
             staticTitle = title
@@ -163,11 +180,18 @@ final class GhosttyApp: @unchecked Sendable {
         }
     }
 
-    @MainActor private func omarchyColorLayer(enabled: Bool) -> [String] {
+    private static let omarchyKeyBindings = """
+    keybind = shift+enter=csi:13;2u
+    keybind = alt+shift+enter=csi:13;4u
+    keybind = shift+insert=paste_from_clipboard
+
+    """
+
+    @MainActor private func omarchyColorLayer(theme: OmarchyTheme, enabled: Bool) -> [String] {
         if enabled {
             // Omarchy deletes the old directory before publishing its replacement. Any reload
             // in that gap must keep the last published colors, even a signal or appearance reload.
-            let current = OmarchyTheme().colorLines()
+            let current = theme.colorLines()
             if !current.isEmpty { lastOmarchyColors = current }
         } else {
             lastOmarchyColors = []
@@ -199,7 +223,7 @@ final class GhosttyApp: @unchecked Sendable {
     func configWithOverlay(_ overlayText: String, settings: AppSettings? = nil) -> ghostty_config_t? {
         let overlay = overlayText.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
         return buildConfig(
-            settings: settings ?? AppController.resolvedThemeSettings(persisted: linuxSettingsStore().load()),
+            settings: settings ?? AppController.resolvedThemeSettings(persisted: loadLinuxTerminalSettings()),
             isDark: appliedAppearanceSide?.isDark ?? AppController.systemIsDark,
             overlay: overlay)
     }
@@ -284,7 +308,10 @@ final class GhosttyApp: @unchecked Sendable {
             case GHOSTTY_ACTION_OPEN_URL:
                 let value = action.action.open_url
                 if let raw = GhosttyActionDecoder.utf8String(value.url, length: value.len) {
-                    Self.queueTerminalLink(raw, from: Self.wrapper(fromTarget: target))
+                    let surface = Self.wrapper(fromTarget: target)
+                    let source: LinkPolicy.ClickSource = value.kind == GHOSTTY_ACTION_OPEN_URL_KIND_OSC8 ? .osc8
+                        : value.kind == GHOSTTY_ACTION_OPEN_URL_KIND_UNKNOWN && surface?.releasingLinkClick == true ? .detected : .other
+                    Self.queueTerminalLink(raw, source: source, from: surface)
                 }
                 return true
             case GHOSTTY_ACTION_MOUSE_OVER_LINK:

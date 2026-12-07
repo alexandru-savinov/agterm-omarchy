@@ -19,7 +19,8 @@ This repository adds:
 - automatic releases that publish only after native gates pass on both architectures:
   Hyprland in an Arch Linux container with Omarchy's desktop packages;
 - Omarchy-specific fixes, such as the EGL retry for Mesa 26.3.1 ([Rendering](packaging/linux/omarchy.md#rendering))
-  and the HTML overlay paste fix.
+  and the HTML overlay paste fix;
+- an [opt-in Omarchy keymap](packaging/linux/omarchy.md#opt-in-omarchy-keymap) based on Omarchy's tmux and Herdr shortcuts.
 
 Each `omarchy-v*` release carries GitHub build-provenance attestations; see [Releases and verification](#releases-and-verification).
 
@@ -47,16 +48,32 @@ The block runs in a subshell with `set -eu`, so a failed checksum or attestation
 )
 ```
 
-The archive needs GTK4, libadwaita, WebKitGTK 6 and platform system libraries; the installer needs `python3`.
+The archive uses the host's GTK4, libadwaita, WebKitGTK 6.0, libcurl, and other system libraries.
+On Omarchy or Arch, install the main dependencies with `sudo pacman -S --needed gtk4 libadwaita webkitgtk-6.0 curl python`.
+The installer checks the staged binaries for missing shared libraries and loader errors before adding the launcher.
+`ldd` may execute code from the payload.
+Use `--payload` only with trusted archives and verify `SHA256SUMS` and the build attestation first, as shown above.
+If `ldd` is unavailable, it warns and continues.
 The installer puts the runtime under `~/.local/lib/agterm`, commands under `~/.local/bin`,
 and an **agterm** entry in the application launcher.
 It does not change your Hyprland configuration or default terminal.
 Remove it from the same directory with `agterm-release/agterm-omarchy/scripts/install-linux.sh --uninstall`.
 
-If a VM reports `No EGL configuration available` or another OpenGL context error, start agterm with Mesa software rendering:
+Run `agtermctl integration install hooks` as your desktop user to activate status hooks for the installed
+Claude Code, Codex, Pi, and OpenCode agents in one step.
+The command also installs Copilot CLI and Antigravity CLI hooks in existing profiles.
+Use `--only` to activate or remove hooks for Claude Code, Codex, Pi, or OpenCode.
+Pass `--opencode-version skip` to opt out of OpenCode hooks on future installs.
+See [Agent status hooks](packaging/linux/omarchy.md#agent-status-hooks).
+
+If the window stays blank or agterm reports an EGL or OpenGL error, try software rendering.
+Save your work and quit agterm completely, because a new launch while it runs only raises the existing window
+and keeps its renderer. Then, from another terminal, run
 `LIBGL_ALWAYS_SOFTWARE=1 ~/.local/bin/agterm-linux`.
-Add `--software-rendering` to the install command to keep that setting; see
-[Rendering](packaging/linux/omarchy.md#rendering).
+If that works, keep it by reinstalling from the same directory as the install block:
+`agterm-release/agterm-omarchy/scripts/install-linux.sh --payload agterm-release/agterm-stage --software-rendering`.
+The same command with `--default-rendering` switches back; either change applies from the next fresh launch.
+See [Rendering](packaging/linux/omarchy.md#rendering).
 
 To build from source instead, follow the [Omarchy / Arch guide](packaging/linux/omarchy.md):
 
@@ -208,7 +225,7 @@ Code layout:
 
 ### Linux feature parity and platform differences
 
-The `linux-port` branch carries the exact upstream v0.43.0 terminal model and control protocol, including
+The `linux-port` branch carries the exact upstream v0.44.1 terminal model and control protocol, including
 split/scratch/overlay terminals, Quick terminal input and read-back, terminal zoom, fullscreen,
 recently closed sessions with grouped undo, light/dark themes, configurable toolbar and sidebar text,
 recent-session and attention popovers, agent status in the multi-session dashboard, stable pane status
@@ -234,11 +251,23 @@ Attached sessions mirror origin status, context, notifications, HUDs, asks, over
 changes through a presentation stream.
 Remote file pages stream their granted assets and bridge requests from the origin through SSH.
 Companions appear as nested, collapsible rows, including terminal duplicates and temporary page companions.
+Sessions can also live above the named workspaces, without a workspace header.
+Use **New Top-Level Session** in the palette, or `agtermctl session new --workspace root`.
+**Move to…** chooses a workspace or Top-Level Sessions; **Move Under…** nests a row under another session.
+Dragging onto a session nests it; dragging a companion between top-level rows promotes it.
+Attached top-level rows follow newly created or moved origin companions without changing the selected session.
 Closing an attached page view leaves its origin page alive; a parent shell can respawn while its companions remain.
 Remote group attach includes companions with per-member results and can adopt a standalone attached companion
 under its matching parent.
 Local PNG, JPEG, GIF, WebP, and Markdown files open as pages through terminal links or `--image`/`--markdown`.
 On Linux, Ctrl-click supports local paths under `/home`, including plain printed paths and OSC 8 `file://` links.
+An `open` rule in `keymap.conf` can replace the built-in page for a detected file path.
+For example, `open *.txt xdg-open "$AGT_PATH"` runs in your home directory with the clicked pane's `AGT_*` context.
+OSC 8 links keep their built-in route, and remote openers receive a bounded private snapshot of the origin file.
+Ctrl+Shift+V, the Paste palette action, `session paste`, and terminal drops share file-transfer handling.
+Files and folders go to the pane's origin before their paths are pasted; clipboard images stage as PNG files.
+Staged pastes expire after 24 hours, and opener snapshots after one hour.
+External `agterm://session/<UUID>` links select an existing session through the desktop URI handler.
 The macOS automount-root restrictions apply only on macOS; remote file hosts and UNC paths remain blocked on both platforms.
 Markdown uses the bundled renderer with contained local pictures; authored scripts, network resources, and
 the control bridge are unavailable in generated image and Markdown pages.
@@ -343,7 +372,7 @@ What it does:
 - **Remote sessions.** Attach a session from another host through key-based SSH, including its split and companions, with `agtermctl zmx attach --companions`. Status, notifications, HUD, and context follow the origin session.
 - **Three restore modes.** Restore fresh shells, rerun cleanly captured commands, or keep primary and split processes alive with zmx. Linux packages include the pinned zmx runtime.
 - **Agent skill.** An installable skill teaches Claude Code or Codex the control model and the `agtermctl` commands, so an agent running inside agterm can build its own layout, run overlays, manage windows, and show images inline without you explaining the API. On Linux, manage it from **Preferences ▸ Integrations**.
-- **Agent status.** A coding agent reports its state (active, blocked, or completed) onto its session's row, so you can see which of many running agents needs you. On Linux, inspect and install the Claude Code, Codex, Pi, OpenCode, and shell hooks from **Preferences ▸ Integrations**.
+- **Agent status.** A coding agent reports its state (active, blocked, or completed) onto its session's row, so you can see which of many running agents needs you. On Linux, inspect and install the Claude Code, Codex, Pi, OpenCode, GitHub Copilot CLI, Antigravity CLI, and shell hooks from **Preferences ▸ Integrations**.
 
 A lot of "does it have X?" questions have the same answer: bind X yourself. A `command` line in `keymap.conf` turns any shell line into a key chord, and an overlay gives an interactive program a real terminal over the session, so a file manager, a git UI, or a database browser is one line away. Bigger workflows become scripts, which is what the [cookbook](cookbook/) collects.
 
@@ -477,7 +506,7 @@ Each row shows its status and target, and every install, update, or repair prese
 - **Command Line Tool** reports a DEB/RPM-owned `/usr/bin/agtermctl` as package-managed and never replaces it.
   A relocatable tar or development build can create an agterm-owned launcher at `~/.local/bin/agtermctl`.
   Flatpak application paths are sandbox-local, so the app does not create a host launcher into one; install a native package or use the tar archive for a persistent CLI.
-- **Agent Status Hooks** safely installs Claude Code, Codex, Pi, OpenCode, and shell lifecycle hooks, preserves existing settings and file modes, and reports malformed or user-owned conflicts for manual resolution.
+- **Agent Status Hooks** safely installs Claude Code, Codex, Pi, OpenCode, GitHub Copilot CLI, Antigravity CLI, and shell lifecycle hooks, preserves existing settings and file modes, and reports malformed or user-owned conflicts for manual resolution.
   The Preferences action and `agtermctl integration install hooks` intentionally operate offline on host configuration.
   They do not use the control socket or add a `Command` case because requiring a running agterm instance would be less reliable and would put filesystem ownership in the wrong boundary.
   Pi must have created `~/.pi/agent` first; restart Pi or run `/reload` after installation so it loads the managed extension.
@@ -500,7 +529,7 @@ Requirements:
 - SVG image loading at runtime for toolbar and sidebar icons (`librsvg2-common` on Ubuntu/Debian).
 - WebP image loading at runtime for image and Markdown pages (`webp-pixbuf-loader`).
 - zsh, required by the shared `agtermCore` tests.
-- Zig 0.17.0 for Ghostty and Zig 0.16.0 for zmx (install both with mise; set `GHOSTTY_ZIG` when not using mise).
+- Zig 0.17.0 for Ghostty and zmx (install with mise; set `GHOSTTY_ZIG` when not using mise).
 
 ```sh
 scripts/setup-linux.sh
@@ -621,6 +650,7 @@ If Linux-only fixes must follow an already-published upstream-matched release, u
 The release workflow checks out the exact existing tag, reruns shared-core tests and strict SwiftLint,
 builds and validates the release formats, then publishes the x86_64 artifacts, consolidated SHA-256
 checksums, and GitHub build-provenance attestations.
+Rebuilding an existing tag uses the maintained workflow and the exact tagged source without moving the tag.
 Release notes copy the matching upstream product notes, omit its macOS installation boilerplate, and
 append a separate Linux section with formats, compatibility, verification, and source details.
 

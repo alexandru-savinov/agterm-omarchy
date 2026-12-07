@@ -8,17 +8,19 @@ import AppKit
 /// `.claude/rules/control-api.md` owns the contract.
 @MainActor
 enum PaneLead {
+    static let coveredRefusal = "pane is covered while another Mac leads it; take the lead first (session lead)"
     /// Replaces a pane's surface with a fresh attach. Installed once by the app, which owns the factories.
     static var reattach: ((_ old: GhosttySurfaceView, _ claim: Bool) -> Void)?
     /// replace swaps a pane's surface for one built from `launch`, uncovered. Installed once by the app.
     static var replace: ((_ old: GhosttySurfaceView, _ launch: PaneReattach, _ lead: ZmxLeadAttachment) -> GhosttySurfaceView?)?
     /// Tells the pane's store that read-back changed.
     static var roleChanged: ((_ view: GhosttySurfaceView) -> Void)?
-    /// Parks a pane whose ssh lost the connection until the host answers again. Installed by the app.
-    static var waitToReconnect: ((_ view: GhosttySurfaceView, _ cover: Bool) -> Void)?
-    /// Attaches a parked pane again without the claim, covered until its first report when `cover`. False
-    /// when nothing was attached.
-    static var reconnect: ((_ old: GhosttySurfaceView, _ cover: Bool) -> Bool)?
+    /// Parks a pane whose ssh lost the connection until the host answers again, with the nonce of the attach
+    /// that led when it dropped. Installed by the app.
+    static var waitToReconnect: ((_ view: GhosttySurfaceView, _ cover: Bool, _ reclaim: String?) -> Void)?
+    /// Attaches a parked pane again without the claim, covered until its first report when `cover`, taking back
+    /// the lead `reclaim` names while nobody used it since. False when nothing was attached.
+    static var reconnect: ((_ old: GhosttySurfaceView, _ cover: Bool, _ reclaim: String?) -> Bool)?
     /// scratchStopped parks a remote window's scratch whose attach lost its link or ended; false for any other view.
     /// Installed by the app.
     static var scratchStopped: ((_ view: GhosttySurfaceView) -> Bool)?
@@ -56,8 +58,8 @@ enum PaneLead {
     static func linkLost(_ notice: RemoteLinkNotice, from view: GhosttySurfaceView) {
         if !view.isDestroyed, scratchStopped?(view) == true { return }
         guard !view.isDestroyed, let pane = UUID(uuidString: view.paneToken),
-              ZmxLeadBook.shared.states[pane]?.attachment.nonce == notice.nonce else { return }
-        waitToReconnect?(view, ZmxLeadBook.shared.role(pane: pane) != nil || ZmxLeadBook.shared.reattaching(pane: pane))
+              let state = ZmxLeadBook.shared.states[pane], state.attachment.nonce == notice.nonce else { return }
+        waitToReconnect?(view, state.role != nil || state.reattaching, state.reclaimAfterDrop)
     }
 
     /// True when `event` belongs to a takeover or a pane waiting to reconnect, and must not reach the terminal.
@@ -85,11 +87,45 @@ enum PaneLead {
         guard view.leadCovered else { return false }
         // a modifier alone is not the press the cover asks for, and app shortcuts stay the app's
         guard event.type == .keyDown, !event.modifierFlags.contains(.command) else { return true }
-        // already on its way: the fresh surface is covered too until its first report
-        guard !ZmxLeadBook.shared.reattaching(pane: UUID(uuidString: view.paneToken)) else { return true }
         // a key held since before a drop sends only repeats while the pane waits, so it was never latched
         guard !event.isARepeat else { return true }
-        takeoverKeyCode = event.keyCode
+        if take(view) { takeoverKeyCode = event.keyCode }
+        return true
+    }
+
+    /// A click on the pane's cover asks for what its first key asks for: a retry while the pane waits to reconnect,
+    /// else the takeover. The pane is focused first, since the replacement surface takes focus only from one that holds it.
+    static func coverClicked(_ view: GhosttySurfaceView) {
+        view.focusAfterReparent()
+        if !retryReconnect(view) { take(view) }
+    }
+
+    /// A click on the reconnect notice retries now, as its key does, and never takes the lead.
+    static func noticeClicked(_ view: GhosttySurfaceView) {
+        view.focusAfterReparent()
+        retryReconnect(view)
+    }
+
+    /// Makes a waiting pane's next probe due now. False when the pane is not waiting.
+    @discardableResult
+    private static func retryReconnect(_ view: GhosttySurfaceView) -> Bool {
+        guard let pane = UUID(uuidString: view.paneToken), RemoteReconnectBook.shared.waiting(pane: pane) else { return false }
+        RemoteReconnectBook.shared.retryNow(pane: pane, now: Date())
+        return true
+    }
+
+    /// Takes the lead of a covered pane for the cover's key and click. False when there is nothing to ask for:
+    /// the pane is not covered, or a takeover is already on its way.
+    @discardableResult
+    static func take(_ view: GhosttySurfaceView) -> Bool {
+        guard view.leadCovered else { return false }
+        if let pane = UUID(uuidString: view.paneToken), let state = ZmxLeadBook.shared.states[pane], state.reattaching {
+            // a reconnect or the unowned retry claims nothing, so the press makes its first report take the lead;
+            // a takeover is already on its way, its fresh surface covered until that report
+            guard !state.attachment.claim else { return false }
+            ZmxLeadBook.shared.claimOnReport(pane: pane)
+            return true
+        }
         reattach?(view, true)
         return true
     }

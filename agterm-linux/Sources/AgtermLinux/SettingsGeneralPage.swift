@@ -82,6 +82,12 @@ extension AppController {
             cast(sessions),
             W(
                 preferencesSwitch(
+                    "Confirm before quitting", active: settings.confirmQuit ?? true,
+                    handler: unsafeBitCast(onSettingsConfirmQuit, to: GCallback.self))))
+        adw_preferences_group_add(
+            cast(sessions),
+            W(
+                preferencesSwitch(
                     "Allow undo after closing sessions and workspaces",
                     active: settings.closeGraceUndoEnabled ?? true,
                     handler: unsafeBitCast(onSettingsCloseUndo, to: GCallback.self))))
@@ -105,8 +111,8 @@ extension AppController {
         adw_preferences_group_add(
             cast(ghostty),
             W(preferencesSwitch(
-                "Follow the Omarchy theme",
-                subtitle: "Use Omarchy’s live terminal colors when Theme is set to Automatic",
+                "Follow Omarchy",
+                subtitle: "Follow Omarchy’s fonts, padding, cursor blink, and terminal keys. Follow colors with an Automatic theme.",
                 active: OmarchyThemePreference().follows(OmarchyTheme()),
                 handler: unsafeBitCast(onSettingsFollowOmarchy, to: GCallback.self))))
         let edit = OpaquePointer(adw_action_row_new())
@@ -158,6 +164,9 @@ private let onSettingsConfirmClose: @MainActor @convention(c) (OpaquePointer?, O
         controllerForWidget(row)?.setConfirmCloseSession(adw_switch_row_get_active(row) != 0)
     }
 }
+private let onSettingsConfirmQuit: @MainActor @convention(c) (OpaquePointer?, OpaquePointer?, gpointer?) -> Void = { row, _, _ in
+    MainActor.assumeIsolated { controllerForWidget(row)?.setConfirmQuit(adw_switch_row_get_active(row) != 0) }
+}
 private let onSettingsCloseUndo: @MainActor @convention(c) (OpaquePointer?, OpaquePointer?, gpointer?) -> Void = { row, _, _ in
     MainActor.assumeIsolated { controllerForWidget(row)?.setCloseGraceUndo(adw_switch_row_get_active(row) != 0) }
 }
@@ -183,7 +192,7 @@ private let onSettingsFollowOmarchy: @MainActor @convention(c) (OpaquePointer?, 
         do {
             try OmarchyThemePreference().save(enabled)
         } catch {
-            controller.showToast("Could not save the Omarchy theme preference")
+            controller.showToast("Could not save the Omarchy appearance preference")
             return
         }
         if enabled { OmarchyThemeObserver.shared.start() } else { OmarchyThemeObserver.shared.stop() }
