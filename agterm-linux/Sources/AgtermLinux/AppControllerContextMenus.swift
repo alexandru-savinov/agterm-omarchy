@@ -86,6 +86,8 @@ extension AppController {
                 }
             }
         }
+        // TEMPORARY #527 probe trace (probe/527-ab only, never merged).
+        FileHandle.standardError.write(Data("AB527-TRACE present-row-menu uptime=\(ProcessInfo.processInfo.systemUptime)\n".utf8))
         presentContextMenu(menu, on: row, x: x, y: y, keepingCapture: heldSearchEntry)
     }
 

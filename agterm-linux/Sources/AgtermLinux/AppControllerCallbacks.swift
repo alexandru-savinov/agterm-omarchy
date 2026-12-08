@@ -281,6 +281,8 @@ let onSessionRowRelease: @MainActor @convention(c) (OpaquePointer?, Int32, Doubl
 }
 
 let onSessionRowContextClick: @MainActor @convention(c) (OpaquePointer?, Int32, Double, Double, gpointer?) -> Void = { gesture, _, x, y, data in
+    // TEMPORARY #527 probe trace (probe/527-ab only, never merged).
+    FileHandle.standardError.write(Data("AB527-TRACE context-click x=\(x) y=\(y) uptime=\(ProcessInfo.processInfo.systemUptime)\n".utf8))
     guard let gesture, let data else { return }
     MainActor.assumeIsolated {
         controllerForEventController(gesture)?.showRowContextMenu(row: OpaquePointer(data), x: x, y: y)
