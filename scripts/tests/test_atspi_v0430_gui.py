@@ -13,7 +13,7 @@ SESSION = "GUI acceptance"
 NEIGHBOR = "Neighboring session"
 CONVERT = "Convert to Companion"
 MOVE = "Move Under…"
-OFFSETS = (0, 8, -8, 16, 24)
+TOOLTIP = "12582933:59x31+287+257"
 MENU_NAME = "Session context menu"
 
 
@@ -23,8 +23,6 @@ def load_menu_legs(namespace):
     smoke = ast.parse(smoke_source.read_text())
     helpers = [node for node in smoke.body if isinstance(node, ast.FunctionDef)
                and node.name in {"wait_for", "right_click", "collect", "named"}]
-    helpers += [node for node in smoke.body if isinstance(node, ast.Assign)
-                and any(isinstance(target, ast.Name) and target.id == "ABSOLUTE_DYS" for target in node.targets)]
     exec(compile(ast.Module(body=helpers, type_ignores=[]), str(smoke_source), "exec"), namespace)
 
     helpers = [node for node in gui.body if isinstance(node, ast.FunctionDef)
@@ -61,8 +59,10 @@ def accessible(role, name="", children=lambda: []):
 
 
 class Sidebar:
-    def __init__(self, menu_item, *, opens=True, target_top=108):
+    def __init__(self, menu_item, *, opens=True, target_top=108, covering=()):
         self.menu_item = menu_item
+        self.covering = list(covering)
+        self.slept = []
         self.opens = opens
         self.target_top = target_top
         self.clock = 0.0
@@ -94,9 +94,11 @@ class Sidebar:
         y = min(100, 94 + self.samples * 2)
         return SimpleNamespace(x=5, y=y, width=100, height=14)
 
-    def click(self, provider, pid, window_title=None, button="right", dy=0):
+    def click(self, provider, pid, window_title=None, button="right", dy=0, before_press=None):
         bounds = provider().get_component_iface().get_extents("screen")
         self.probes.append((dy, bounds.y))
+        if before_press:
+            before_press(bounds.x + bounds.width // 2, bounds.y + bounds.height // 2 + dy)
         self.clicked_at = self.clock
         if button == "right" and self.opens and self.menu_owner is None:
             pointer_y = bounds.y + bounds.height // 2 + dy
@@ -113,6 +115,7 @@ class Sidebar:
         self.activated.append(button.name)
 
     def sleep(self, seconds):
+        self.slept.append((self.clock, seconds))
         self.clock += seconds
 
     def run_leg(self, action):
@@ -123,6 +126,7 @@ class Sidebar:
             time=SimpleNamespace(monotonic=lambda: self.clock, sleep=self.sleep),
             sidebar_session_row=lambda app, name: self.rows.get(name),
             mouse_click=self.click, press_escape=self.escape, activate=self.activate,
+            override_redirect_windows_at=lambda x, y: list(self.covering),
         )
         steps = load_menu_legs(namespace)[action]
         exec(compile(ast.Module(body=steps, type_ignores=[]), str(GUI_SOURCE), "exec"), namespace)
@@ -144,25 +148,37 @@ class SessionMenuTests(unittest.TestCase):
         self.assertEqual(sidebar.dismissed, [])
         self.assertEqual(sidebar.activated, [])
 
-    def test_move_under_recovers_from_neighboring_menu(self):
-        sidebar = Sidebar(MOVE)
+    def test_move_under_opens_from_one_click_after_the_tooltip_dwell(self):
+        sidebar = Sidebar(MOVE, target_top=100)
         sidebar.run_leg(MOVE)
-        self.assertEqual(sidebar.probes, [(0, 100), (8, 100)])
-        self.assertEqual(sidebar.dismissed, [NEIGHBOR])
+        self.assertEqual(sidebar.probes, [(0, 100)])
+        self.assertIn(0.8, [seconds for _, seconds in sidebar.slept])
+        self.assertGreaterEqual(sidebar.clicked_at, max(at + seconds for at, seconds in sidebar.slept if seconds == 0.8))
+        self.assertEqual(sidebar.dismissed, [])
         self.assertEqual(sidebar.activated, [MOVE])
 
-    def test_open_menu_without_move_under_at_every_offset_fails_with_main_message(self):
-        sidebar = Sidebar(None, target_top=100)
-        with self.assertRaises(AssertionError) as error:
+    def test_neighboring_menu_fails_without_an_offset_sweep(self):
+        sidebar = Sidebar(MOVE)
+        with self.assertRaisesRegex(AssertionError, f"^missing real GUI button: {MOVE} "):
             sidebar.run_leg(MOVE)
-        self.assertEqual(str(error.exception), f"missing real GUI button: {MOVE}")
-        self.assertEqual(sidebar.probes, [(dy, 100) for dy in OFFSETS])
-        self.assertEqual(len(sidebar.dismissed), len(OFFSETS))
-        self.assertNotIn(None, sidebar.dismissed)
-        for elapsed in sidebar.waits:
-            self.assertAlmostEqual(elapsed, 12, delta=0.11)
+        self.assertEqual(sidebar.probes, [(0, 100)])
+        self.assertEqual(sidebar.dismissed, [])
         self.assertEqual(sidebar.activated, [])
 
+    def test_missing_menu_names_the_window_over_the_press_point(self):
+        sidebar = Sidebar(None, target_top=100, covering=[TOOLTIP])
+        with self.assertRaises(AssertionError) as error:
+            sidebar.run_leg(MOVE)
+        self.assertIn(f"missing real GUI button: {MOVE}", str(error.exception))
+        self.assertIn(TOOLTIP, str(error.exception))
+        self.assertEqual(sidebar.probes, [(0, 100)])
+
+    def test_press_under_an_override_redirect_window_fails_even_when_the_menu_opens(self):
+        sidebar = Sidebar(MOVE, target_top=100, covering=[TOOLTIP])
+        with self.assertRaises(AssertionError) as error:
+            sidebar.run_leg(MOVE)
+        self.assertIn(f"press point was under ['{TOOLTIP}']", str(error.exception))
+        self.assertEqual(sidebar.activated, [])
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,12 +1,15 @@
 """User-driven v0.42/v0.43 acceptance against real GTK and WebKit widgets."""
 
+import ctypes
+import ctypes.util
 import os
 from pathlib import Path
 import subprocess
 import shlex
+import time
 
-from atspi_smoke import (ABSOLUTE_DYS, Atspi, activate, collect, describe_tree, launch, mouse_click,
-                         mouse_drag, press_escape, press_x11_key, raw_control_json, right_click,
+from atspi_smoke import (Atspi, activate, collect, describe_tree, launch, mouse_click,
+                         mouse_drag, press_x11_key, raw_control_json, right_click,
                          sidebar_session_row, sidebar_session_row_label, stop, type_x11_text, wait_for)
 
 
@@ -30,6 +33,63 @@ def wait_for_stable_row(session_row):
         return settled
 
     wait_for(row_settled, "companion row did not settle before opening its context menu")
+
+
+class _XWindowAttributes(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_int), ("y", ctypes.c_int), ("width", ctypes.c_int), ("height", ctypes.c_int),
+                ("border_width", ctypes.c_int), ("depth", ctypes.c_int), ("visual", ctypes.c_void_p),
+                ("root", ctypes.c_ulong), ("class_", ctypes.c_int), ("bit_gravity", ctypes.c_int),
+                ("win_gravity", ctypes.c_int), ("backing_store", ctypes.c_int), ("backing_planes", ctypes.c_ulong),
+                ("backing_pixel", ctypes.c_ulong), ("save_under", ctypes.c_int), ("colormap", ctypes.c_ulong),
+                ("map_installed", ctypes.c_int), ("map_state", ctypes.c_int), ("all_event_masks", ctypes.c_long),
+                ("your_event_mask", ctypes.c_long), ("do_not_propagate_mask", ctypes.c_long),
+                ("override_redirect", ctypes.c_int), ("screen", ctypes.c_void_p)]
+
+
+_X11 = {}
+
+
+def override_redirect_windows_at(x, y):
+    """Mapped override-redirect top-level X windows (tooltips, popups) whose rectangle holds the root point.
+
+    A press there never reaches the main window. Read through libX11 because the CI image has no x11-utils.
+    """
+    if not _X11:
+        lib = ctypes.cdll.LoadLibrary(ctypes.util.find_library("X11") or "libX11.so.6")
+        lib.XOpenDisplay.restype = ctypes.c_void_p
+        lib.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        lib.XDefaultRootWindow.restype = ctypes.c_ulong
+        lib.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+        lib.XQueryTree.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong),
+                                   ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.POINTER(ctypes.c_ulong)),
+                                   ctypes.POINTER(ctypes.c_uint)]
+        lib.XGetWindowAttributes.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(_XWindowAttributes)]
+        lib.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        lib.XFree.argtypes = [ctypes.c_void_p]
+        # Xlib's default handler exits the process when a listed window is destroyed before it is read.
+        _X11["handler"] = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)(lambda display, event: 0)
+        lib.XSetErrorHandler(_X11["handler"])
+        display = lib.XOpenDisplay(None)
+        assert display, "XOpenDisplay failed"
+        _X11.update(lib=lib, display=display, root=lib.XDefaultRootWindow(display))
+    lib, display = _X11["lib"], _X11["display"]
+    root, parent, children, count = ctypes.c_ulong(), ctypes.c_ulong(), ctypes.POINTER(ctypes.c_ulong)(), ctypes.c_uint()
+    lib.XSync(display, 0)
+    if not lib.XQueryTree(display, _X11["root"], ctypes.byref(root), ctypes.byref(parent), ctypes.byref(children),
+                          ctypes.byref(count)):
+        return []
+    windows = [children[index] for index in range(count.value)]
+    if children:
+        lib.XFree(children)
+    found = []
+    for window in windows:
+        attributes = _XWindowAttributes()
+        if (lib.XGetWindowAttributes(display, window, ctypes.byref(attributes)) and attributes.override_redirect
+                and attributes.map_state == 2  # IsViewable
+                and attributes.x <= x < attributes.x + attributes.width
+                and attributes.y <= y < attributes.y + attributes.height):
+            found.append(f"{window}:{attributes.width}x{attributes.height}+{attributes.x}+{attributes.y}")
+    return found
 
 
 def verify_v0430_gui(env, state):
@@ -123,15 +183,18 @@ def verify_v0430_gui(env, state):
             return sidebar_session_row(app, "GUI acceptance")
 
         wait_for_stable_row(companion_row)
-        for dy in ABSOLUTE_DYS:
-            right_click(companion_row, process.pid, dy=dy)
-            move_under = button("Move Under…", required=False)
-            if move_under is not None:
-                activate(move_under)
-                break
-            press_escape(process.pid)
-        else:
-            raise AssertionError("missing real GUI button: Move Under…")
+        # #527: conversion inserts the parent's row, so the pointer parked by the first click sits one row above the
+        # companion. Dwelling past GTK's 500 ms tooltip delay maps that row's tooltip over the companion's centre
+        # every run instead of only on slow runners. One click, no offset sweep: it must reach the row itself.
+        time.sleep(0.8)
+        covering = []
+        right_click(companion_row, process.pid,
+                    before_press=lambda x, y: covering.extend(override_redirect_windows_at(x, y)))
+        move_under = button("Move Under…", required=False)
+        assert move_under is not None, (
+            f"missing real GUI button: Move Under… (override-redirect windows over the press point: {covering or 'none'})")
+        assert not covering, f"Move Under… opened, but the press point was under {covering}"
+        activate(move_under)
         type_x11_text("GUI destination", process.pid)
         wait_for(lambda: collect(app, role="label", name="GUI destination"), "companion destination chooser missing")
         press_x11_key("Return", process.pid)

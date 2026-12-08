@@ -437,7 +437,7 @@ def focus_accessible_window(window, process_id):
 
 
 def mouse_click(node_provider, process_id, window_title=None, button="right", count=1, dy=0,
-                modifier=None, x_fraction=0.5):
+                modifier=None, x_fraction=0.5, before_press=None):
     """Send a real pointer click to an accessible in one exact GTK window.
 
     `count=2` sends the clicks inside GTK's double-click interval so a name label's
@@ -446,7 +446,8 @@ def mouse_click(node_provider, process_id, window_title=None, button="right", co
     pixels (observed ~8px on GTK 4.22/X11), which a small-target caller can calibrate away by
     probing offsets until the click's observable effect lands. `modifier` (e.g. "shift") holds
     a modifier key around the click so GTK sees a modified press. `x_fraction` places the click
-    horizontally within the target's width (default: center).
+    horizontally within the target's width (default: center). On X11, `before_press(x, y)` runs with the
+    root press point right before the button goes down, so a caller can check what is under it.
     """
     if window_title and not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
         app = wait_for(lambda: find_app(process_id), "agterm app disappeared before pointer input")
@@ -561,6 +562,8 @@ def mouse_click(node_provider, process_id, window_title=None, button="right", co
     if count > 1:
         click += ["--repeat", str(count), "--delay", "50"]
     hold = ["keydown", modifier] if modifier else []
+    if before_press:
+        before_press(x, y)
     try:
         subprocess.run(
             # XTest preserves event order. --sync waits for a movement event forever when the
@@ -583,8 +586,9 @@ def mouse_click(node_provider, process_id, window_title=None, button="right", co
             )
 
 
-def right_click(node_provider, process_id, window_title=None, dy=0):
-    mouse_click(node_provider, process_id, window_title=window_title, button="right", dy=dy)
+def right_click(node_provider, process_id, window_title=None, dy=0, before_press=None):
+    mouse_click(node_provider, process_id, window_title=window_title, button="right", dy=dy,
+                before_press=before_press)
 
 
 def window_bounds(provider, what, timeout=8):
