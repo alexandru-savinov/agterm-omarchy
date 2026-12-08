@@ -105,8 +105,7 @@ def verify_probe527(env, state, arm):
     # Event tracing for the app under test only. atspi_smoke.main() scrubs ambient GDK_DEBUG; LinuxGdkPolicy
     # appends its own 4.14 tokens to this value rather than replacing it.
     env = dict(env, GDK_DEBUG="events")
-    launch_offset = stderr_offset()
-    process, app = launch(env)
+    process = app = None
     expected = NEGATIVE_ITEM if arm == "X" else MOVE_UNDER
     results = []
     keyboard_menu = {}
@@ -132,30 +131,54 @@ def verify_probe527(env, state, arm):
     def source_row():
         return sidebar_session_row(app, SOURCE_NAME)
 
-    def tooltip_roles():
-        """Top-level accessibles other than the main frame that carry a 'GUI acceptance' label (GtkTooltipWindow)."""
-        roles = []
+    def tooltip_labels():
+        """Labels on top-level accessibles other than the main frame (a mapped GtkTooltipWindow shows up here)."""
+        labels = []
         for index in range(app.get_child_count()):
             try:
                 top = app.get_child_at_index(index)
                 if top.get_role_name() == "frame":
                     continue
-                if collect(top, role="label", name=SOURCE_NAME):
-                    roles.append(top.get_role_name())
+                labels += [f"{top.get_role_name()}:{label.get_name()}" for label in collect(top, role="label")]
             except Exception:
                 pass
-        return roles
+        return labels
 
-    def keyboard_convert():
-        """Down until 'Convert to Companion' carries FOCUSED, then Return. Never falls back to do_action."""
+    def menu_items():
+        items = [item for item in collect(app) if item.get_role_name() in MENU_ROLES and item.get_name() in ROW_MENU_ITEMS]
+        return items
+
+    def highlighted(item):
+        states = item.get_state_set()
+        return any(states.contains(state) for state in (Atspi.StateType.FOCUSED, Atspi.StateType.SELECTED,
+                                                         Atspi.StateType.ARMED))
+
+    def keyboard_convert(number):
+        """Keyboard only (never do_action): Down until 'Convert to Companion' is highlighted, then Return.
+        GTK may publish no highlight state on popover items; then navigate by the item's menu position."""
+        names = [item.get_name() for item in menu_items()]
+        target = names.index("Convert to Companion") if "Convert to Companion" in names else 0
         for presses in range(1, 10):
             xdo("key", "Down")
             time.sleep(0.15)
-            item = menu_item("Convert to Companion")
-            if item is not None and item.get_state_set().contains(Atspi.StateType.FOCUSED):
+            items = menu_items()
+            if number == 0 and presses <= 2:
+                out(f"AB527 kb-states i={number} press={presses} " + "; ".join(
+                    f"{item.get_name()}={[str(state).rsplit('.', 1)[-1] for state in item.get_state_set().get_states()]}"
+                    for item in items))
+            lit = [item.get_name() for item in items if highlighted(item)]
+            if lit == ["Convert to Companion"]:
                 xdo("key", "Return")
-                return presses
-        raise AssertionError("keyboard never focused 'Convert to Companion' (no FOCUSED state after 9 Down)")
+                return f"state:{presses}"
+            if lit:
+                continue
+            if presses == 1:
+                for _ in range(target):
+                    xdo("key", "Down")
+                    time.sleep(0.15)
+                xdo("key", "Return")
+                return f"position:{1 + target}(menu={names})"
+        raise AssertionError("keyboard never highlighted 'Convert to Companion' after 9 Down")
 
     def probe_keyboard_menu():
         """Once per arm-B run: does any key open the session-row menu? (Expected: no.)"""
@@ -176,9 +199,13 @@ def verify_probe527(env, state, arm):
         nonlocal tree_dumped
         record = {"i": number, "opened": False, "tooltip": False, "handler": 0, "presented": 0,
                   "gdk_events": 0, "error": None}
+        nonlocal process, app
         identity = destination = None
         try:
             xdo("mousemove", "0", "0")  # click 1 always arrives with real motion
+            process, app = launch(env)  # fresh app per iteration: no state carries between iterations
+            record["main_window"] = subprocess.run(["xdotool", "getactivewindow"], capture_output=True,
+                                                   text=True, check=False).stdout.strip()
             identity = request("session.new", args={"name": SOURCE_NAME})["id"]
             request("session.select", identity)
             wait_for(source_row, "source row missing")
@@ -191,7 +218,7 @@ def verify_probe527(env, state, arm):
                 time.sleep(0.3)
                 xdo("click", "3")
                 wait_for(lambda: menu_item("Convert to Companion"), "click 1 opened no menu")
-                record["kb_presses"] = keyboard_convert()
+                record["kb"] = keyboard_convert(number)
             else:
                 mouse_click(source_row, process.pid, button="right")
                 activate(wait_for(lambda: menu_item("Convert to Companion"), "click 1 opened no menu"))
@@ -202,9 +229,9 @@ def verify_probe527(env, state, arm):
             wait_for(lambda: menu_item(MOVE_UNDER) is None and menu_item("Convert to Companion") is None,
                      "a row menu node was still present before click 2", timeout=3)
             time.sleep(0.8)
-            roles = tooltip_roles()
-            record["tooltip"] = bool(roles)
-            record["tooltip_roles"] = roles
+            labels = tooltip_labels()
+            record["tooltip"] = any(label.endswith(":" + SOURCE_NAME) for label in labels)
+            record["tooltip_labels"] = labels
             if not tree_dumped:
                 tree_dumped = True
                 out(f"AB527 tree-after-dwell arm={arm} i={number} (tooltip rule check)")
@@ -213,6 +240,7 @@ def verify_probe527(env, state, arm):
             record["extents2"] = extents2
             px, py = pointer()
             record["pointer_delta"] = (px - x, py - y)
+            record["target"] = (x, y)
             offset = stderr_offset()
             if arm == "A":
                 right_click(source_row, process.pid, dy=0)
@@ -233,6 +261,9 @@ def verify_probe527(env, state, arm):
             record["presented"] = sum("AB527-TRACE present-row-menu" in line for line in lines)
             record["gdk_events"] = sum(bool(GDK_EVENT_LINE.search(line)) and "AB527" not in line for line in lines)
             shown = [line for line in lines if EVENT_LINE.search(line)]
+            presses = [match.group(1) for match in re.finditer(r"button press:\s*window (\d+)", "\n".join(lines))]
+            record["press_windows"] = presses
+            record["press_on_main"] = bool(presses) and presses[-1] == record.get("main_window")
             out(f"AB527 trace arm={arm} i={number} stderr_lines={len(lines)} matched={len(shown)}")
             for line in shown[:40]:
                 out(f"AB527 |   {line[:220]}")
@@ -242,15 +273,12 @@ def verify_probe527(env, state, arm):
             record["error"] = f"{type(error).__name__}: {error}"
         finally:
             try:
-                press_escape(process.pid)
-                wait_for(lambda: any_row_menu_item() is None, "row menu did not close after Escape", timeout=3)
-                for target in (destination, identity):
-                    if target is not None and row(target) is not None:
-                        request("session.close", target)
-                wait_for(lambda: all(row(target) is None for target in (destination, identity) if target),
-                         "probe sessions did not close")
+                if process is not None:
+                    press_escape(process.pid)
+                    stop(process)
             except Exception as error:
                 record["error"] = (record["error"] or "") + f" | cleanup {type(error).__name__}: {error}"
+            process = app = None
         out("AB527 iter " + " ".join(f"{key}={value!r}" for key, value in record.items()))
         return record
 
@@ -258,15 +286,20 @@ def verify_probe527(env, state, arm):
         return extents[1] + max(1, extents[3] // 2) if extents else None
 
     try:
-        Atspi_stderr_lines = stderr_since(launch_offset)
-        gdk_banner = [line for line in Atspi_stderr_lines if "GDK_DEBUG" in line or "G_ENABLE_DEBUG" in line]
-        for line in gdk_banner[:5]:
-            out(f"AB527 gdk-debug-banner | {line[:220]}")
         if arm == "B":
+            launch_offset = stderr_offset()
             try:
+                process, app = launch(env)
+                for line in stderr_since(launch_offset):
+                    if "GDK_DEBUG" in line:
+                        out(f"AB527 gdk-debug-banner | {line[:220]}")
                 probe_keyboard_menu()
             except Exception as error:
                 out(f"AB527 keyboard-menu arm=B error={type(error).__name__}: {error}")
+            finally:
+                if process is not None:
+                    stop(process)
+                process = app = None
         for number in range(ITERATIONS):
             results.append(iteration(number))
     finally:
@@ -286,10 +319,12 @@ def verify_probe527(env, state, arm):
             chains = [item["chain_ms"] for item in valid if "chain_ms" in item]
             summary += (f" chain_ms_min={min(chains) if chains else 'n/a'} "
                         f"chain_ms_max={max(chains) if chains else 'n/a'}")
+        summary += f" press_on_main={sum(1 for item in valid if item.get('press_on_main'))}/{len(valid)}"
         if arm == "B":
             summary += f" keyboard_menu={keyboard_menu or 'error'}"
         out(summary)
-        stop(process)
+        if process is not None:
+            stop(process)
     opened = sum(item["opened"] for item in results)
     errors = [item["error"] for item in results if item["error"]]
     assert not errors, f"AB527 arm={arm}: {len(errors)} invalid iteration(s), first: {errors[0]}"
