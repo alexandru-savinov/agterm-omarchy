@@ -56,6 +56,15 @@ Targeted runs execute each scenario once so they can reproduce these failures di
 | aarch64 | `window-close-cancel` — `session {session_id} never answered before` | One fixture shell did not write its marker before the quit prompt. The run passed on a rerun. This signature requires a UUID and applies only to the initial `before` probe. Capture shell readiness and command delivery if it recurs. [#520](https://github.com/alexandru-savinov/agterm-omarchy/actions/runs/44922154376/job/136901728962). |
 | x86_64 | `remote-v0391` — `viewer did not reclaim the respawned pane` | The origin had a new running, realized pane while the viewer still lacked lead. Capture the origin respawn generation and viewer held-exit, reattach and lead acknowledgement on recurrence. [Failing trace](https://github.com/alexandru-savinov/agterm-omarchy/actions/runs/44899076121/job/136831561165), [#517 comparison](https://github.com/alexandru-savinov/agterm-omarchy/issues/517#issuecomment-7062856643). |
 
+### Understood: `v0430-gui` — `missing real GUI button: Move Under…` (#527)
+
+"Convert to Companion" inserts the parent's row, so the companion row moves down 30px while the pointer parked by
+the first right-click stays on the row above. After GTK's 500 ms delay that row's tooltip, an override-redirect
+window, maps over the companion's centre, and a jump onto that centre presses the tooltip instead of the row
+([probe #571](https://github.com/alexandru-savinov/agterm-omarchy/pull/571)). X11 right-clicks now leave the
+target row and re-enter it in 4px `--sync` steps, and the scenario forces the dwell, clicks once at dy=0 and asserts
+that no override-redirect window covered the press point. Its offset sweep and retry entry are gone.
+
 ## How these were found
 
 - **Raw job logs name the failing test.** Read them with

@@ -180,5 +180,53 @@ class SessionMenuTests(unittest.TestCase):
         self.assertIn(f"press point was under ['{TOOLTIP}']", str(error.exception))
         self.assertEqual(sidebar.activated, [])
 
+
+def load_approach(pointer, calls):
+    smoke_source = TESTS / "atspi_smoke.py"
+    smoke = ast.parse(smoke_source.read_text())
+    nodes = [node for node in smoke.body if (isinstance(node, ast.FunctionDef) and node.name == "approach_pointer")
+             or (isinstance(node, ast.Assign) and any(getattr(target, "id", "") == "POINTER_STEP"
+                                                      for target in node.targets))]
+    fake = SimpleNamespace(
+        DEVNULL=None, TimeoutExpired=TimeoutError,
+        check_output=lambda command, text: f"X={pointer[0]}\nY={pointer[1]}\nSCREEN=0\nWINDOW=7\n",
+        run=lambda command, **options: calls.append(command))
+    namespace = {"subprocess": fake}
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(smoke_source), "exec"), namespace)
+    return namespace["approach_pointer"]
+
+
+class PointerApproachTests(unittest.TestCase):
+    def path(self, pointer, target=(295, 270), top=256):
+        calls = []
+        load_approach(pointer, calls)(*target, top)
+        self.assertEqual(len(calls), 1)
+        moves = calls[0][1:]
+        self.assertEqual(moves[0::4], ["mousemove"] * (len(moves) // 4))
+        self.assertEqual(moves[1::4], ["--sync"] * (len(moves) // 4))
+        return [(int(x), int(y)) for x, y in zip(moves[2::4], moves[3::4])]
+
+    def assert_small_distinct_steps(self, pointer, points):
+        for before, after in zip([pointer, *points], points):
+            self.assertNotEqual(before, after)
+            self.assertLessEqual(max(abs(after[0] - before[0]), abs(after[1] - before[1])), 4)
+
+    def test_parked_pointer_above_the_row_walks_down_onto_its_centre(self):
+        points = self.path((295, 240))
+        self.assert_small_distinct_steps((295, 240), points)
+        self.assertEqual(points[-1], (295, 270))
+
+    def test_pointer_already_on_the_target_leaves_the_row_and_comes_back(self):
+        points = self.path((295, 270))
+        self.assert_small_distinct_steps((295, 270), points)
+        self.assertLess(min(y for _, y in points), 256)
+        self.assertEqual(points[-1], (295, 270))
+
+    def test_distant_pointer_never_jumps(self):
+        points = self.path((0, 0))
+        self.assert_small_distinct_steps((0, 0), points)
+        self.assertEqual(points[-1], (295, 270))
+
+
 if __name__ == "__main__":
     unittest.main()

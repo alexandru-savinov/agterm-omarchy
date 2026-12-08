@@ -562,13 +562,18 @@ def mouse_click(node_provider, process_id, window_title=None, button="right", co
     if count > 1:
         click += ["--repeat", str(count), "--delay", "50"]
     hold = ["keydown", modifier] if modifier else []
+    if button == "right":
+        approach_pointer(x, y, int(origin["Y"]) + local.y - frame_y)
+        chain = ["xdotool", *hold, *click, str(number)]
+    else:
+        # XTest preserves event order. --sync waits for a movement event forever when the
+        # pointer is already on the target, which is common when reopening a row menu.
+        chain = ["xdotool", *hold, "mousemove", str(x), str(y), *click, str(number)]
     if before_press:
         before_press(x, y)
     try:
         subprocess.run(
-            # XTest preserves event order. --sync waits for a movement event forever when the
-            # pointer is already on the target, which is common when reopening a row menu.
-            ["xdotool", *hold, "mousemove", str(x), str(y), *click, str(number)],
+            chain,
             check=True,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -584,6 +589,37 @@ def mouse_click(node_provider, process_id, window_title=None, button="right", co
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
+
+
+POINTER_STEP = 4
+
+
+def approach_pointer(x, y, top):
+    """Leave the target row upward, then re-enter it in small synchronized steps (X11, right-clicks; #527).
+
+    A pointer parked on a row maps that row's tooltip after 500 ms, just below itself: over the next row's
+    centre. A jump onto that centre lands on the tooltip's override-redirect window and the press never
+    reaches the row, while GTK hides the tooltip once it sees the pointer move over the main window. Every
+    step is a distinct point, so `--sync` cannot wait forever on a pointer already in place.
+    """
+    location = dict(line.split("=", 1) for line in subprocess.check_output(
+        ["xdotool", "getmouselocation", "--shell"], text=True).splitlines() if "=" in line)
+    current = (int(location["X"]), int(location["Y"]))
+    moves = []
+    for start, end in ((current, (x, max(0, top - 2 * POINTER_STEP))), (None, (x, y))):
+        start = start or current
+        count = max(1, -(-max(abs(end[0] - start[0]), abs(end[1] - start[1])) // POINTER_STEP))
+        for index in range(1, count + 1):
+            point = (start[0] + (end[0] - start[0]) * index // count, start[1] + (end[1] - start[1]) * index // count)
+            if point != current:
+                moves += ["mousemove", "--sync", str(point[0]), str(point[1])]
+                current = point
+    if moves:
+        try:
+            subprocess.run(["xdotool", *moves], check=True, timeout=30,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except subprocess.TimeoutExpired as error:
+            raise AssertionError(f"the pointer approach to {x},{y} stalled") from error
 
 
 def right_click(node_provider, process_id, window_title=None, dy=0, before_press=None):
