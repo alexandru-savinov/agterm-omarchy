@@ -10,6 +10,8 @@ Arms (one scenario each; every iteration launches a fresh app on a fresh state d
      (rows are focusable=FALSE; Shift+F10 and Menu are tried once per run), and keyboard choice of "Convert to
      Companion" never converted in run 48156160948, so B converts over AT-SPI like A and C.
   C  click 2 = the proposed fix, one chain: `xdotool mousemove X-1 Y-1 mousemove --sync X Y click 3`.
+  D  click 2 = bare `xdotool click 3` at the parked spot (no mousemove at all after click 1).
+  E  click 2 = stepped `--sync` moves straight down from the parked spot to the new row centre, then click 3.
   X  red control: arm C, but waiting for a menu item that does not exist. Must report opened=0/N.
 
 Evidence per click comes from the app's stderr (shared file named by AGTERM_UI_APP_STDERR): the temporary
@@ -19,7 +21,10 @@ printed to stdout, filtered, so it lands in the job log even when the job passes
 """
 
 import os
+import ctypes
+import ctypes.util
 import re
+import shutil
 import subprocess
 import time
 
@@ -40,6 +45,125 @@ EVENT_LINE = re.compile(r"AB527-TRACE|button|press|release|motion|enter|leave|cr
                         re.IGNORECASE)
 GDK_EVENT_LINE = re.compile(r"(button|motion|enter|leave|crossing).*(notify|press|release)|"
                             r"(notify|press|release).*(button|motion|enter|leave)", re.IGNORECASE)
+
+
+class _XWindowAttributes(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_int), ("y", ctypes.c_int), ("width", ctypes.c_int), ("height", ctypes.c_int),
+                ("border_width", ctypes.c_int), ("depth", ctypes.c_int), ("visual", ctypes.c_void_p),
+                ("root", ctypes.c_ulong), ("class_", ctypes.c_int), ("bit_gravity", ctypes.c_int),
+                ("win_gravity", ctypes.c_int), ("backing_store", ctypes.c_int), ("backing_planes", ctypes.c_ulong),
+                ("backing_pixel", ctypes.c_ulong), ("save_under", ctypes.c_int), ("colormap", ctypes.c_ulong),
+                ("map_installed", ctypes.c_int), ("map_state", ctypes.c_int), ("all_event_masks", ctypes.c_long),
+                ("your_event_mask", ctypes.c_long), ("do_not_propagate_mask", ctypes.c_long),
+                ("override_redirect", ctypes.c_int), ("screen", ctypes.c_void_p)]
+
+
+class _XClassHint(ctypes.Structure):
+    _fields_ = [("res_name", ctypes.c_char_p), ("res_class", ctypes.c_char_p)]
+
+
+class X11:
+    """Direct libX11 reads (xwininfo/xprop equivalents; x11-utils is not in the CI image)."""
+    MAP_STATES = {0: "IsUnmapped", 1: "IsUnviewable", 2: "IsViewable"}
+
+    def __init__(self):
+        lib = ctypes.cdll.LoadLibrary(ctypes.util.find_library("X11") or "libX11.so.6")
+        lib.XOpenDisplay.restype = ctypes.c_void_p
+        lib.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        lib.XDefaultRootWindow.restype = ctypes.c_ulong
+        lib.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+        lib.XQueryTree.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong),
+                                   ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.POINTER(ctypes.c_ulong)),
+                                   ctypes.POINTER(ctypes.c_uint)]
+        lib.XGetWindowAttributes.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(_XWindowAttributes)]
+        lib.XTranslateCoordinates.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_int,
+                                              ctypes.c_int, ctypes.POINTER(ctypes.c_int),
+                                              ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_ulong)]
+        lib.XInternAtom.restype = ctypes.c_ulong
+        lib.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+        lib.XGetAtomName.restype = ctypes.c_void_p
+        lib.XGetAtomName.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        lib.XGetWindowProperty.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_long,
+                                           ctypes.c_long, ctypes.c_int, ctypes.c_ulong,
+                                           ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_int),
+                                           ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong),
+                                           ctypes.POINTER(ctypes.c_void_p)]
+        lib.XGetClassHint.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(_XClassHint)]
+        lib.XFree.argtypes = [ctypes.c_void_p]
+        lib.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        self.lib = lib
+        self.display = lib.XOpenDisplay(None)
+        assert self.display, "XOpenDisplay failed"
+        self.root = lib.XDefaultRootWindow(self.display)
+        self.type_atom = lib.XInternAtom(self.display, b"_NET_WM_WINDOW_TYPE", 0)
+        # Errors on a destroyed window must not kill the probe.
+        handler = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)(lambda display, event: 0)
+        self._handler = handler
+        lib.XSetErrorHandler(handler)
+
+    def atom_name(self, atom):
+        pointer = self.lib.XGetAtomName(self.display, atom)
+        if not pointer:
+            return str(atom)
+        name = ctypes.string_at(pointer).decode()
+        self.lib.XFree(pointer)
+        return name
+
+    def describe(self, window):
+        window = int(window)
+        self.lib.XSync(self.display, 0)
+        attributes = _XWindowAttributes()
+        if not self.lib.XGetWindowAttributes(self.display, window, ctypes.byref(attributes)):
+            return {"id": window, "exists": False}
+        rx, ry, child = ctypes.c_int(), ctypes.c_int(), ctypes.c_ulong()
+        self.lib.XTranslateCoordinates(self.display, window, self.root, 0, 0, ctypes.byref(rx), ctypes.byref(ry),
+                                       ctypes.byref(child))
+        actual, fmt, count, after, data = ctypes.c_ulong(), ctypes.c_int(), ctypes.c_ulong(), ctypes.c_ulong(), ctypes.c_void_p()
+        types = []
+        if self.lib.XGetWindowProperty(self.display, window, self.type_atom, 0, 16, 0, 0, ctypes.byref(actual),
+                                       ctypes.byref(fmt), ctypes.byref(count), ctypes.byref(after),
+                                       ctypes.byref(data)) == 0 and data.value:
+            if fmt.value == 32:
+                atoms = ctypes.cast(data, ctypes.POINTER(ctypes.c_ulong))
+                types = [self.atom_name(atoms[index]).removeprefix("_NET_WM_WINDOW_TYPE_") for index in range(count.value)]
+            self.lib.XFree(data)
+        hint = _XClassHint()
+        wm_class = None
+        if self.lib.XGetClassHint(self.display, window, ctypes.byref(hint)):
+            wm_class = ((hint.res_name or b"").decode(), (hint.res_class or b"").decode())
+        return {"id": window, "geometry": f"{attributes.width}x{attributes.height}+{rx.value}+{ry.value}",
+                "map_state": self.MAP_STATES.get(attributes.map_state, attributes.map_state),
+                "override_redirect": bool(attributes.override_redirect), "type": types, "wm_class": wm_class}
+
+    def mapped_override_redirect(self):
+        root, parent, children, count = ctypes.c_ulong(), ctypes.c_ulong(), ctypes.POINTER(ctypes.c_ulong)(), ctypes.c_uint()
+        self.lib.XSync(self.display, 0)
+        if not self.lib.XQueryTree(self.display, self.root, ctypes.byref(root), ctypes.byref(parent),
+                                   ctypes.byref(children), ctypes.byref(count)):
+            return []
+        ids = [children[index] for index in range(count.value)]
+        if children:
+            self.lib.XFree(children)
+        found = []
+        for window in ids:
+            info = self.describe(window)
+            if info.get("override_redirect") and info.get("map_state") == "IsViewable":
+                found.append(info)
+        return found
+
+
+def external_tool_lines(window):
+    """xwininfo/xprop output when the image has them; otherwise say so (the ctypes reads above are the record)."""
+    lines = []
+    for command in (["xwininfo", "-id", str(window)], ["xprop", "-id", str(window), "_NET_WM_WINDOW_TYPE", "WM_CLASS"]):
+        if shutil.which(command[0]):
+            reply = subprocess.run(command, capture_output=True, text=True, check=False)
+            lines += [line.strip() for line in reply.stdout.splitlines()
+                      if any(key in line for key in ("geometry", "Map State", "Override", "_NET_WM_WINDOW_TYPE", "WM_CLASS",
+                                                      "Absolute upper-left", "Width", "Height"))]
+        else:
+            lines.append(f"{command[0]}: not installed in this image")
+    return lines
 
 
 def out(line):
@@ -101,7 +225,8 @@ def row_target(node_provider):
 
 
 def verify_probe527(env, state, arm):
-    assert arm in ("A", "B", "C", "X"), arm
+    assert arm in ("A", "B", "C", "D", "E", "X"), arm
+    x11 = X11()
     # Event tracing for the app under test only. atspi_smoke.main() scrubs ambient GDK_DEBUG; LinuxGdkPolicy
     # appends its own 4.14 tokens to this value rather than replacing it.
     env = dict(env, GDK_DEBUG="events")
@@ -193,9 +318,6 @@ def verify_probe527(env, state, arm):
                 for step in (60, 30, 12, 4, 0):
                     xdo("mousemove", "--sync", str(hx + step), str(hy - step))
             time.sleep(0.8)
-            labels = tooltip_labels()
-            record["tooltip"] = any(label.endswith(":" + SOURCE_NAME) for label in labels)
-            record["tooltip_labels"] = labels
             if not tree_dumped:
                 tree_dumped = True
                 out(f"AB527 tree-after-dwell arm={arm} i={number} (tooltip rule check)")
@@ -205,10 +327,24 @@ def verify_probe527(env, state, arm):
             px, py = pointer()
             record["pointer_delta"] = (px - x, py - y)
             record["target"] = (x, y)
+            record["row_under_pointer"] = row_under(px, py)
+            record["row_under_target"] = row_under(x, y)
+            record["ovr_before"] = [f"{item['id']}:{item['geometry']}:{','.join(item['type'])}:{item['wm_class']}"
+                                    for item in x11.mapped_override_redirect()]
+            # Replaces the AT-SPI label detector, which never saw the tooltip: a mapped TOOLTIP-typed X window.
+            record["tooltip"] = any(":TOOLTIP" in entry for entry in record["ovr_before"])
+            names = {item["id"]: item.get("name") for item in sessions()}
             offset = stderr_offset()
             if arm == "A":
                 right_click(source_row, process.pid, dy=0)
-            elif arm == "B":
+            elif arm in ("B", "D"):
+                xdo("click", "3")  # B: after its hover-back; D: at the parked spot, no mousemove at all
+            elif arm == "E":
+                # Straight down from the parked spot to the new row centre in distinct synchronized steps.
+                steps = list(range(py + 4, y, 4)) + [y] if y > py else list(range(py - 4, y, -4)) + [y]
+                for step_y in steps:
+                    xdo("mousemove", "--sync", str(px), str(step_y))
+                record["e_steps"] = len(steps)
                 xdo("click", "3")
             else:
                 ax = x - 1 if x > 0 else x + 1
@@ -228,6 +364,16 @@ def verify_probe527(env, state, arm):
             presses = [match.group(1) for match in re.finditer(r"button press:\s*window (\d+)", "\n".join(lines))]
             record["press_windows"] = presses
             record["press_on_main"] = bool(presses) and presses[-1] == record.get("main_window")
+            sids = re.findall(r"AB527-TRACE present-row-menu sid=([0-9A-Fa-f-]+)", "\n".join(lines))
+            record["menu_session"] = [names.get(sid.lower(), names.get(sid, sid)) for sid in sids]
+            for window in dict.fromkeys(presses):
+                if window == record.get("main_window"):
+                    continue
+                info = x11.describe(window)
+                record.setdefault("press_window_info", []).append(info)
+                out(f"AB527 window arm={arm} i={number} press_window={window} after_press={info}")
+                for line in external_tool_lines(window):
+                    out(f"AB527 window |   {line}")
             out(f"AB527 trace arm={arm} i={number} stderr_lines={len(lines)} matched={len(shown)}")
             for line in shown[:40]:
                 out(f"AB527 |   {line[:220]}")
@@ -245,6 +391,21 @@ def verify_probe527(env, state, arm):
             process = app = None
         out("AB527 iter " + " ".join(f"{key}={value!r}" for key, value in record.items()))
         return record
+
+    def row_under(px, py):
+        """Name of the sidebar row whose WINDOW extents contain the root point (px, py), or None."""
+        geometry = subprocess.check_output(["xdotool", "getactivewindow", "getwindowgeometry", "--shell"], text=True)
+        origin = dict(line.split("=", 1) for line in geometry.splitlines() if "=" in line)
+        wx, wy = px - int(origin["X"]), py - int(origin["Y"])
+        for item in collect(app, role="list item"):
+            try:
+                bounds = item.get_component_iface().get_extents(Atspi.CoordType.WINDOW)
+                if bounds.x <= wx < bounds.x + bounds.width and bounds.y <= wy < bounds.y + bounds.height:
+                    labels = [label.get_name() for label in collect(item, role="label") if label.get_name()]
+                    return labels[0] if labels else "?"
+            except Exception:
+                pass
+        return None
 
     def center_y(extents):
         return extents[1] + max(1, extents[3] // 2) if extents else None
@@ -279,6 +440,16 @@ def verify_probe527(env, state, arm):
                    f"extents_dy_max={max(deltas) if deltas else 'n/a'} "
                    f"gdk_events={'present' if any(item['gdk_events'] for item in results) else 'absent'} "
                    f"errors={len(results) - len(valid)} ran={len(results)}")
+        kinds = {}
+        for item in valid:
+            for info in item.get("press_window_info", []):
+                key = f"{info.get('geometry')}:{'/'.join(info.get('type') or ['?'])}:ovr={info.get('override_redirect')}"
+                kinds[key] = kinds.get(key, 0) + 1
+        menus = {}
+        for item in valid:
+            for name in item.get("menu_session") or ["none"]:
+                menus[name] = menus.get(name, 0) + 1
+        summary += f" press_window_kinds={kinds or 'main-only'} menu_session={menus}"
         if arm in ("C", "X"):
             chains = [item["chain_ms"] for item in valid if "chain_ms" in item]
             summary += (f" chain_ms_min={min(chains) if chains else 'n/a'} "

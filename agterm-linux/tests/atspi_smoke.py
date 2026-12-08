@@ -7734,7 +7734,7 @@ def main():
         failures = []
         retries = recovered = 0
         # probe/527-ab only (never merged): CI runs nothing but the #527 A/B probe arms on this branch.
-        scenarios = ("probe-527-a", "probe-527-b", "probe-527-c", "probe-527-x")
+        scenarios = ("probe-527-a", "probe-527-b", "probe-527-c", "probe-527-x", "probe-527-e", "probe-527-d")
         try:
             shard_count = int(os.environ.get("AGTERM_ATSPI_SHARD_COUNT", "1"))
             shard_index = int(os.environ.get("AGTERM_ATSPI_SHARD_INDEX", "0"))
