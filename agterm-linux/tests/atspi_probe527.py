@@ -3,12 +3,12 @@
 Repeats the v0430-gui companion sequence ITERATIONS times per arm, with no dy sweep and no scenario retry,
 and records whether the second right-click on the companion row opens the row menu ("Move Under…").
 
-Arms (one scenario each, so every arm gets its own app instance):
+Arms (one scenario each; every iteration launches a fresh app on a fresh state directory):
   A  click 2 = the unmodified harness `right_click(..., dy=0)` (`xdotool mousemove X Y click 3`).
-  B  real-user path: stepped hover onto the row, real right-click, "Convert to Companion" chosen with the
-     KEYBOARD (Down until focused, Return), then click 2 = bare `xdotool click 3` with no mousemove.
-     The app has no keyboard path that opens a session-row menu (rows are focusable=FALSE); Shift+F10 and
-     Menu are tried once per run and reported.
+  B  click 2 = a real user's hover (leave the row, come back in synchronized steps), 0.8 s dwell, then a bare
+     `xdotool click 3` with no mousemove right before it. The app has no keyboard path that opens a session menu
+     (rows are focusable=FALSE; Shift+F10 and Menu are tried once per run), and keyboard choice of "Convert to
+     Companion" never converted in run 48156160948, so B converts over AT-SPI like A and C.
   C  click 2 = the proposed fix, one chain: `xdotool mousemove X-1 Y-1 mousemove --sync X Y click 3`.
   X  red control: arm C, but waiting for a menu item that does not exist. Must report opened=0/N.
 
@@ -132,53 +132,15 @@ def verify_probe527(env, state, arm):
         return sidebar_session_row(app, SOURCE_NAME)
 
     def tooltip_labels():
-        """Labels on top-level accessibles other than the main frame (a mapped GtkTooltipWindow shows up here)."""
+        """Labels on every top-level accessible after the main window (a mapped GtkTooltipWindow shows up here)."""
         labels = []
-        for index in range(app.get_child_count()):
+        for index in range(1, app.get_child_count()):
             try:
                 top = app.get_child_at_index(index)
-                if top.get_role_name() == "frame":
-                    continue
-                labels += [f"{top.get_role_name()}:{label.get_name()}" for label in collect(top, role="label")]
+                labels += [f"{index}:{top.get_role_name()}:{label.get_name()}" for label in collect(top, role="label")]
             except Exception:
                 pass
         return labels
-
-    def menu_items():
-        items = [item for item in collect(app) if item.get_role_name() in MENU_ROLES and item.get_name() in ROW_MENU_ITEMS]
-        return items
-
-    def highlighted(item):
-        states = item.get_state_set()
-        return any(states.contains(state) for state in (Atspi.StateType.FOCUSED, Atspi.StateType.SELECTED,
-                                                         Atspi.StateType.ARMED))
-
-    def keyboard_convert(number):
-        """Keyboard only (never do_action): Down until 'Convert to Companion' is highlighted, then Return.
-        GTK may publish no highlight state on popover items; then navigate by the item's menu position."""
-        names = [item.get_name() for item in menu_items()]
-        target = names.index("Convert to Companion") if "Convert to Companion" in names else 0
-        for presses in range(1, 10):
-            xdo("key", "Down")
-            time.sleep(0.15)
-            items = menu_items()
-            if number == 0 and presses <= 2:
-                out(f"AB527 kb-states i={number} press={presses} " + "; ".join(
-                    f"{item.get_name()}={[str(state).rsplit('.', 1)[-1] for state in item.get_state_set().get_states()]}"
-                    for item in items))
-            lit = [item.get_name() for item in items if highlighted(item)]
-            if lit == ["Convert to Companion"]:
-                xdo("key", "Return")
-                return f"state:{presses}"
-            if lit:
-                continue
-            if presses == 1:
-                for _ in range(target):
-                    xdo("key", "Down")
-                    time.sleep(0.15)
-                xdo("key", "Return")
-                return f"position:{1 + target}(menu={names})"
-        raise AssertionError("keyboard never highlighted 'Convert to Companion' after 9 Down")
 
     def probe_keyboard_menu():
         """Once per arm-B run: does any key open the session-row menu? (Expected: no.)"""
@@ -196,13 +158,17 @@ def verify_probe527(env, state, arm):
         out(f"AB527 keyboard-menu arm=B shift+F10={keyboard_menu['shift+F10']} Menu={keyboard_menu['Menu']}")
 
     def iteration(number):
-        nonlocal tree_dumped
+        nonlocal tree_dumped, process, app, env
         record = {"i": number, "opened": False, "tooltip": False, "handler": 0, "presented": 0,
                   "gdk_events": 0, "error": None}
-        nonlocal process, app
         identity = destination = None
         try:
             xdo("mousemove", "0", "0")  # click 1 always arrives with real motion
+            # A fresh state directory too: a relaunch on the same one restores the previous iteration's sessions.
+            iteration_state = os.path.join(state, f"i{number}")
+            os.makedirs(iteration_state, exist_ok=True)
+            env = dict(env, AGTERM_STATE_DIR=iteration_state,
+                       AGTERM_CONTROL_SOCKET=os.path.join(iteration_state, "agterm.sock"))
             process, app = launch(env)  # fresh app per iteration: no state carries between iterations
             record["main_window"] = subprocess.run(["xdotool", "getactivewindow"], capture_output=True,
                                                    text=True, check=False).stdout.strip()
@@ -211,23 +177,21 @@ def verify_probe527(env, state, arm):
             wait_for(source_row, "source row missing")
             wait_for_stable_row(source_row)
             record["extents1"] = row_extents(source_row)
-            if arm == "B":
-                x, y, _ = row_target(source_row)
-                for step in (40, 20, 8, 2, 0):  # a real hover: several distinct motion events onto the row
-                    xdo("mousemove", "--sync", str(x + step), str(y))
-                time.sleep(0.3)
-                xdo("click", "3")
-                wait_for(lambda: menu_item("Convert to Companion"), "click 1 opened no menu")
-                record["kb"] = keyboard_convert(number)
-            else:
-                mouse_click(source_row, process.pid, button="right")
-                activate(wait_for(lambda: menu_item("Convert to Companion"), "click 1 opened no menu"))
+            mouse_click(source_row, process.pid, button="right")
+            activate(wait_for(lambda: menu_item("Convert to Companion"), "click 1 opened no menu"))
             wait_for(lambda: (row(identity) or {}).get("parent"), "conversion did not nest the session")
+            time.sleep(0.3)
+            record["extents_conv"] = row_extents(source_row)
             destination = request("session.new", args={"name": DESTINATION_NAME})["id"]
             request("session.select", identity)
             wait_for_stable_row(source_row)
             wait_for(lambda: menu_item(MOVE_UNDER) is None and menu_item("Convert to Companion") is None,
                      "a row menu node was still present before click 2", timeout=3)
+            if arm == "B":
+                # A real user's hover: leave the row, then come back in distinct synchronized steps.
+                hx, hy, _ = row_target(source_row)
+                for step in (60, 30, 12, 4, 0):
+                    xdo("mousemove", "--sync", str(hx + step), str(hy - step))
             time.sleep(0.8)
             labels = tooltip_labels()
             record["tooltip"] = any(label.endswith(":" + SOURCE_NAME) for label in labels)
