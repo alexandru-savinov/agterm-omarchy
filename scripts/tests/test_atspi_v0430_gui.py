@@ -1,6 +1,7 @@
 """Run the GTK scenario's companion menu call sites against fake accessibility and pointer input."""
 
 import ast
+import ctypes
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
@@ -59,9 +60,11 @@ def accessible(role, name="", children=lambda: []):
 
 
 class Sidebar:
-    def __init__(self, menu_item, *, opens=True, target_top=108, covering=()):
+    def __init__(self, menu_item, *, opens=True, target_top=108, covering=(), tooltip=(TOOLTIP,)):
         self.menu_item = menu_item
         self.covering = list(covering)
+        self.tooltip = list(tooltip)
+        self.looked = []
         self.slept = []
         self.opens = opens
         self.target_top = target_top
@@ -94,9 +97,13 @@ class Sidebar:
         y = min(100, 94 + self.samples * 2)
         return SimpleNamespace(x=5, y=y, width=100, height=14)
 
-    def click(self, provider, pid, window_title=None, button="right", dy=0, before_press=None):
+    def click(self, provider, pid, window_title=None, button="right", dy=0, before_move=None, before_press=None):
         bounds = provider().get_component_iface().get_extents("screen")
         self.probes.append((dy, bounds.y))
+        self.moved = False
+        if before_move:
+            before_move(bounds.x + bounds.width // 2, bounds.y + bounds.height // 2 + dy)
+        self.moved = True
         if before_press:
             before_press(bounds.x + bounds.width // 2, bounds.y + bounds.height // 2 + dy)
         self.clicked_at = self.clock
@@ -118,6 +125,10 @@ class Sidebar:
         self.slept.append((self.clock, seconds))
         self.clock += seconds
 
+    def windows_at(self, x, y):
+        self.looked.append("press" if self.moved else "dwell")
+        return list(self.covering if self.moved else self.tooltip)
+
     def run_leg(self, action):
         namespace = dict(
             app=self.app, process=SimpleNamespace(pid=42), identity="fixture-session",
@@ -126,7 +137,7 @@ class Sidebar:
             time=SimpleNamespace(monotonic=lambda: self.clock, sleep=self.sleep),
             sidebar_session_row=lambda app, name: self.rows.get(name),
             mouse_click=self.click, press_escape=self.escape, activate=self.activate,
-            override_redirect_windows_at=lambda x, y: list(self.covering),
+            override_redirect_windows_at=self.windows_at,
         )
         steps = load_menu_legs(namespace)[action]
         exec(compile(ast.Module(body=steps, type_ignores=[]), str(GUI_SOURCE), "exec"), namespace)
@@ -157,6 +168,18 @@ class SessionMenuTests(unittest.TestCase):
         self.assertEqual(sidebar.dismissed, [])
         self.assertEqual(sidebar.activated, [MOVE])
 
+    def test_tooltip_is_required_over_the_press_point_before_the_pointer_moves(self):
+        sidebar = Sidebar(MOVE, target_top=100, tooltip=())
+        with self.assertRaisesRegex(AssertionError, "^precondition: no override-redirect window"):
+            sidebar.run_leg(MOVE)
+        self.assertEqual(sidebar.looked, ["dwell"])
+        self.assertEqual(sidebar.activated, [])
+
+    def test_both_window_checks_run_on_a_passing_click(self):
+        sidebar = Sidebar(MOVE, target_top=100)
+        sidebar.run_leg(MOVE)
+        self.assertEqual(sidebar.looked, ["dwell", "press"])
+
     def test_neighboring_menu_fails_without_an_offset_sweep(self):
         sidebar = Sidebar(MOVE)
         with self.assertRaisesRegex(AssertionError, f"^missing real GUI button: {MOVE} "):
@@ -179,6 +202,79 @@ class SessionMenuTests(unittest.TestCase):
             sidebar.run_leg(MOVE)
         self.assertIn(f"press point was under ['{TOOLTIP}']", str(error.exception))
         self.assertEqual(sidebar.activated, [])
+
+
+def load_window_reader(lib):
+    gui = ast.parse(GUI_SOURCE.read_text())
+    nodes = [node for node in gui.body if (isinstance(node, ast.ClassDef) and node.name == "_XWindowAttributes")
+             or (isinstance(node, ast.FunctionDef) and node.name == "override_redirect_windows_at")]
+    namespace = {"ctypes": ctypes, "_X11": {"lib": lib, "display": 1, "root": 2}}
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(GUI_SOURCE), "exec"), namespace)
+    return namespace["override_redirect_windows_at"]
+
+
+class FakeX11:
+    def __init__(self, windows, tree_ok=True):
+        self.windows = windows
+        self.tree_ok = tree_ok
+        self.array = (ctypes.c_ulong * max(1, len(windows)))(*windows)
+
+    def XSync(self, display, discard):
+        pass
+
+    def XFree(self, pointer):
+        pass
+
+    def XQueryTree(self, display, window, root, parent, children, count):
+        if not self.tree_ok:
+            return 0
+        children._obj.contents = ctypes.c_ulong.from_buffer(self.array)
+        count._obj.value = len(self.windows)
+        return 1
+
+    def XGetWindowAttributes(self, display, window, attributes):
+        x, y, width, height, override, state = self.windows[window]
+        target = attributes._obj
+        target.x, target.y, target.width, target.height = x, y, width, height
+        target.override_redirect, target.map_state = override, state
+        return 1
+
+
+class WindowReaderTests(unittest.TestCase):
+    def test_failed_tree_query_fails_closed(self):
+        reader = load_window_reader(FakeX11({}, tree_ok=False))
+        with self.assertRaisesRegex(AssertionError, "XQueryTree"):
+            reader(295, 270)
+
+    def test_only_viewable_override_redirect_windows_over_the_point_count(self):
+        windows = {11: (287, 257, 59, 31, 1, 2), 12: (287, 257, 59, 31, 0, 2), 13: (287, 257, 59, 31, 1, 0),
+                   14: (0, 0, 59, 31, 1, 2)}
+        reader = load_window_reader(FakeX11(windows))
+        self.assertEqual(reader(295, 270), ["11:59x31+287+257"])
+
+
+def load_mouse_click(environment):
+    smoke_source = TESTS / "atspi_smoke.py"
+    smoke = ast.parse(smoke_source.read_text())
+    nodes = [node for node in smoke.body if isinstance(node, ast.FunctionDef) and node.name == "mouse_click"]
+    namespace = {"os": SimpleNamespace(environ=environment),
+                 "shutil": SimpleNamespace(which=lambda name: f"/usr/bin/{name}")}
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(smoke_source), "exec"), namespace)
+    return namespace["mouse_click"]
+
+
+class PointerHookTests(unittest.TestCase):
+    def test_hyprland_refuses_window_hooks_instead_of_skipping_them(self):
+        mouse_click = load_mouse_click({"HYPRLAND_INSTANCE_SIGNATURE": "fixture"})
+        for hook in ("before_move", "before_press"):
+            with self.subTest(hook=hook), self.assertRaisesRegex(AssertionError, "X11 right-click"):
+                mouse_click(lambda: None, 42, **{hook: lambda x, y: None})
+
+    def test_left_clicks_refuse_window_hooks(self):
+        mouse_click = load_mouse_click({})
+        for hook in ("before_move", "before_press"):
+            with self.subTest(hook=hook), self.assertRaisesRegex(AssertionError, "X11 right-click"):
+                mouse_click(lambda: None, 42, button="left", **{hook: lambda x, y: None})
 
 
 def load_approach(pointer, calls):

@@ -67,17 +67,20 @@ def override_redirect_windows_at(x, y):
         lib.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
         lib.XFree.argtypes = [ctypes.c_void_p]
         # Xlib's default handler exits the process when a listed window is destroyed before it is read.
-        _X11["handler"] = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)(lambda display, event: 0)
-        lib.XSetErrorHandler(_X11["handler"])
+        handler_type = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+        lib.XSetErrorHandler.argtypes = [handler_type]
+        lib.XSetErrorHandler.restype = ctypes.c_void_p
+        handler = handler_type(lambda display, event: 0)
+        lib.XSetErrorHandler(handler)
         display = lib.XOpenDisplay(None)
         assert display, "XOpenDisplay failed"
-        _X11.update(lib=lib, display=display, root=lib.XDefaultRootWindow(display))
+        _X11.update(lib=lib, display=display, root=lib.XDefaultRootWindow(display), handler=handler)
     lib, display = _X11["lib"], _X11["display"]
     root, parent, children, count = ctypes.c_ulong(), ctypes.c_ulong(), ctypes.POINTER(ctypes.c_ulong)(), ctypes.c_uint()
     lib.XSync(display, 0)
-    if not lib.XQueryTree(display, _X11["root"], ctypes.byref(root), ctypes.byref(parent), ctypes.byref(children),
-                          ctypes.byref(count)):
-        return []
+    # Fail closed: an unread window tree must never read as "nothing covers the point".
+    assert lib.XQueryTree(display, _X11["root"], ctypes.byref(root), ctypes.byref(parent), ctypes.byref(children),
+                          ctypes.byref(count)), "XQueryTree failed; the windows over the press point are unknown"
     windows = [children[index] for index in range(count.value)]
     if children:
         lib.XFree(children)
@@ -187,8 +190,14 @@ def verify_v0430_gui(env, state):
         # companion. Dwelling past GTK's 500 ms tooltip delay maps that row's tooltip over the companion's centre
         # every run instead of only on slow runners. One click, no offset sweep: it must reach the row itself.
         time.sleep(0.8)
+
+        def require_tooltip(x, y):
+            assert override_redirect_windows_at(x, y), (
+                "precondition: no override-redirect window (the parked pointer's tooltip) covered the press point "
+                "after the dwell, so this click would not exercise #527")
+
         covering = []
-        right_click(companion_row, process.pid,
+        right_click(companion_row, process.pid, before_move=require_tooltip,
                     before_press=lambda x, y: covering.extend(override_redirect_windows_at(x, y)))
         move_under = button("Move Under…", required=False)
         assert move_under is not None, (

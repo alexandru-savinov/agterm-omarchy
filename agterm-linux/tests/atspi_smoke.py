@@ -437,7 +437,7 @@ def focus_accessible_window(window, process_id):
 
 
 def mouse_click(node_provider, process_id, window_title=None, button="right", count=1, dy=0,
-                modifier=None, x_fraction=0.5, before_press=None):
+                modifier=None, x_fraction=0.5, before_move=None, before_press=None):
     """Send a real pointer click to an accessible in one exact GTK window.
 
     `count=2` sends the clicks inside GTK's double-click interval so a name label's
@@ -446,9 +446,13 @@ def mouse_click(node_provider, process_id, window_title=None, button="right", co
     pixels (observed ~8px on GTK 4.22/X11), which a small-target caller can calibrate away by
     probing offsets until the click's observable effect lands. `modifier` (e.g. "shift") holds
     a modifier key around the click so GTK sees a modified press. `x_fraction` places the click
-    horizontally within the target's width (default: center). On X11, `before_press(x, y)` runs with the
-    root press point right before the button goes down, so a caller can check what is under it.
+    horizontally within the target's width (default: center). On the X11 right-click path,
+    `before_move(x, y)` runs with the root press point before the pointer moves and `before_press(x, y)`
+    right before the button goes down, so a caller can check what is under it. Other paths refuse both.
     """
+    if before_move or before_press:
+        assert button == "right" and not (os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") and shutil.which("hyprctl")), \
+            "before_move/before_press run only on the X11 right-click path; this click would skip them"
     if window_title and not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
         app = wait_for(lambda: find_app(process_id), "agterm app disappeared before pointer input")
         window = wait_for(
@@ -563,11 +567,13 @@ def mouse_click(node_provider, process_id, window_title=None, button="right", co
         click += ["--repeat", str(count), "--delay", "50"]
     hold = ["keydown", modifier] if modifier else []
     if button == "right":
+        if before_move:
+            before_move(x, y)
         approach_pointer(x, y, int(origin["Y"]) + local.y - frame_y)
         chain = ["xdotool", *hold, *click, str(number)]
     else:
-        # XTest preserves event order. --sync waits for a movement event forever when the
-        # pointer is already on the target, which is common when reopening a row menu.
+        # One jump and click in a single chain; XTest preserves event order. No --sync: it waits forever
+        # when the pointer already sits on the target.
         chain = ["xdotool", *hold, "mousemove", str(x), str(y), *click, str(number)]
     if before_press:
         before_press(x, y)
@@ -622,9 +628,9 @@ def approach_pointer(x, y, top):
             raise AssertionError(f"the pointer approach to {x},{y} stalled") from error
 
 
-def right_click(node_provider, process_id, window_title=None, dy=0, before_press=None):
+def right_click(node_provider, process_id, window_title=None, dy=0, before_move=None, before_press=None):
     mouse_click(node_provider, process_id, window_title=window_title, button="right", dy=dy,
-                before_press=before_press)
+                before_move=before_move, before_press=before_press)
 
 
 def window_bounds(provider, what, timeout=8):
