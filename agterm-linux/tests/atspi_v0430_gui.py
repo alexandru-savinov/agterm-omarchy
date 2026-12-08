@@ -92,7 +92,7 @@ def override_redirect_windows_at(x, y):
     return found
 
 
-def verify_v0430_gui(env, state):
+def verify_v0430_gui(env, state, red_control=False):
     process, app = launch(env)
 
     def request(command, target=None, args=None):
@@ -194,6 +194,9 @@ def verify_v0430_gui(env, state):
         assert move_under is not None, (
             f"missing real GUI button: Move Under… (override-redirect windows over the press point: {covering or 'none'})")
         assert not covering, f"Move Under… opened, but the press point was under {covering}"
+        if red_control:  # TEMPORARY red control (#527): the real menu is open; an absent item must still fail.
+            print("RED-CONTROL: Move Under… is present; asserting an absent item", flush=True)
+            button("Move Under (red control)…")
         activate(move_under)
         type_x11_text("GUI destination", process.pid)
         wait_for(lambda: collect(app, role="label", name="GUI destination"), "companion destination chooser missing")
