@@ -213,16 +213,31 @@ def load_smoke_functions(names, namespace):
 
 
 def load_window_reader(lib):
-    namespace = {"ctypes": ctypes, "_X11": {"lib": lib, "display": 1, "root": 2}}
+    namespace = {"ctypes": ctypes, "_X11": {"lib": lib, "display": 1, "root": 2, "handler": NO_OP_HANDLER}}
     return load_smoke_functions({"_XWindowAttributes", "override_redirect_windows_at"}, namespace)[
         "override_redirect_windows_at"]
 
 
+PREVIOUS_HANDLER = 0xBEEF
+NO_OP_HANDLER = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)(lambda display, event: 0)
+NO_OP_ADDRESS = ctypes.cast(NO_OP_HANDLER, ctypes.c_void_p).value
+
+
+def handler_value(handler):
+    return getattr(handler, "value", handler)
+
+
 class FakeX11:
-    def __init__(self, windows, tree_ok=True):
+    def __init__(self, windows, tree_ok=True, attributes_error=None):
         self.windows = windows
         self.tree_ok = tree_ok
+        self.attributes_error = attributes_error
+        self.handlers = []
         self.array = (ctypes.c_ulong * max(1, len(windows)))(*windows)
+
+    def XSetErrorHandler(self, handler):
+        self.handlers.append(handler_value(handler))
+        return PREVIOUS_HANDLER if len(self.handlers) == 1 else None
 
     def XSync(self, display, discard):
         pass
@@ -238,6 +253,8 @@ class FakeX11:
         return 1
 
     def XGetWindowAttributes(self, display, window, attributes):
+        if self.attributes_error:
+            raise self.attributes_error
         x, y, width, height, override, state = self.windows[window]
         target = attributes._obj
         target.x, target.y, target.width, target.height = x, y, width, height
@@ -246,6 +263,17 @@ class FakeX11:
 
 
 class WindowReaderTests(unittest.TestCase):
+    def test_the_no_op_error_handler_is_scoped_to_one_read(self):
+        lib = FakeX11({11: (287, 257, 59, 31, 1, 2)})
+        self.assertEqual(load_window_reader(lib)(295, 270), ["11:59x31+287+257"])
+        self.assertEqual(lib.handlers, [NO_OP_ADDRESS, PREVIOUS_HANDLER])
+
+    def test_the_previous_error_handler_is_restored_when_the_read_fails(self):
+        lib = FakeX11({11: (287, 257, 59, 31, 1, 2)}, attributes_error=RuntimeError("window read failed"))
+        with self.assertRaisesRegex(RuntimeError, "window read failed"):
+            load_window_reader(lib)(295, 270)
+        self.assertEqual(lib.handlers, [NO_OP_ADDRESS, PREVIOUS_HANDLER])
+
     def test_failed_tree_query_fails_closed(self):
         reader = load_window_reader(FakeX11({}, tree_ok=False))
         with self.assertRaisesRegex(AssertionError, "XQueryTree"):
@@ -381,9 +409,11 @@ class HookOrderTests(unittest.TestCase):
 class _FakeXFunction:
     def __init__(self, result):
         self.result = result
+        self.calls = []
         self.argtypes = self.restype = None
 
     def __call__(self, *args):
+        self.calls.append(args)
         return self.result
 
 
@@ -401,6 +431,7 @@ class WindowReaderInitTests(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "XOpenDisplay failed"):
             reader(295, 270)
         self.assertEqual(state, {})
+        self.assertEqual(library.XSetErrorHandler.calls, [])
 
 
 def load_mouse_click(environment):
@@ -427,7 +458,7 @@ class PointerHookTests(unittest.TestCase):
                 mouse_click(lambda: None, 42, button="left", **{hook: lambda x, y: None})
 
 
-def load_approach(pointer, calls):
+def load_approach(pointer, calls, run=None):
     smoke_source = TESTS / "atspi_smoke.py"
     smoke = ast.parse(smoke_source.read_text())
     nodes = [node for node in smoke.body if (isinstance(node, ast.FunctionDef) and node.name == "approach_pointer")
@@ -436,7 +467,7 @@ def load_approach(pointer, calls):
     fake = SimpleNamespace(
         DEVNULL=None, TimeoutExpired=TimeoutError,
         check_output=lambda command, text: f"X={pointer[0]}\nY={pointer[1]}\nSCREEN=0\nWINDOW=7\n",
-        run=lambda command, **options: calls.append(command))
+        run=run or (lambda command, **options: calls.append(command)))
     namespace = {"subprocess": fake}
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(smoke_source), "exec"), namespace)
     return namespace["approach_pointer"]
@@ -467,6 +498,13 @@ class PointerApproachTests(unittest.TestCase):
         self.assert_small_distinct_steps((295, 270), points)
         self.assertLess(min(y for _, y in points), 256)
         self.assertEqual(points[-1], (295, 270))
+
+    def test_a_stalled_approach_fails_as_an_assertion(self):
+        def stall(command, **options):
+            raise TimeoutError("xdotool --sync never returned")
+
+        with self.assertRaisesRegex(AssertionError, "the pointer approach to 295,270 stalled"):
+            load_approach((295, 240), [], run=stall)(295, 270, 256)
 
     def test_distant_pointer_never_jumps(self):
         points = self.path((0, 0))

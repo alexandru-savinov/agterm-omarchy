@@ -632,14 +632,12 @@ def override_redirect_windows_at(x, y):
         lib.XGetWindowAttributes.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(_XWindowAttributes)]
         lib.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
         lib.XFree.argtypes = [ctypes.c_void_p]
-        # Xlib's default handler exits the process when a listed window is destroyed before it is read.
-        handler_type = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
-        lib.XSetErrorHandler.argtypes = [handler_type]
+        lib.XSetErrorHandler.argtypes = [ctypes.c_void_p]
         lib.XSetErrorHandler.restype = ctypes.c_void_p
-        handler = handler_type(lambda display, event: 0)
-        lib.XSetErrorHandler(handler)
         display = lib.XOpenDisplay(None)
         assert display, "XOpenDisplay failed"
+        # Held in _X11 for the process lifetime: libX11 keeps calling the pointer while it is installed.
+        handler = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)(lambda display, event: 0)
         _X11.update(lib=lib, display=display, root=lib.XDefaultRootWindow(display), handler=handler)
     lib, display = _X11["lib"], _X11["display"]
     root, parent, children, count = ctypes.c_ulong(), ctypes.c_ulong(), ctypes.POINTER(ctypes.c_ulong)(), ctypes.c_uint()
@@ -651,13 +649,20 @@ def override_redirect_windows_at(x, y):
     if children:
         lib.XFree(children)
     found = []
-    for window in windows:
-        attributes = _XWindowAttributes()
-        if (lib.XGetWindowAttributes(display, window, ctypes.byref(attributes)) and attributes.override_redirect
-                and attributes.map_state == 2  # IsViewable
-                and attributes.x <= x < attributes.x + attributes.width
-                and attributes.y <= y < attributes.y + attributes.height):
-            found.append(f"{window}:{attributes.width}x{attributes.height}+{attributes.x}+{attributes.y}")
+    # Xlib's default handler exits the process when a listed window is destroyed before it is read. Ignore errors
+    # only while reading this snapshot, then give the handler back to whoever owned it.
+    previous = lib.XSetErrorHandler(ctypes.cast(_X11["handler"], ctypes.c_void_p))
+    try:
+        for window in windows:
+            attributes = _XWindowAttributes()
+            if (lib.XGetWindowAttributes(display, window, ctypes.byref(attributes)) and attributes.override_redirect
+                    and attributes.map_state == 2  # IsViewable
+                    and attributes.x <= x < attributes.x + attributes.width
+                    and attributes.y <= y < attributes.y + attributes.height):
+                found.append(f"{window}:{attributes.width}x{attributes.height}+{attributes.x}+{attributes.y}")
+        lib.XSync(display, 0)
+    finally:
+        lib.XSetErrorHandler(previous)
     return found
 
 
