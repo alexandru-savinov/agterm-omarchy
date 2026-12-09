@@ -22,15 +22,15 @@ retry = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(retry)
 
 COMMAND = ["test-scenario"]
-MENU_FAILURE = "missing real GUI button: Move Under…"
+REPEAT_FAILURE = "window switch reset the repeat prefix"
 
 
-def failed(command, message=MENU_FAILURE, kind="AssertionError", status=1):
+def failed(command, message=REPEAT_FAILURE, kind="AssertionError", status=1):
     return subprocess.CompletedProcess(command, status, f"{kind}: {message}\nFAIL: {message}\n")
 
 
 class RetryTests(unittest.TestCase):
-    def run_case(self, results, *, arch="aarch64", scenario="v0430-gui", github="true"):
+    def run_case(self, results, *, arch="aarch64", scenario="leader-repeat", github="true"):
         with tempfile.TemporaryDirectory() as directory:
             summary, outputs = Path(directory, "summary"), Path(directory, "outputs")
             env = dict(AGTERM_ATSPI_SCENARIO=scenario, GITHUB_ACTIONS=github,
@@ -73,28 +73,31 @@ class RetryTests(unittest.TestCase):
 
     def test_scoped_failure_retries_once_and_keeps_both_attempts(self):
         status, paths, output = self.run_case([
-            failed(COMMAND), subprocess.CompletedProcess(COMMAND, 0, "PASS: v0430-gui\n")])
+            failed(COMMAND), subprocess.CompletedProcess(COMMAND, 0, "PASS: leader-repeat\n")])
         self.assertEqual(status, (0, 1))
-        self.assertEqual(paths, [Path("v0430-gui/attempt-1"), Path("v0430-gui/attempt-2")])
-        self.assertLess(output.index(f"FAIL: {MENU_FAILURE}"), output.index("AT-SPI retry:"))
+        self.assertEqual(paths, [Path("leader-repeat/attempt-1"), Path("leader-repeat/attempt-2")])
+        self.assertLess(output.index(f"FAIL: {REPEAT_FAILURE}"), output.index("AT-SPI retry:"))
         self.assertIn("attempt=2/2", output)
-        self.assertIn("PASS: v0430-gui", output)
-        self.assertIn("AT-SPI retry result: arch=aarch64 scenario=v0430-gui attempt=2/2 status=0", output)
-        self.assertIn(f"first_status=1 assertion={MENU_FAILURE!r}", self.summary)
-        self.assertIn("- AT-SPI retry result: arch=aarch64 scenario=v0430-gui attempt=2/2 status=0", self.summary)
+        self.assertIn("PASS: leader-repeat", output)
+        self.assertIn("AT-SPI retry result: arch=aarch64 scenario=leader-repeat attempt=2/2 status=0", output)
+        self.assertIn(f"first_status=1 assertion={REPEAT_FAILURE!r}", self.summary)
+        self.assertIn("- AT-SPI retry result: arch=aarch64 scenario=leader-repeat attempt=2/2 status=0", self.summary)
 
-    def test_other_gui_button_failures_do_not_retry(self):
+    def test_near_miss_failures_do_not_retry(self):
         for message in (
-            "missing real GUI button: Convert to Companion",
-            "missing real GUI button: Move to…",
-            "missing real GUI button: Close Session",
+            "window switch reset the repeat",
+            "window switch reset the repeat prefi",
+            "window switch kept the repeat prefix",
+            "Window switch reset the repeat prefix",
+            "window switch reset the repeat prefix twice",
+            "pane switch reset the repeat prefix",
         ):
             with self.subTest(message=message):
                 status, paths, output = self.run_case([
-                    failed(COMMAND, message), subprocess.CompletedProcess(COMMAND, 0, "PASS: v0430-gui\n"),
+                    failed(COMMAND, message), subprocess.CompletedProcess(COMMAND, 0, "PASS: leader-repeat\n"),
                 ])
                 self.assertEqual(status, (1, 0))
-                self.assertEqual(paths, [Path("v0430-gui/attempt-1")])
+                self.assertEqual(paths, [Path("leader-repeat/attempt-1")])
                 self.assertIn(f"FAIL: {message}", output)
                 self.assertNotIn("AT-SPI retry", output)
 
@@ -102,19 +105,19 @@ class RetryTests(unittest.TestCase):
         status, paths, output = self.run_case([failed(COMMAND), failed(COMMAND)])
         self.assertEqual(status, (1, 1))
         self.assertEqual(len(paths), 2)
-        self.assertEqual(output.count(f"FAIL: {MENU_FAILURE}"), 2)
+        self.assertEqual(output.count(f"FAIL: {REPEAT_FAILURE}"), 2)
         self.assertIn("attempt=2/2 status=1", output)
 
     def test_requires_exact_architecture_scenario_host_status_and_assertion(self):
         for options, failure in (
             ({"arch": "x86_64"}, failed(COMMAND)),
-            ({"scenario": "leader-repeat"}, failed(COMMAND)),
+            ({"scenario": "window-close-cancel"}, failed(COMMAND)),
             ({"github": "false"}, failed(COMMAND)),
-            ({}, failed(COMMAND, f"{MENU_FAILURE} elsewhere")),
+            ({}, failed(COMMAND, f"{REPEAT_FAILURE} elsewhere")),
             ({}, failed(COMMAND, kind="RuntimeError")),
             ({}, failed(COMMAND, status=-11)),
-            ({}, subprocess.CompletedProcess(COMMAND, 1, f"AssertionError: {MENU_FAILURE}\n"
-                                                        f"FAIL: {MENU_FAILURE}\ncleanup failed\n")),
+            ({}, subprocess.CompletedProcess(COMMAND, 1, f"AssertionError: {REPEAT_FAILURE}\n"
+                                                        f"FAIL: {REPEAT_FAILURE}\ncleanup failed\n")),
         ):
             with self.subTest(options=options, failure=failure):
                 status, paths, output = self.run_case([failure], **options)
@@ -122,11 +125,18 @@ class RetryTests(unittest.TestCase):
                 self.assertEqual(len(paths), 1)
                 self.assertNotIn("AT-SPI retry", output)
 
+    def test_v0430_gui_move_under_is_not_retried(self):
+        message = "missing real GUI button: Move Under…"
+        status, paths, output = self.run_case([failed(COMMAND, message)], scenario="v0430-gui")
+        self.assertEqual(status, (1, 0))
+        self.assertEqual(len(paths), 1)
+        self.assertNotIn("AT-SPI retry", output)
+
     def test_success_stays_single_attempt(self):
-        status, paths, output = self.run_case([subprocess.CompletedProcess(COMMAND, 0, "PASS: v0430-gui\n")])
+        status, paths, output = self.run_case([subprocess.CompletedProcess(COMMAND, 0, "PASS: leader-repeat\n")])
         self.assertEqual(status, (0, 0))
         self.assertEqual(len(paths), 1)
-        self.assertEqual(output, "PASS: v0430-gui\n")
+        self.assertEqual(output, "PASS: leader-repeat\n")
 
     def test_window_close_retry_matches_only_the_observed_arm_setup_failure(self):
         session = "0BDFAC92-4576-4727-BCA7-8191A84E33D3"

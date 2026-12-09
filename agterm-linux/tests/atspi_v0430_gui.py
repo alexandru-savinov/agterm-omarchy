@@ -4,9 +4,11 @@ import os
 from pathlib import Path
 import subprocess
 import shlex
+import time
 
-from atspi_smoke import (ABSOLUTE_DYS, Atspi, activate, collect, describe_tree, launch, mouse_click,
-                         mouse_drag, press_escape, press_x11_key, raw_control_json, right_click,
+from atspi_smoke import (Atspi, activate, collect, describe_tree, launch, mouse_click,
+                         override_redirect_windows_at,
+                         mouse_drag, press_x11_key, raw_control_json, right_click,
                          sidebar_session_row, sidebar_session_row_label, stop, type_x11_text, wait_for)
 
 
@@ -123,15 +125,24 @@ def verify_v0430_gui(env, state):
             return sidebar_session_row(app, "GUI acceptance")
 
         wait_for_stable_row(companion_row)
-        for dy in ABSOLUTE_DYS:
-            right_click(companion_row, process.pid, dy=dy)
-            move_under = button("Move Under…", required=False)
-            if move_under is not None:
-                activate(move_under)
-                break
-            press_escape(process.pid)
-        else:
-            raise AssertionError("missing real GUI button: Move Under…")
+        # #527: conversion inserts the parent's row, so the pointer parked by the first click sits one row above the
+        # companion. Dwelling past GTK's 500 ms tooltip delay maps that row's tooltip over the companion's centre
+        # every run instead of only on slow runners. One click, no offset sweep: it must reach the row itself.
+        time.sleep(0.8)
+
+        def require_tooltip(x, y):
+            assert override_redirect_windows_at(x, y), (
+                "precondition: no override-redirect window (the parked pointer's tooltip) covered the press point "
+                "after the dwell, so this click would not exercise #527")
+
+        covering = []
+        right_click(companion_row, process.pid, before_move=require_tooltip,
+                    before_press=lambda x, y: covering.extend(override_redirect_windows_at(x, y)))
+        move_under = button("Move Under…", required=False)
+        assert move_under is not None, (
+            f"missing real GUI button: Move Under… (override-redirect windows over the press point: {covering or 'none'})")
+        assert not covering, f"Move Under… opened, but the press point was under {covering}"
+        activate(move_under)
         type_x11_text("GUI destination", process.pid)
         wait_for(lambda: collect(app, role="label", name="GUI destination"), "companion destination chooser missing")
         press_x11_key("Return", process.pid)

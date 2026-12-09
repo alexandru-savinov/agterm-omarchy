@@ -8,7 +8,6 @@ import subprocess
 
 RETRYABLE = {
     ("aarch64", "leader-repeat"): "window switch reset the repeat prefix",
-    ("aarch64", "v0430-gui"): "missing real GUI button: Move Under…",
     ("aarch64", "window-close-cancel"): "session {session_id} never answered before",
     ("x86_64", "remote-v0391"): "viewer did not reclaim the respawned pane",
 }

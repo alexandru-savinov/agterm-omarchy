@@ -2,6 +2,8 @@
 """AT-SPI smoke coverage for the real GTK frontend, always under isolated state and HOME."""
 
 import contextlib
+import ctypes
+import ctypes.util
 import json
 import os
 import re
@@ -437,7 +439,7 @@ def focus_accessible_window(window, process_id):
 
 
 def mouse_click(node_provider, process_id, window_title=None, button="right", count=1, dy=0,
-                modifier=None, x_fraction=0.5):
+                modifier=None, x_fraction=0.5, before_move=None, before_press=None):
     """Send a real pointer click to an accessible in one exact GTK window.
 
     `count=2` sends the clicks inside GTK's double-click interval so a name label's
@@ -446,8 +448,13 @@ def mouse_click(node_provider, process_id, window_title=None, button="right", co
     pixels (observed ~8px on GTK 4.22/X11), which a small-target caller can calibrate away by
     probing offsets until the click's observable effect lands. `modifier` (e.g. "shift") holds
     a modifier key around the click so GTK sees a modified press. `x_fraction` places the click
-    horizontally within the target's width (default: center).
+    horizontally within the target's width (default: center). On the X11 right-click path,
+    `before_move(x, y)` runs with the root press point before the pointer moves and `before_press(x, y)`
+    right before the button goes down, so a caller can check what is under it. Other paths refuse both.
     """
+    if before_move or before_press:
+        assert button == "right" and not (os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") and shutil.which("hyprctl")), \
+            "before_move/before_press run only on the X11 right-click path; this click would skip them"
     if window_title and not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
         app = wait_for(lambda: find_app(process_id), "agterm app disappeared before pointer input")
         window = wait_for(
@@ -561,11 +568,22 @@ def mouse_click(node_provider, process_id, window_title=None, button="right", co
     if count > 1:
         click += ["--repeat", str(count), "--delay", "50"]
     hold = ["keydown", modifier] if modifier else []
+    if button == "right":
+        if before_move:
+            before_move(x, y)
+        covering = override_redirect_windows_at(x, y)
+        approach_pointer(x, y, int(origin["Y"]) + local.y - frame_y)
+        wait_for_press_point(x, y, covering)
+        chain = ["xdotool", *hold, *click, str(number)]
+    else:
+        # One jump and click in a single chain; XTest preserves event order. No --sync: it waits forever
+        # when the pointer already sits on the target.
+        chain = ["xdotool", *hold, "mousemove", str(x), str(y), *click, str(number)]
+    if before_press:
+        before_press(x, y)
     try:
         subprocess.run(
-            # XTest preserves event order. --sync waits for a movement event forever when the
-            # pointer is already on the target, which is common when reopening a row menu.
-            ["xdotool", *hold, "mousemove", str(x), str(y), *click, str(number)],
+            chain,
             check=True,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -583,8 +601,127 @@ def mouse_click(node_provider, process_id, window_title=None, button="right", co
             )
 
 
-def right_click(node_provider, process_id, window_title=None, dy=0):
-    mouse_click(node_provider, process_id, window_title=window_title, button="right", dy=dy)
+class _XWindowAttributes(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_int), ("y", ctypes.c_int), ("width", ctypes.c_int), ("height", ctypes.c_int),
+                ("border_width", ctypes.c_int), ("depth", ctypes.c_int), ("visual", ctypes.c_void_p),
+                ("root", ctypes.c_ulong), ("class_", ctypes.c_int), ("bit_gravity", ctypes.c_int),
+                ("win_gravity", ctypes.c_int), ("backing_store", ctypes.c_int), ("backing_planes", ctypes.c_ulong),
+                ("backing_pixel", ctypes.c_ulong), ("save_under", ctypes.c_int), ("colormap", ctypes.c_ulong),
+                ("map_installed", ctypes.c_int), ("map_state", ctypes.c_int), ("all_event_masks", ctypes.c_long),
+                ("your_event_mask", ctypes.c_long), ("do_not_propagate_mask", ctypes.c_long),
+                ("override_redirect", ctypes.c_int), ("screen", ctypes.c_void_p)]
+
+
+_X11 = {}
+
+
+def override_redirect_windows_at(x, y):
+    """Mapped override-redirect top-level X windows (tooltips, popups) whose rectangle holds the root point.
+
+    A press there never reaches the main window. Read through libX11 because the CI image has no x11-utils.
+    """
+    if not _X11:
+        lib = ctypes.cdll.LoadLibrary(ctypes.util.find_library("X11") or "libX11.so.6")
+        lib.XOpenDisplay.restype = ctypes.c_void_p
+        lib.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        lib.XDefaultRootWindow.restype = ctypes.c_ulong
+        lib.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+        lib.XQueryTree.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong),
+                                   ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.POINTER(ctypes.c_ulong)),
+                                   ctypes.POINTER(ctypes.c_uint)]
+        lib.XGetWindowAttributes.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(_XWindowAttributes)]
+        lib.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        lib.XFree.argtypes = [ctypes.c_void_p]
+        lib.XSetErrorHandler.argtypes = [ctypes.c_void_p]
+        lib.XSetErrorHandler.restype = ctypes.c_void_p
+        display = lib.XOpenDisplay(None)
+        assert display, "XOpenDisplay failed"
+        # Held in _X11 for the process lifetime: libX11 keeps calling the pointer while it is installed.
+        handler = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)(lambda display, event: 0)
+        _X11.update(lib=lib, display=display, root=lib.XDefaultRootWindow(display), handler=handler)
+    lib, display = _X11["lib"], _X11["display"]
+    root, parent, children, count = ctypes.c_ulong(), ctypes.c_ulong(), ctypes.POINTER(ctypes.c_ulong)(), ctypes.c_uint()
+    lib.XSync(display, 0)
+    # Fail closed: an unread window tree must never read as "nothing covers the point".
+    assert lib.XQueryTree(display, _X11["root"], ctypes.byref(root), ctypes.byref(parent), ctypes.byref(children),
+                          ctypes.byref(count)), "XQueryTree failed; the windows over the press point are unknown"
+    windows = [children[index] for index in range(count.value)]
+    if children:
+        lib.XFree(children)
+    found = []
+    # Xlib's default handler exits the process when a listed window is destroyed before it is read. Ignore errors
+    # only while reading this snapshot, then give the handler back to whoever owned it.
+    previous = lib.XSetErrorHandler(ctypes.cast(_X11["handler"], ctypes.c_void_p))
+    try:
+        for window in windows:
+            attributes = _XWindowAttributes()
+            if (lib.XGetWindowAttributes(display, window, ctypes.byref(attributes)) and attributes.override_redirect
+                    and attributes.map_state == 2  # IsViewable
+                    and attributes.x <= x < attributes.x + attributes.width
+                    and attributes.y <= y < attributes.y + attributes.height):
+                found.append(f"{window}:{attributes.width}x{attributes.height}+{attributes.x}+{attributes.y}")
+        lib.XSync(display, 0)
+    finally:
+        lib.XSetErrorHandler(previous)
+    return found
+
+
+def wait_for_press_point(x, y, covering, timeout=2.0):
+    """Wait, bounded, until none of the override-redirect windows that covered (x, y) before the approach still do.
+
+    `--sync` waits for the X server to move the pointer, not for GTK to unmap the tooltip the motion dismissed, so
+    nothing else orders the press after that unmap (#527, run 48189597972). On timeout the press goes ahead and the
+    caller's own check fails closed.
+    """
+    if not covering:
+        print(f"AT-SPI pointer: nothing over {x},{y} before the approach; pressed after 0 ms", flush=True)
+        return
+    before = {entry.split(":", 1)[0] for entry in covering}
+    started = time.monotonic()
+    while True:
+        still = [entry for entry in override_redirect_windows_at(x, y) if entry.split(":", 1)[0] in before]
+        elapsed = round((time.monotonic() - started) * 1000)
+        if not still or elapsed >= timeout * 1000:
+            break
+        time.sleep(0.01)
+    print(f"AT-SPI pointer: {covering} over {x},{y} before the approach; "
+          f"{'still there' if still else 'cleared'} after {elapsed} ms", flush=True)
+
+
+POINTER_STEP = 4
+
+
+def approach_pointer(x, y, top):
+    """Leave the target row upward, then re-enter it in small synchronized steps (X11, right-clicks; #527).
+
+    A pointer parked on a row maps that row's tooltip after 500 ms, just below itself: over the next row's
+    centre. A jump onto that centre lands on the tooltip's override-redirect window and the press never
+    reaches the row, while GTK hides the tooltip once it sees the pointer move over the main window. Every
+    step is a distinct point, so `--sync` cannot wait forever on a pointer already in place.
+    """
+    location = dict(line.split("=", 1) for line in subprocess.check_output(
+        ["xdotool", "getmouselocation", "--shell"], text=True).splitlines() if "=" in line)
+    current = (int(location["X"]), int(location["Y"]))
+    moves = []
+    for start, end in ((current, (x, max(0, top - 2 * POINTER_STEP))), (None, (x, y))):
+        start = start or current
+        count = max(1, -(-max(abs(end[0] - start[0]), abs(end[1] - start[1])) // POINTER_STEP))
+        for index in range(1, count + 1):
+            point = (start[0] + (end[0] - start[0]) * index // count, start[1] + (end[1] - start[1]) * index // count)
+            if point != current:
+                moves += ["mousemove", "--sync", str(point[0]), str(point[1])]
+                current = point
+    if moves:
+        try:
+            subprocess.run(["xdotool", *moves], check=True, timeout=30,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except subprocess.TimeoutExpired as error:
+            raise AssertionError(f"the pointer approach to {x},{y} stalled") from error
+
+
+def right_click(node_provider, process_id, window_title=None, dy=0, before_move=None, before_press=None):
+    mouse_click(node_provider, process_id, window_title=window_title, button="right", dy=dy,
+                before_move=before_move, before_press=before_press)
 
 
 def window_bounds(provider, what, timeout=8):
