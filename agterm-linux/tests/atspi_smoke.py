@@ -2,6 +2,8 @@
 """AT-SPI smoke coverage for the real GTK frontend, always under isolated state and HOME."""
 
 import contextlib
+import ctypes
+import ctypes.util
 import json
 import os
 import re
@@ -569,7 +571,9 @@ def mouse_click(node_provider, process_id, window_title=None, button="right", co
     if button == "right":
         if before_move:
             before_move(x, y)
+        covering = override_redirect_windows_at(x, y)
         approach_pointer(x, y, int(origin["Y"]) + local.y - frame_y)
+        wait_for_press_point(x, y, covering)
         chain = ["xdotool", *hold, *click, str(number)]
     else:
         # One jump and click in a single chain; XTest preserves event order. No --sync: it waits forever
@@ -595,6 +599,87 @@ def mouse_click(node_provider, process_id, window_title=None, button="right", co
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
+
+
+class _XWindowAttributes(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_int), ("y", ctypes.c_int), ("width", ctypes.c_int), ("height", ctypes.c_int),
+                ("border_width", ctypes.c_int), ("depth", ctypes.c_int), ("visual", ctypes.c_void_p),
+                ("root", ctypes.c_ulong), ("class_", ctypes.c_int), ("bit_gravity", ctypes.c_int),
+                ("win_gravity", ctypes.c_int), ("backing_store", ctypes.c_int), ("backing_planes", ctypes.c_ulong),
+                ("backing_pixel", ctypes.c_ulong), ("save_under", ctypes.c_int), ("colormap", ctypes.c_ulong),
+                ("map_installed", ctypes.c_int), ("map_state", ctypes.c_int), ("all_event_masks", ctypes.c_long),
+                ("your_event_mask", ctypes.c_long), ("do_not_propagate_mask", ctypes.c_long),
+                ("override_redirect", ctypes.c_int), ("screen", ctypes.c_void_p)]
+
+
+_X11 = {}
+
+
+def override_redirect_windows_at(x, y):
+    """Mapped override-redirect top-level X windows (tooltips, popups) whose rectangle holds the root point.
+
+    A press there never reaches the main window. Read through libX11 because the CI image has no x11-utils.
+    """
+    if not _X11:
+        lib = ctypes.cdll.LoadLibrary(ctypes.util.find_library("X11") or "libX11.so.6")
+        lib.XOpenDisplay.restype = ctypes.c_void_p
+        lib.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        lib.XDefaultRootWindow.restype = ctypes.c_ulong
+        lib.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+        lib.XQueryTree.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong),
+                                   ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.POINTER(ctypes.c_ulong)),
+                                   ctypes.POINTER(ctypes.c_uint)]
+        lib.XGetWindowAttributes.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(_XWindowAttributes)]
+        lib.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        lib.XFree.argtypes = [ctypes.c_void_p]
+        # Xlib's default handler exits the process when a listed window is destroyed before it is read.
+        handler_type = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+        lib.XSetErrorHandler.argtypes = [handler_type]
+        lib.XSetErrorHandler.restype = ctypes.c_void_p
+        handler = handler_type(lambda display, event: 0)
+        lib.XSetErrorHandler(handler)
+        display = lib.XOpenDisplay(None)
+        assert display, "XOpenDisplay failed"
+        _X11.update(lib=lib, display=display, root=lib.XDefaultRootWindow(display), handler=handler)
+    lib, display = _X11["lib"], _X11["display"]
+    root, parent, children, count = ctypes.c_ulong(), ctypes.c_ulong(), ctypes.POINTER(ctypes.c_ulong)(), ctypes.c_uint()
+    lib.XSync(display, 0)
+    # Fail closed: an unread window tree must never read as "nothing covers the point".
+    assert lib.XQueryTree(display, _X11["root"], ctypes.byref(root), ctypes.byref(parent), ctypes.byref(children),
+                          ctypes.byref(count)), "XQueryTree failed; the windows over the press point are unknown"
+    windows = [children[index] for index in range(count.value)]
+    if children:
+        lib.XFree(children)
+    found = []
+    for window in windows:
+        attributes = _XWindowAttributes()
+        if (lib.XGetWindowAttributes(display, window, ctypes.byref(attributes)) and attributes.override_redirect
+                and attributes.map_state == 2  # IsViewable
+                and attributes.x <= x < attributes.x + attributes.width
+                and attributes.y <= y < attributes.y + attributes.height):
+            found.append(f"{window}:{attributes.width}x{attributes.height}+{attributes.x}+{attributes.y}")
+    return found
+
+
+def wait_for_press_point(x, y, covering, timeout=2.0):
+    """Wait, bounded, until none of the override-redirect windows that covered (x, y) before the approach still do.
+
+    `--sync` waits for the X server to move the pointer, not for GTK to unmap the tooltip the motion dismissed, so
+    nothing else orders the press after that unmap (#527, run 48189597972). On timeout the press goes ahead and the
+    caller's own check fails closed.
+    """
+    if not covering:
+        return
+    before = {entry.split(":", 1)[0] for entry in covering}
+    started = time.monotonic()
+    while True:
+        still = [entry for entry in override_redirect_windows_at(x, y) if entry.split(":", 1)[0] in before]
+        elapsed = round((time.monotonic() - started) * 1000)
+        if not still or elapsed >= timeout * 1000:
+            break
+        time.sleep(0.01)
+    print(f"AT-SPI pointer: {covering} over {x},{y} before the approach; "
+          f"{'still there' if still else 'cleared'} after {elapsed} ms", flush=True)
 
 
 POINTER_STEP = 4

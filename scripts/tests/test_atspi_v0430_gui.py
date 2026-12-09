@@ -204,13 +204,18 @@ class SessionMenuTests(unittest.TestCase):
         self.assertEqual(sidebar.activated, [])
 
 
+def load_smoke_functions(names, namespace):
+    smoke_source = TESTS / "atspi_smoke.py"
+    smoke = ast.parse(smoke_source.read_text())
+    nodes = [node for node in smoke.body if isinstance(node, (ast.ClassDef, ast.FunctionDef)) and node.name in names]
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(smoke_source), "exec"), namespace)
+    return namespace
+
+
 def load_window_reader(lib):
-    gui = ast.parse(GUI_SOURCE.read_text())
-    nodes = [node for node in gui.body if (isinstance(node, ast.ClassDef) and node.name == "_XWindowAttributes")
-             or (isinstance(node, ast.FunctionDef) and node.name == "override_redirect_windows_at")]
     namespace = {"ctypes": ctypes, "_X11": {"lib": lib, "display": 1, "root": 2}}
-    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(GUI_SOURCE), "exec"), namespace)
-    return namespace["override_redirect_windows_at"]
+    return load_smoke_functions({"_XWindowAttributes", "override_redirect_windows_at"}, namespace)[
+        "override_redirect_windows_at"]
 
 
 class FakeX11:
@@ -251,6 +256,43 @@ class WindowReaderTests(unittest.TestCase):
                    14: (0, 0, 59, 31, 1, 2)}
         reader = load_window_reader(FakeX11(windows))
         self.assertEqual(reader(295, 270), ["11:59x31+287+257"])
+
+
+class PressPointWaitTests(unittest.TestCase):
+    def wait(self, readings, covering=("11:59x31+287+257",)):
+        clock = SimpleNamespace(now=0.0)
+        calls = []
+
+        def reader(x, y):
+            calls.append((x, y))
+            return list(readings[min(len(calls), len(readings)) - 1])
+
+        def sleep(seconds):
+            clock.now += seconds
+
+        namespace = {"override_redirect_windows_at": reader, "print": lambda *args, **kwargs: None,
+                     "time": SimpleNamespace(monotonic=lambda: clock.now, sleep=sleep)}
+        load_smoke_functions({"wait_for_press_point"}, namespace)["wait_for_press_point"](295, 270, list(covering))
+        return calls, clock.now
+
+    def test_press_waits_until_the_window_that_covered_the_point_is_gone(self):
+        tooltip = ["11:59x31+287+257"]
+        calls, waited = self.wait([tooltip, tooltip, []])
+        self.assertEqual(len(calls), 3)
+        self.assertLess(waited, 0.1)
+
+    def test_an_unrelated_new_window_does_not_hold_the_press(self):
+        calls, _ = self.wait([["12:124x31+265+287"]])
+        self.assertEqual(len(calls), 1)
+
+    def test_a_window_that_never_clears_gives_up_after_the_bound(self):
+        calls, waited = self.wait([["11:59x31+287+257"]])
+        self.assertGreaterEqual(waited, 2.0)
+        self.assertLess(waited, 2.1)
+
+    def test_nothing_covering_before_the_approach_reads_nothing(self):
+        calls, _ = self.wait([["11:59x31+287+257"]], covering=())
+        self.assertEqual(calls, [])
 
 
 def load_mouse_click(environment):
