@@ -669,6 +669,7 @@ def wait_for_press_point(x, y, covering, timeout=2.0):
     caller's own check fails closed.
     """
     if not covering:
+        print(f"AT-SPI pointer: nothing over {x},{y} before the approach; pressed after 0 ms", flush=True)
         return
     before = {entry.split(":", 1)[0] for entry in covering}
     started = time.monotonic()

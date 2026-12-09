@@ -295,6 +295,49 @@ class PressPointWaitTests(unittest.TestCase):
         self.assertEqual(calls, [])
 
 
+class PressAfterBoundTests(unittest.TestCase):
+    def test_a_tooltip_that_never_unmaps_is_pressed_through_after_the_bound_and_the_scenario_fails(self):
+        clock = SimpleNamespace(now=0.0)
+        runs = []
+        tooltip = "11:59x31+287+257"
+
+        def sleep(seconds):
+            clock.now += seconds
+
+        def check_output(command, text):
+            if "getmouselocation" in command:
+                return "X=295\nY=240\nSCREEN=0\nWINDOW=7\n"
+            return "WINDOW=7\nX=170\nY=100\nWIDTH=900\nHEIGHT=700\n"
+
+        bounds = SimpleNamespace(x=28, y=156, width=194, height=28)
+        node = SimpleNamespace(get_component_iface=lambda: SimpleNamespace(get_extents=lambda coordinates: bounds),
+                               get_role=lambda: "list item")
+        namespace = {
+            "os": SimpleNamespace(environ={}), "shutil": SimpleNamespace(which=lambda name: None),
+            "focus_window": lambda pid: None, "print": lambda *args, **kwargs: None, "POINTER_STEP": 4,
+            "time": SimpleNamespace(monotonic=lambda: clock.now, sleep=sleep),
+            "Atspi": SimpleNamespace(CoordType=SimpleNamespace(SCREEN="screen", WINDOW="window"),
+                                     Role=SimpleNamespace(PUSH_BUTTON="push button")),
+            "subprocess": SimpleNamespace(DEVNULL=None, TimeoutExpired=TimeoutError, check_output=check_output,
+                                          run=lambda command, **options: runs.append((command, clock.now))),
+            "override_redirect_windows_at": lambda x, y: [tooltip],
+        }
+        mouse_click = load_smoke_functions({"mouse_click", "approach_pointer", "wait_for_press_point"},
+                                           namespace)["mouse_click"]
+        covering = []
+        mouse_click(lambda: node, 42, before_press=lambda x, y: covering.extend(namespace["override_redirect_windows_at"](x, y)))
+        approach, press = runs
+        self.assertEqual(approach[0][:2], ["xdotool", "mousemove"])
+        self.assertEqual(press[0], ["xdotool", "click", "3"])
+        self.assertGreaterEqual(press[1] - approach[1], 1.99)
+        self.assertEqual(covering, [tooltip])
+
+        sidebar = Sidebar(MOVE, target_top=100, covering=covering)
+        with self.assertRaises(AssertionError) as error:
+            sidebar.run_leg(MOVE)
+        self.assertIn(f"press point was under ['{tooltip}']", str(error.exception))
+
+
 def load_mouse_click(environment):
     smoke_source = TESTS / "atspi_smoke.py"
     smoke = ast.parse(smoke_source.read_text())
