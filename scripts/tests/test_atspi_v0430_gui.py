@@ -295,6 +295,30 @@ class PressPointWaitTests(unittest.TestCase):
         self.assertEqual(calls, [])
 
 
+def real_mouse_click(reader, run, monotonic=lambda: 0.0, sleep=lambda seconds: None):
+    """The AST-extracted X11 mouse_click with its approach and wait, a parked pointer and a row at (295, 270)."""
+    def check_output(command, text):
+        if "getmouselocation" in command:
+            return "X=295\nY=240\nSCREEN=0\nWINDOW=7\n"
+        return "WINDOW=7\nX=170\nY=100\nWIDTH=900\nHEIGHT=700\n"
+
+    bounds = SimpleNamespace(x=28, y=156, width=194, height=28)
+    node = SimpleNamespace(get_component_iface=lambda: SimpleNamespace(get_extents=lambda coordinates: bounds),
+                           get_role=lambda: "list item")
+    namespace = {
+        "os": SimpleNamespace(environ={}), "shutil": SimpleNamespace(which=lambda name: None),
+        "focus_window": lambda pid: None, "print": lambda *args, **kwargs: None, "POINTER_STEP": 4,
+        "time": SimpleNamespace(monotonic=monotonic, sleep=sleep),
+        "Atspi": SimpleNamespace(CoordType=SimpleNamespace(SCREEN="screen", WINDOW="window"),
+                                 Role=SimpleNamespace(PUSH_BUTTON="push button")),
+        "subprocess": SimpleNamespace(DEVNULL=None, TimeoutExpired=TimeoutError, check_output=check_output, run=run),
+        "override_redirect_windows_at": reader,
+    }
+    mouse_click = load_smoke_functions({"mouse_click", "approach_pointer", "wait_for_press_point"},
+                                       namespace)["mouse_click"]
+    return lambda **hooks: mouse_click(lambda: node, 42, **hooks)
+
+
 class PressAfterBoundTests(unittest.TestCase):
     def test_a_tooltip_that_never_unmaps_is_pressed_through_after_the_bound_and_the_scenario_fails(self):
         clock = SimpleNamespace(now=0.0)
@@ -304,28 +328,13 @@ class PressAfterBoundTests(unittest.TestCase):
         def sleep(seconds):
             clock.now += seconds
 
-        def check_output(command, text):
-            if "getmouselocation" in command:
-                return "X=295\nY=240\nSCREEN=0\nWINDOW=7\n"
-            return "WINDOW=7\nX=170\nY=100\nWIDTH=900\nHEIGHT=700\n"
+        def reader(x, y):
+            return [tooltip]
 
-        bounds = SimpleNamespace(x=28, y=156, width=194, height=28)
-        node = SimpleNamespace(get_component_iface=lambda: SimpleNamespace(get_extents=lambda coordinates: bounds),
-                               get_role=lambda: "list item")
-        namespace = {
-            "os": SimpleNamespace(environ={}), "shutil": SimpleNamespace(which=lambda name: None),
-            "focus_window": lambda pid: None, "print": lambda *args, **kwargs: None, "POINTER_STEP": 4,
-            "time": SimpleNamespace(monotonic=lambda: clock.now, sleep=sleep),
-            "Atspi": SimpleNamespace(CoordType=SimpleNamespace(SCREEN="screen", WINDOW="window"),
-                                     Role=SimpleNamespace(PUSH_BUTTON="push button")),
-            "subprocess": SimpleNamespace(DEVNULL=None, TimeoutExpired=TimeoutError, check_output=check_output,
-                                          run=lambda command, **options: runs.append((command, clock.now))),
-            "override_redirect_windows_at": lambda x, y: [tooltip],
-        }
-        mouse_click = load_smoke_functions({"mouse_click", "approach_pointer", "wait_for_press_point"},
-                                           namespace)["mouse_click"]
+        click = real_mouse_click(reader, lambda command, **options: runs.append((command, clock.now)),
+                                 monotonic=lambda: clock.now, sleep=sleep)
         covering = []
-        mouse_click(lambda: node, 42, before_press=lambda x, y: covering.extend(namespace["override_redirect_windows_at"](x, y)))
+        click(before_press=lambda x, y: covering.extend(reader(x, y)))
         approach, press = runs
         self.assertEqual(approach[0][:2], ["xdotool", "mousemove"])
         self.assertEqual(press[0], ["xdotool", "click", "3"])
@@ -352,27 +361,8 @@ class HookOrderTests(unittest.TestCase):
         def run(command, **options):
             events.append("click" if "click" in command else "approach")
 
-        def check_output(command, text):
-            if "getmouselocation" in command:
-                return "X=295\nY=240\nSCREEN=0\nWINDOW=7\n"
-            return "WINDOW=7\nX=170\nY=100\nWIDTH=900\nHEIGHT=700\n"
-
-        bounds = SimpleNamespace(x=28, y=156, width=194, height=28)
-        node = SimpleNamespace(get_component_iface=lambda: SimpleNamespace(get_extents=lambda coordinates: bounds),
-                               get_role=lambda: "list item")
-        namespace = {
-            "os": SimpleNamespace(environ={}), "shutil": SimpleNamespace(which=lambda name: None),
-            "focus_window": lambda pid: None, "print": lambda *args, **kwargs: None, "POINTER_STEP": 4,
-            "time": SimpleNamespace(monotonic=lambda: 0.0, sleep=lambda seconds: None),
-            "Atspi": SimpleNamespace(CoordType=SimpleNamespace(SCREEN="screen", WINDOW="window"),
-                                     Role=SimpleNamespace(PUSH_BUTTON="push button")),
-            "subprocess": SimpleNamespace(DEVNULL=None, TimeoutExpired=TimeoutError, check_output=check_output, run=run),
-            "override_redirect_windows_at": reader,
-        }
-        mouse_click = load_smoke_functions({"mouse_click", "approach_pointer", "wait_for_press_point"},
-                                           namespace)["mouse_click"]
-        mouse_click(lambda: node, 42, before_move=lambda x, y: events.append(("before_move", x, y)),
-                    before_press=lambda x, y: events.append(("before_press", x, y)))
+        real_mouse_click(reader, run)(before_move=lambda x, y: events.append(("before_move", x, y)),
+                                      before_press=lambda x, y: events.append(("before_press", x, y)))
         return [event if isinstance(event, str) else event[0] for event in events], events
 
     def test_before_move_runs_first_with_the_press_point(self):
