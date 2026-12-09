@@ -338,6 +338,81 @@ class PressAfterBoundTests(unittest.TestCase):
         self.assertIn(f"press point was under ['{tooltip}']", str(error.exception))
 
 
+class HookOrderTests(unittest.TestCase):
+    """The real mouse_click's X11 right-click order: before_move, snapshot, approach, wait, before_press, click."""
+
+    def run_click(self):
+        events = []
+        readings = [["11:59x31+287+257"], []]
+
+        def reader(x, y):
+            events.append("reader")
+            return list(readings.pop(0) if readings else [])
+
+        def run(command, **options):
+            events.append("click" if "click" in command else "approach")
+
+        def check_output(command, text):
+            if "getmouselocation" in command:
+                return "X=295\nY=240\nSCREEN=0\nWINDOW=7\n"
+            return "WINDOW=7\nX=170\nY=100\nWIDTH=900\nHEIGHT=700\n"
+
+        bounds = SimpleNamespace(x=28, y=156, width=194, height=28)
+        node = SimpleNamespace(get_component_iface=lambda: SimpleNamespace(get_extents=lambda coordinates: bounds),
+                               get_role=lambda: "list item")
+        namespace = {
+            "os": SimpleNamespace(environ={}), "shutil": SimpleNamespace(which=lambda name: None),
+            "focus_window": lambda pid: None, "print": lambda *args, **kwargs: None, "POINTER_STEP": 4,
+            "time": SimpleNamespace(monotonic=lambda: 0.0, sleep=lambda seconds: None),
+            "Atspi": SimpleNamespace(CoordType=SimpleNamespace(SCREEN="screen", WINDOW="window"),
+                                     Role=SimpleNamespace(PUSH_BUTTON="push button")),
+            "subprocess": SimpleNamespace(DEVNULL=None, TimeoutExpired=TimeoutError, check_output=check_output, run=run),
+            "override_redirect_windows_at": reader,
+        }
+        mouse_click = load_smoke_functions({"mouse_click", "approach_pointer", "wait_for_press_point"},
+                                           namespace)["mouse_click"]
+        mouse_click(lambda: node, 42, before_move=lambda x, y: events.append(("before_move", x, y)),
+                    before_press=lambda x, y: events.append(("before_press", x, y)))
+        return [event if isinstance(event, str) else event[0] for event in events], events
+
+    def test_before_move_runs_first_with_the_press_point(self):
+        names, events = self.run_click()
+        self.assertIn(("before_move", 295, 270), events)
+        self.assertEqual(names[0], "before_move")
+        self.assertLess(names.index("before_move"), names.index("reader"))
+        self.assertLess(names.index("before_move"), names.index("approach"))
+
+    def test_before_press_runs_after_the_wait_and_before_the_click(self):
+        names, events = self.run_click()
+        self.assertIn(("before_press", 295, 270), events)
+        self.assertEqual(names, ["before_move", "reader", "approach", "reader", "before_press", "click"])
+
+
+class _FakeXFunction:
+    def __init__(self, result):
+        self.result = result
+        self.argtypes = self.restype = None
+
+    def __call__(self, *args):
+        return self.result
+
+
+class WindowReaderInitTests(unittest.TestCase):
+    def test_xopendisplay_null_fails_closed(self):
+        library = SimpleNamespace(XOpenDisplay=_FakeXFunction(None), XDefaultRootWindow=_FakeXFunction(2),
+                                  XQueryTree=_FakeXFunction(1), XGetWindowAttributes=_FakeXFunction(0),
+                                  XSync=_FakeXFunction(0), XFree=_FakeXFunction(0), XSetErrorHandler=_FakeXFunction(0))
+        fake_ctypes = SimpleNamespace(**{name: getattr(ctypes, name) for name in dir(ctypes) if not name.startswith("__")})
+        fake_ctypes.cdll = SimpleNamespace(LoadLibrary=lambda name: library)
+        fake_ctypes.util = SimpleNamespace(find_library=lambda name: "libX11.so.6")
+        state = {}
+        reader = load_smoke_functions({"_XWindowAttributes", "override_redirect_windows_at"},
+                                      {"ctypes": fake_ctypes, "_X11": state})["override_redirect_windows_at"]
+        with self.assertRaisesRegex(AssertionError, "XOpenDisplay failed"):
+            reader(295, 270)
+        self.assertEqual(state, {})
+
+
 def load_mouse_click(environment):
     smoke_source = TESTS / "atspi_smoke.py"
     smoke = ast.parse(smoke_source.read_text())
