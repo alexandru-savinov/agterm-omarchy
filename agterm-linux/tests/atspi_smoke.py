@@ -7913,6 +7913,7 @@ def main():
             "live-control-memory",
             "v0441", "v0441-audit-gui", "v0441-audit-live", "v0441-audit-transfers",
             "v0441-audit-pages", "v0441-audit-capture",
+            "sidebar-stale-row-target",
         )
         try:
             shard_count = int(os.environ.get("AGTERM_ATSPI_SHARD_COUNT", "1"))
@@ -8043,6 +8044,9 @@ def main():
         elif scenario == "v0430-sidebar":
             from atspi_v0430_sidebar import verify_sidebar_v0430
             verify_sidebar_v0430(env, state)
+        elif scenario == "sidebar-stale-row-target":
+            from atspi_v0430_gui import verify_stale_row_target
+            verify_stale_row_target(env, state)
         elif scenario == "v0430-gui":
             from atspi_v0430_gui import verify_v0430_gui
             verify_v0430_gui(env, state)

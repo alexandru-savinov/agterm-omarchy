@@ -8,7 +8,7 @@ import time
 
 from atspi_smoke import (Atspi, activate, collect, describe_tree, launch, mouse_click,
                          override_redirect_windows_at,
-                         mouse_drag, press_x11_key, raw_control_json, right_click,
+                         mouse_drag, press_escape, press_x11_key, raw_control_json, right_click,
                          sidebar_session_row, sidebar_session_row_label, stop, type_x11_text, wait_for)
 
 
@@ -191,6 +191,88 @@ def verify_v0430_gui(env, state):
     except Exception:
         capture("failure")
         print("Rendered text:", repr(rendered_text()), flush=True)
+        describe_tree(app)
+        raise
+    finally:
+        stop(process)
+
+
+STALE_TARGET_MENU_ITEMS = ("Rename", "Copy Name", "Duplicate Session", "Close Session")
+
+
+def verify_stale_row_target(env, state):
+    """#573: a right-click with no pointer motion after the rows shift opens the menu of the row under the pointer.
+
+    Converting "GUI acceptance" inserts its parent's row, so the row moves down while the pointer parked by the
+    first right-click stays put over the row above. The second press is a bare `xdotool click 3` (no motion is the
+    point, so no stepped approach). Opening no menu is acceptable; opening the menu of a row that is no longer under
+    the pointer is the bug.
+    """
+    process, app = launch(env)
+
+    def request(command, target=None, args=None):
+        reply = raw_control_json(env, {"cmd": command, "target": target, "args": args or {}})
+        assert reply["ok"], reply
+        return reply.get("result", {})
+
+    def sessions():
+        return [item for workspace in request("tree")["tree"]["workspaces"] for item in workspace["sessions"]]
+
+    def menu_item():
+        return next((item for name in STALE_TARGET_MENU_ITEMS for item in collect(app, name=name)
+                     if item.get_role_name() in ("push button", "button", "menu item")), None)
+
+    def row_under(x, y):
+        geometry = subprocess.check_output(["xdotool", "getactivewindow", "getwindowgeometry", "--shell"], text=True)
+        origin = dict(line.split("=", 1) for line in geometry.splitlines() if "=" in line)
+        wx, wy = x - int(origin["X"]), y - int(origin["Y"])
+        for item in collect(app, role="list item"):
+            try:
+                bounds = item.get_component_iface().get_extents(Atspi.CoordType.WINDOW)
+            except Exception:
+                continue
+            if bounds.x <= wx < bounds.x + bounds.width and bounds.y <= wy < bounds.y + bounds.height:
+                names = [label.get_name() for label in collect(item, role="label") if label.get_name()]
+                return names[0] if names else None
+        return None
+
+    try:
+        identity = request("session.new", args={"name": "GUI acceptance"})["id"]
+        request("session.select", identity)
+
+        def source_row():
+            return sidebar_session_row(app, "GUI acceptance")
+
+        wait_for(source_row, "GUI acceptance row missing")
+        wait_for_stable_row(source_row)
+        mouse_click(source_row, process.pid, button="right")
+        activate(wait_for(lambda: next((item for item in collect(app, name="Convert to Companion")
+                                        if item.get_role_name() in ("push button", "button", "menu item")), None),
+                          "missing real GUI button: Convert to Companion"))
+        wait_for(lambda: next((item for item in sessions() if item["id"] == identity), {}).get("parent"),
+                 "row-menu conversion did not nest the session")
+        request("session.new", args={"name": "GUI destination"})
+        request("session.select", identity)
+        wait_for_stable_row(source_row)
+        wait_for(lambda: menu_item() is None, "a row menu was still open before the stationary click", timeout=3)
+        time.sleep(0.8)  # the same dwell as v0430-gui; the pointer stays where the first click left it
+        location = dict(line.split("=", 1) for line in subprocess.check_output(
+            ["xdotool", "getmouselocation", "--shell"], text=True).splitlines() if "=" in line)
+        x, y = int(location["X"]), int(location["Y"])
+        under = row_under(x, y)
+        assert under and under != "GUI acceptance", (
+            f"precondition: the rows did not shift under the parked pointer (row under {x},{y}: {under!r})")
+        subprocess.run(["xdotool", "click", "3"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        opened = wait_for(menu_item, "", timeout=3, required=False) is not None
+        owner = next((item["name"] for item in sessions() if item.get("active")), None)
+        print(f"STALE-TARGET: row under {x},{y} = {under!r}; menu opened = {opened}; active session = {owner!r}",
+              flush=True)
+        assert not opened or owner == under, (
+            f"right-click at {x},{y} over {under!r} opened the menu of {owner!r}, a row no longer under the pointer")
+        if opened:
+            press_escape(process.pid)
+        print("OK: a stationary right-click after the rows shifted opened the row under the pointer, or nothing")
+    except Exception:
         describe_tree(app)
         raise
     finally:
