@@ -200,7 +200,7 @@ def verify_v0430_gui(env, state):
 STALE_TARGET_MENU_ITEMS = ("Rename", "Copy Name", "Duplicate Session", "Close Session")
 
 
-def verify_stale_row_target(env, state):
+def verify_stale_row_target(env, state, red=None):
     """#573: a right-click with no pointer motion after the rows shift opens the menu of the row under the pointer.
 
     Converting "GUI acceptance" inserts its parent's row, so the row moves down while the pointer parked by the
@@ -219,7 +219,8 @@ def verify_stale_row_target(env, state):
         return [item for workspace in request("tree")["tree"]["workspaces"] for item in workspace["sessions"]]
 
     def menu_item():
-        return next((item for name in STALE_TARGET_MENU_ITEMS for item in collect(app, name=name)
+        names = ("Rename (red control)",) if red == "item" else STALE_TARGET_MENU_ITEMS  # TEMPORARY red control
+        return next((item for name in names for item in collect(app, name=name)
                      if item.get_role_name() in ("push button", "button", "menu item")), None)
 
     def row_under(x, y, frame_offset=False):
@@ -278,7 +279,7 @@ def verify_stale_row_target(env, state):
         assert under and under != "GUI acceptance", (
             f"precondition: the rows did not shift under the parked pointer (row under {x},{y}: {under!r})")
         # A press on a tooltip or popup reaches no row and opens nothing, which would pass vacuously.
-        covering = override_redirect_windows_at(x, y)
+        covering = override_redirect_windows_at(x, y) + ([f"forced-red-control:1x1+{x}+{y}"] if red == "cover" else [])
         assert not covering, f"precondition: override-redirect window(s) {covering} cover the press point {x},{y}"
         subprocess.run(["xdotool", "click", "3"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         opened = wait_for(menu_item, "", timeout=3, required=False) is not None

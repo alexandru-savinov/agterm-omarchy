@@ -7870,51 +7870,9 @@ def main():
     if scenario is None:
         failures = []
         retries = recovered = 0
-        scenarios = (
-            "normal", "upstream-controls", "upstream-v0391", "upstream-v0400", "upstream-v0411", "upstream-v0430", "sidebar-v0400", "links-v0400", "remote-v0391", "html-overlay", "overlay-visual", "live-restart", "live-fish-restart", "live-command-restart",
-            "v0430-gui", "v0430-input", "v0430-sidebar", "live-wait-output", "live-scratch", "startup-environment",
-            "dashboard-modal", "context-menu",
-            "window-key-dispatch",
-            "split-exit", "split-primary-exit", "split-ratio-restore", "window-ownership", "preferences-pages",
-            "notification-reveal", "notification-focus", "session-pickers",
-            "session-switch-commit", "session-switch-zoom", "session-switch-scroll",
-            "session-switch-sessionless", "session-switch-leader", "leader-repeat", "session-switch-entry",
-            "session-switch-deactivate", "child-gdk-env",
-            "child-gdk-env-inverted", "child-launcher-env",
-            "custom-command-failures", "remote-presentation", "control-hooks",
-            "surface-lifetimes", "surface-failures", "gl-teardown", "gl-teardown-glx", "gl-teardown-quarantine",
-            "gl-teardown-quarantine-close",
-            "background-overlay-grid", "zoom-floating-overlay", "pane-dimming-pixels",
-            "sidebar-row-height", "companion-layout", "companion-identity", "ibus-lifecycle",
-            "sidebar-search-focus",
-            "sidebar-narrow-clipping",
-            "sidebar-width-floor",
-            "sidebar-click-rename", "sidebar-session-drag", "sidebar-workspace-drag",
-            "sidebar-incremental",
-            "sidebar-multiselect",
-            "blink-unmapped",
-            "chrome-focus-buttons", "chrome-focus-sidebar", "chrome-focus-popovers",
-            "window-close-cancel", "workspace-focus-filters", "quick-card-geometry", "clipboard-payloads",
-            "recent-clear", "control-picker", "control-ask", "ask-visual", "palette-lifecycle", "palette-layout-navigation",
-            "clipboard-osc52", "auto-follow", "hidden-toolbar", "desktop-actions",
-            "theme-picker-cancel", "appearance-reset", "unavailable-font-family", "keymap-config-directory",
-            "chrome-interface-controls",
-            "theme-many-sessions", "clipboard-lifetime", "clipboard-read-lifetime",
-            "zoom-split-ratio", "zoom-preference-changes", "zoom-primary-promotion",
-            "dashboard-font-restore", "dashboard-delayed-clicks",
-            # Keep the longer appearance scenario on the lighter odd-index CI shard.
-            "appearance-follow",
-            "cursor-preferences",
-            "quick-card-rendering",
-            "omarchy-theme",
-            "omarchy-keys",
-            "omarchy-font-family",
-            # Appended so existing scenarios keep their CI shard.
-            "live-control-memory",
-            "v0441", "v0441-audit-gui", "v0441-audit-live", "v0441-audit-transfers",
-            "v0441-audit-pages", "v0441-audit-capture",
-            "sidebar-stale-row-target",
-        )
+        # TEMPORARY (#575 review round 1, reverted before the final head): 20 runs plus two red controls.
+        scenarios = ("sidebar-stale-row-target",) * 20 + ("sidebar-stale-row-target-red-item",
+                                                          "sidebar-stale-row-target-red-cover")
         try:
             shard_count = int(os.environ.get("AGTERM_ATSPI_SHARD_COUNT", "1"))
             shard_index = int(os.environ.get("AGTERM_ATSPI_SHARD_INDEX", "0"))
@@ -8047,6 +8005,9 @@ def main():
         elif scenario == "sidebar-stale-row-target":
             from atspi_v0430_gui import verify_stale_row_target
             verify_stale_row_target(env, state)
+        elif scenario.startswith("sidebar-stale-row-target-red-"):
+            from atspi_v0430_gui import verify_stale_row_target
+            verify_stale_row_target(env, state, red=scenario.rsplit("-", 1)[1])
         elif scenario == "v0430-gui":
             from atspi_v0430_gui import verify_v0430_gui
             verify_v0430_gui(env, state)
