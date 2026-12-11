@@ -222,18 +222,26 @@ def verify_stale_row_target(env, state):
         return next((item for name in STALE_TARGET_MENU_ITEMS for item in collect(app, name=name)
                      if item.get_role_name() in ("push button", "button", "menu item")), None)
 
-    def row_under(x, y):
+    def row_under(x, y, frame_offset=False):
+        """The session whose sidebar row holds the root point, matched the way `sidebar_session_row` matches.
+
+        Row extents already use the outer-window origin `xdotool` reports, as `mouse_click`'s aim relies on; only
+        push buttons need the frame inset (`disclosure_has_contrast`). `frame_offset=True` applies it anyway, for
+        the diagnostic line that shows which row that convention would pick.
+        """
         geometry = subprocess.check_output(["xdotool", "getactivewindow", "getwindowgeometry", "--shell"], text=True)
         origin = dict(line.split("=", 1) for line in geometry.splitlines() if "=" in line)
         wx, wy = x - int(origin["X"]), y - int(origin["Y"])
-        for item in collect(app, role="list item"):
+        if frame_offset:
+            frame = collect(app, role="frame")[0].get_component_iface().get_extents(Atspi.CoordType.WINDOW)
+            wx, wy = wx + frame.x, wy + frame.y
+        for name in (item["name"] for item in sessions()):
             try:
-                bounds = item.get_component_iface().get_extents(Atspi.CoordType.WINDOW)
+                bounds = sidebar_session_row(app, name).get_component_iface().get_extents(Atspi.CoordType.WINDOW)
             except Exception:
                 continue
             if bounds.x <= wx < bounds.x + bounds.width and bounds.y <= wy < bounds.y + bounds.height:
-                names = [label.get_name() for label in collect(item, role="label") if label.get_name()]
-                return names[0] if names else None
+                return name
         return None
 
     try:
@@ -246,6 +254,10 @@ def verify_stale_row_target(env, state):
         wait_for(source_row, "GUI acceptance row missing")
         wait_for_stable_row(source_row)
         mouse_click(source_row, process.pid, button="right")
+        # Positive control: the items `menu_item` looks for are in a row menu that really is open, so a renamed
+        # item cannot turn every later "menu opened" into a vacuous False.
+        assert wait_for(menu_item, "", timeout=3, required=False) is not None, (
+            f"none of {STALE_TARGET_MENU_ITEMS} is in the open row menu of GUI acceptance")
         activate(wait_for(lambda: next((item for item in collect(app, name="Convert to Companion")
                                         if item.get_role_name() in ("push button", "button", "menu item")), None),
                           "missing real GUI button: Convert to Companion"))
@@ -260,8 +272,14 @@ def verify_stale_row_target(env, state):
             ["xdotool", "getmouselocation", "--shell"], text=True).splitlines() if "=" in line)
         x, y = int(location["X"]), int(location["Y"])
         under = row_under(x, y)
+        frame = collect(app, role="frame")[0].get_component_iface().get_extents(Atspi.CoordType.WINDOW)
+        print(f"STALE-TARGET: frame origin {frame.x},{frame.y}; row under {x},{y} with the frame inset applied = "
+              f"{row_under(x, y, frame_offset=True)!r}", flush=True)
         assert under and under != "GUI acceptance", (
             f"precondition: the rows did not shift under the parked pointer (row under {x},{y}: {under!r})")
+        # A press on a tooltip or popup reaches no row and opens nothing, which would pass vacuously.
+        covering = override_redirect_windows_at(x, y)
+        assert not covering, f"precondition: override-redirect window(s) {covering} cover the press point {x},{y}"
         subprocess.run(["xdotool", "click", "3"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         opened = wait_for(menu_item, "", timeout=3, required=False) is not None
         owner = next((item["name"] for item in sessions() if item.get("active")), None)
