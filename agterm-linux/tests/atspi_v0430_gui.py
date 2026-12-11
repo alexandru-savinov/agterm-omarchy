@@ -249,6 +249,11 @@ def verify_stale_row_target(env, state, red=None):
         return None
 
     try:
+        # Unique names: the stock session and its cwd both read 'home', and the owner check compares by name.
+        for index, item in enumerate(sessions()):
+            request("session.rename", item["id"], {"name": f"Stale fixture {index}"})
+        wait_for(lambda: all(item["name"].startswith("Stale fixture ") for item in sessions()),
+                 "fixture sessions did not take their unique names")
         identity = request("session.new", args={"name": "GUI acceptance"})["id"]
         request("session.select", identity)
 
