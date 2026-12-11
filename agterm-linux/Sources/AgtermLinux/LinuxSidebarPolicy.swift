@@ -27,6 +27,13 @@ enum LinuxSidebarPolicy {
             """
     }
 
+    /// Whether a press reported in a row's own coordinates lies inside that row. GTK keeps the pointer's last
+    /// target until the pointer moves, so after the rows shift a stationary press can reach a row that moved away
+    /// with a point outside it (#573).
+    static func pressInsideRow(x: Double, y: Double, width: Double, height: Double) -> Bool {
+        x >= 0 && y >= 0 && x < width && y < height
+    }
+
     /// Where to scroll the sidebar so a row is visible, or nil when it already fits. Pure geometry:
     /// `scrollRetry` is the single predicate for whether a row can be scrolled to at all.
     static func scrollOffset(rowY: Double, rowHeight: Double,

@@ -494,6 +494,26 @@ extension AppController {
         }
     }
 
+    /// The session row actually under a right-click and the press point in its coordinates, or nil for no row.
+    /// A press outside the receiving row is re-picked from its sidebar position (`LinuxSidebarPolicy.pressInsideRow`).
+    func contextPressTarget(row: OpaquePointer, x: Double, y: Double) -> (row: OpaquePointer, x: Double, y: Double)? {
+        if LinuxSidebarPolicy.pressInsideRow(x: x, y: y, width: Double(gtk_widget_get_width(W(row))),
+                                             height: Double(gtk_widget_get_height(W(row)))) {
+            return (row, x, y)
+        }
+        guard let scroller = sidebarScroller else { return nil }
+        var press = graphene_point_t(x: Float(x), y: Float(y)), point = graphene_point_t()
+        guard gtk_widget_compute_point(W(row), W(scroller), &press, &point) != 0,
+              var hit = gtk_widget_pick(W(scroller), Double(point.x), Double(point.y), GTK_PICK_DEFAULT) else { return nil }
+        while rowSession[OpaquePointer(hit)] == nil {
+            guard let parent = gtk_widget_get_parent(hit) else { return nil }
+            hit = parent
+        }
+        var local = graphene_point_t()
+        guard gtk_widget_compute_point(W(scroller), hit, &point, &local) != 0 else { return nil }
+        return (OpaquePointer(hit), Double(local.x), Double(local.y))
+    }
+
     func session(forRow row: OpaquePointer?) -> UUID? {
         guard let row else { return nil }
         return rowSession[row]

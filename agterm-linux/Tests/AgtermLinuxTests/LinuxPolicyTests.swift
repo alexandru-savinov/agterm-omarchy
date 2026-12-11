@@ -532,6 +532,16 @@ struct SidebarScrollOffsetTests {
                                                 value: 100, pageSize: 200) == nil)
     }
 
+    @Test("a press counts as inside a row only within its own bounds")
+    func pressInsideRowBounds() {
+        #expect(LinuxSidebarPolicy.pressInsideRow(x: 92, y: 9, width: 194, height: 28))
+        #expect(LinuxSidebarPolicy.pressInsideRow(x: 0, y: 0, width: 194, height: 28))
+        #expect(!LinuxSidebarPolicy.pressInsideRow(x: 92, y: -21, width: 194, height: 28))
+        #expect(!LinuxSidebarPolicy.pressInsideRow(x: 92, y: 28, width: 194, height: 28))
+        #expect(!LinuxSidebarPolicy.pressInsideRow(x: 194, y: 9, width: 194, height: 28))
+        #expect(!LinuxSidebarPolicy.pressInsideRow(x: -1, y: 9, width: 194, height: 28))
+    }
+
     @Test("the retry waits for the row's and its list box's allocation, and only for a bounded run of frames")
     func scrollRetryDecisions() {
         let bound = LinuxSidebarPolicy.scrollRetryTicks

@@ -283,7 +283,9 @@ let onSessionRowRelease: @MainActor @convention(c) (OpaquePointer?, Int32, Doubl
 let onSessionRowContextClick: @MainActor @convention(c) (OpaquePointer?, Int32, Double, Double, gpointer?) -> Void = { gesture, _, x, y, data in
     guard let gesture, let data else { return }
     MainActor.assumeIsolated {
-        controllerForEventController(gesture)?.showRowContextMenu(row: OpaquePointer(data), x: x, y: y)
+        guard let controller = controllerForEventController(gesture),
+              let target = controller.contextPressTarget(row: OpaquePointer(data), x: x, y: y) else { return }
+        controller.showRowContextMenu(row: target.row, x: target.x, y: target.y)
     }
 }
 
