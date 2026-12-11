@@ -286,6 +286,8 @@ def verify_stale_row_target(env, state, red=None):
               f"{row_under(x, y, frame_offset=True)!r}", flush=True)
         assert under and under != "GUI acceptance", (
             f"precondition: the rows did not shift under the parked pointer (row under {x},{y}: {under!r})")
+        named = [item["name"] for item in sessions()]
+        assert named.count(under) == 1, f"precondition: {under!r} must name exactly one session to judge the menu: {named}"
         # A press on a tooltip or popup reaches no row and opens nothing, which would pass vacuously.
         covering = override_redirect_windows_at(x, y) + ([f"forced-red-control:1x1+{x}+{y}"] if red == "cover" else [])
         assert not covering, f"precondition: override-redirect window(s) {covering} cover the press point {x},{y}"
