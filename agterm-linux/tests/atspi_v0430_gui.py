@@ -224,7 +224,7 @@ def verify_stale_row_target(env, state, red=None):
                      if item.get_role_name() in ("push button", "button", "menu item")), None)
 
     def row_under(x, y, frame_offset=False):
-        """The session whose sidebar row holds the root point, matched the way `sidebar_session_row` matches.
+        """The session whose sidebar row holds the root point: the row's first label that names a session.
 
         Row extents already use the outer-window origin `xdotool` reports, as `mouse_click`'s aim relies on; only
         push buttons need the frame inset (`disclosure_has_contrast`). `frame_offset=True` applies it anyway, for
@@ -236,13 +236,16 @@ def verify_stale_row_target(env, state, red=None):
         if frame_offset:
             frame = collect(app, role="frame")[0].get_component_iface().get_extents(Atspi.CoordType.WINDOW)
             wx, wy = wx + frame.x, wy + frame.y
-        for name in (item["name"] for item in sessions()):
+        names = {item["name"] for item in sessions()}
+        for row in collect(app, role="list item"):
             try:
-                bounds = sidebar_session_row(app, name).get_component_iface().get_extents(Atspi.CoordType.WINDOW)
+                bounds = row.get_component_iface().get_extents(Atspi.CoordType.WINDOW)
             except Exception:
                 continue
             if bounds.x <= wx < bounds.x + bounds.width and bounds.y <= wy < bounds.y + bounds.height:
-                return name
+                # Status glyphs are not session names; a later label can repeat another session's name (the cwd).
+                return next((label.get_name() for label in collect(row, role="label") if label.get_name() in names),
+                            None)
         return None
 
     try:
